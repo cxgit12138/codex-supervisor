@@ -10,6 +10,7 @@ import { after, test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { createPanelAccess } from "../skills/codex-supervisor/scripts/panel-access.mjs";
 import { readUsage } from "../lib/usage.mjs";
+import { createUpdateChecker, pluginVersion, repositoryUrl } from "../lib/update.mjs";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 const temp = fs.mkdtempSync(path.join(os.tmpdir(), "supervisor-panel-test-"));
@@ -20,6 +21,10 @@ const rpcLog = path.join(temp, "rpc.jsonl");
 process.env.CODEX_BRIDGE_STATE_DIR = stateDir;
 process.env.CODEX_HOME = path.join(temp, "codex");
 process.env.AGY_CONFIG_DIR = configDir;
+const nativeFetch = globalThis.fetch;
+let latestTag = "v1.5.9";
+globalThis.fetch = (url, options) => String(url).startsWith("https://api.github.com/") ?
+  Promise.resolve(Response.json([{ tag_name: latestTag }])) : nativeFetch(url, options);
 const { handle } = await import("../mcp/server.mjs");
 const tool = (name, args = {}) => handle("tools/call", { name, arguments: args });
 async function result(name, args) {
@@ -29,7 +34,10 @@ async function result(name, args) {
 }
 const rpcCalls = method => fs.readFileSync(rpcLog, "utf8").trim().split("\n").map(line => JSON.parse(line))
   .filter(call => call.method === method).map(call => call.params);
-after(() => fs.rmSync(temp, { recursive: true, force: true }));
+after(() => {
+  globalThis.fetch = nativeFetch;
+  fs.rmSync(temp, { recursive: true, force: true });
+});
 
 test("panel ticket is limited to one owner and its anchor generation", () => {
   const owners = new Map([
@@ -397,7 +405,7 @@ test("settings writers in separate processes wait and recover when a writer exit
     assert.deepEqual(await first.exit, [0, null]);
     assert.deepEqual(await second.exit, [0, null]);
     const file = path.join(preferenceDir, "settings.json");
-    assert.deepEqual(JSON.parse(fs.readFileSync(file)), { model: "first", effort: "high", openDesktop: false });
+    assert.deepEqual(JSON.parse(fs.readFileSync(file)), { model: "first", effort: "high", openDesktop: false, ignoredUpdateVersion: "" });
 
     const crash = path.join(dir, "crash");
     const dead = writer({ model: "not-written" }, crash);
@@ -407,7 +415,7 @@ test("settings writers in separate processes wait and recover when a writer exit
     dead.child.kill("SIGKILL");
     await dead.exit;
     assert.deepEqual(await next.exit, [0, null]);
-    assert.deepEqual(JSON.parse(fs.readFileSync(file)), { model: "first", effort: "high", openDesktop: true });
+    assert.deepEqual(JSON.parse(fs.readFileSync(file)), { model: "first", effort: "high", openDesktop: true, ignoredUpdateVersion: "" });
   } finally {
     for (const { child, exit } of children) {
       if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
@@ -441,7 +449,7 @@ test("global settings survive concurrent patches and corrupt settings do not blo
     result("save_settings", { ticket, patch: { effort: "low" } }),
   ]);
   fs.writeFileSync(settingsFile, JSON.stringify({ ...JSON.parse(fs.readFileSync(settingsFile)), previousOption: "old" }));
-  assert.deepEqual((await result("read_settings", { ticket })), { model: "global", effort: "low", openDesktop: false });
+  assert.deepEqual((await result("read_settings", { ticket })), { model: "global", effort: "low", openDesktop: false, ignoredUpdateVersion: "" });
   fs.writeFileSync(settingsFile, "{malformed");
   const started = cli("a", "start", "--prompt", "plan_then_stay:working");
   cli("a", "steer", started.threadId, "--turn-id", started.turnId, "--prompt", "__complete_now__");
@@ -543,4 +551,61 @@ test("resuming an active turn does not count its identical completion snapshot a
   assert.equal(rows[completion].turnId, turnId);
   assert.deepEqual(rows[completion].data.tokenUsage.tokenUsage, rows[sample].tokenUsage);
   assert.equal((await result("read_usage", { ticket })).periods[0].totalTokens, 100);
+}));
+
+test("update checks select the highest stable semantic version across pages and cache the result", async () => {
+  let now = 0;
+  let requests = 0;
+  const check = createUpdateChecker(async (url, options) => {
+    requests++;
+    assert.equal(options.headers.Authorization, undefined);
+    assert.equal(options.redirect, "error");
+    const location = new URL(url);
+    assert.equal(location.hostname, "api.github.com");
+    const markedNext = { headers: { link: '<https://invalid.example/>; rel="next"' } };
+    if (location.searchParams.get("page") === "1") return Response.json([
+      { tag_name: "latest" }, { tag_name: "2.0.0" }, { tag_name: "v9.0.0", draft: true },
+      { tag_name: "v8.0.0", prerelease: true }, { tag_name: "v6.0.0-rc.1" },
+      { tag_name: "v01.999.0" }, { tag_name: "v1.9.0" },
+    ], markedNext);
+    return Response.json([
+      { tag_name: "v1.10.0", html_url: "https://invalid.example/",
+        assets: [{ name: "codex-supervisor.zip", browser_download_url: "https://invalid.example/" }] },
+      { tag_name: "v1.5.0" },
+    ]);
+  }, () => now);
+  const first = await check();
+  assert.equal(first.current, pluginVersion);
+  assert.deepEqual(first.next, {
+    version: "1.10.0", notesUrl: repositoryUrl + "/releases/tag/v1.10.0",
+    zipUrl: repositoryUrl + "/releases/download/v1.10.0/codex-supervisor.zip",
+  });
+  assert.deepEqual(await check({ ignoredVersion: "1.10.0" }), { current: pluginVersion, next: null, ignored: true });
+  assert.equal((await check({ ignoredVersion: "1.9.0" })).next.version, "1.10.0");
+  assert.equal(requests, 2);
+  now += 16 * 60 * 1000;
+  await Promise.all([check(), check({ force: true })]);
+  assert.equal(requests, 4);
+});
+
+test("update checks recover from API failure and hide non-upgrades", async () => {
+  let requests = 0;
+  const check = createUpdateChecker(async () => ++requests === 1 ?
+    new Response(null, { status: 503 }) : Response.json([{ tag_name: "v" + pluginVersion }, { tag_name: "v1.0.0" }]));
+  await assert.rejects(check(), /HTTP 503/);
+  assert.deepEqual(await check(), { current: pluginVersion, next: null, ignored: false });
+});
+
+test("MCP ignores only the selected version and exposes no install tool", () => withBridge(async cli => {
+  const { ticket } = cli("a", "panel");
+  const release = await result("check_updates", { ticket });
+  assert.equal(release.next.version, "1.5.9");
+  await result("save_settings", { ticket, patch: { ignoredUpdateVersion: release.next.version } });
+  assert.equal((await result("check_updates", { ticket })).ignored, true);
+  assert.equal(JSON.parse(fs.readFileSync(settingsFile)).ignoredUpdateVersion, "1.5.9");
+  latestTag = "v1.6.0";
+  assert.equal((await result("check_updates", { ticket, force: true })).next.version, "1.6.0");
+  assert.equal((await tool("check_updates", {})).isError, true);
+  const { tools } = await handle("tools/list");
+  assert.ok(!tools.some(({ name }) => /install|replace/.test(name)));
 }));

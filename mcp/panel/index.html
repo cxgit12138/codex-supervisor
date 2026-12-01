@@ -44,6 +44,8 @@
       <label class="desktop-toggle"><input type="checkbox" id="open-desktop" disabled> 派单后打开 Codex 桌面会话</label>
     </div>
     <small id="settings-feedback" role="status"></small>
+    <p><button id="check-update" type="button">检查更新</button></p>
+    <small id="update-status" role="status"></small>
   </section>
   <section id="usage" hidden>
     <h2>监管会话用量</h2>
@@ -200,8 +202,19 @@
     </div>
     </div>
   </main>
-  </div>
-
+<footer class="panel-footer"><button id="update-button" type="button" hidden>更新</button><span id="version"><!-- VERSION --></span></footer>
+</div>
+<dialog id="update-dialog" aria-labelledby="update-title">
+  <h2 id="update-title">插件更新</h2>
+  <p>当前版本 <strong id="current-version"></strong> · 最新版本 <strong id="latest-version"></strong></p>
+  <p><a id="release-notes" target="_blank" rel="noopener noreferrer">查看 Release Notes</a> <a id="download-zip" target="_blank" rel="noopener noreferrer" hidden>下载 ZIP</a></p>
+  <p>可以使用 Antigravity CLI 安装，克隆安装可在插件目录执行 <code>git pull</code>。使用 ZIP 的用户可在退出 Antigravity 后手动解压升级。</p>
+  <code>agy plugin install <!-- REPOSITORY --></code>
+  <p id="ignore-status" role="status"></p>
+  <form method="dialog">
+    <button id="ignore-update" type="button">忽略本版本</button><button autofocus>关闭</button>
+  </form>
+</dialog>
   <script><!-- SCRIPTS --></script>
 </body>
 </html>

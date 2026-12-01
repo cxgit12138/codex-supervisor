@@ -1200,3 +1200,16 @@ html, body {
 #heatmap button[data-level="2"] { background: color-mix(in srgb, var(--tone-green) 45%, var(--cs-surface)); }
 #heatmap button[data-level="3"] { background: color-mix(in srgb, var(--tone-green) 70%, var(--cs-surface)); }
 #heatmap button[data-level="4"] { background: var(--tone-green); }
+
+.panel-footer { display: flex; flex: none; align-items: center; justify-content: flex-end; gap: 8px; padding: 7px 12px; border-top: 1px solid var(--cs-border); color: var(--cs-fg-muted); font: 11px var(--cs-mono); }
+#update-button, #check-update, #update-dialog button { color: var(--cs-fg); background: var(--cs-bg); border: 1px solid var(--cs-border); border-radius: 6px; padding: 4px 8px; font: inherit; cursor: pointer; }
+#update-button { color: var(--cs-primary); border-color: currentColor; }
+#update-dialog { width: min(390px, calc(100% - 24px)); border: 1px solid var(--cs-border); border-radius: 10px; padding: 14px; color: var(--cs-fg); background: var(--cs-surface); }
+#update-dialog::backdrop { background: #0008; }
+#update-dialog h2 { margin: 0; font-size: 15px; }
+#update-dialog a { color: var(--cs-primary); margin-right: 8px; }
+#update-dialog code { overflow-wrap: anywhere; font-family: var(--cs-mono); }
+#update-dialog form { display: flex; justify-content: flex-end; gap: 8px; }
+#thread { display: flex; flex-direction: column; flex: 1; min-height: 0; position: relative; }
+#chat-scroll { min-height: 0; }
+#panel-notice { margin: auto; }

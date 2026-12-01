@@ -68,22 +68,23 @@ agy plugin install https://github.com/cxgit12138/codex-supervisor
 **Windows（PowerShell）：**
 
 ```powershell
-# 安装最新主分支（如需锁定稳定 Release 版本，追加 --branch v1.4.2）
+# 安装最新主分支（如需锁定稳定 Release 版本，追加 --branch v1.5.0）
 git clone https://github.com/cxgit12138/codex-supervisor.git "$env:USERPROFILE\.gemini\config\plugins\codex-supervisor"
 ```
 
 **macOS / Linux：**
 
 ```bash
-# 安装最新主分支（如需锁定稳定 Release 版本，追加 --branch v1.4.2）
+# 安装最新主分支（如需锁定稳定 Release 版本，追加 --branch v1.5.0）
 git clone https://github.com/cxgit12138/codex-supervisor.git "$HOME/.gemini/config/plugins/codex-supervisor"
 ```
 
-也可以直接从 [GitHub Releases](https://github.com/cxgit12138/codex-supervisor/releases) 下载对应版本的源码压缩包，解压到上述 `codex-supervisor` 插件目录中。
+也可以直接从 [GitHub Releases](https://github.com/cxgit12138/codex-supervisor/releases) 下载正式标签的 `codex-supervisor.zip` 和 `codex-supervisor.zip.sha256`，核对散列后解压到上述 `codex-supervisor` 插件目录中。
 
 #### 升级插件
 
-- **通过 `git clone` 安装**：在插件目录执行 `git pull`（或 `git fetch --tags && git checkout v1.4.2`）；
+- 面板的更新提示提供发布说明、下载与升级指引，也可忽略该版本。
+- **通过 `git clone` 安装**：在插件目录执行 `git pull`（或 `git fetch --tags && git checkout v1.5.0`）；
 - **通过 CLI 安装**：重新运行安装命令或拉取最新 Release；
 - 升级完成后，若已有旧版桥接进程在运行，待当前任务结束执行一次 `codex-ctl.mjs stop`，然后**重启一次 Antigravity 客户端**（使新版 MCP 面板与 `hooks.json` 生效）。
 
@@ -213,7 +214,7 @@ codex-supervisor/
 agy plugin install https://github.com/cxgit12138/codex-supervisor
 ```
 
-Or clone manually into Antigravity's global plugins directory (append `--branch v1.4.2` to pin a stable release, or download a source archive from [GitHub Releases](https://github.com/cxgit12138/codex-supervisor/releases)):
+Or clone manually into Antigravity's global plugins directory (append `--branch v1.5.0` to pin a stable release, or download the plugin ZIP and checksum from [GitHub Releases](https://github.com/cxgit12138/codex-supervisor/releases)):
 
 ```powershell
 # Windows (PowerShell)
@@ -234,7 +235,7 @@ Then open the live chat panel via the MCP Apps **`+`** button → **Codex Superv
 - **Codex Desktop writer locks (`already has an active writer`)**: On Windows, once Codex Desktop App opens a thread during a run, it holds the file writer lock until the Desktop App exits. Use **`fork`** to branch the thread cleanly without closing Desktop App, or exit Desktop App before calling `resume`. New sessions do not require Codex Desktop App to be running.
 - **Why older Desktop threads aren't in the side-pane session tree**: The panel only lists sessions supervised via this plugin and subagents spawned by them (`~/.gemini/cache/codex-supervisor/logs/`). `resume` or `fork` any Desktop thread once to bring it into the panel.
 - **`message_supervisor` availability**: Dynamic tools are registered on `thread/start`, so native `message_supervisor` pings/questions apply to newly started threads (resumed/forked threads still support full `send`, `steer`, `interrupt`, approvals, and live side-pane viewing).
-- **Panel missing or Hooks didn't activate after install/update**: Restart the **Antigravity** client once so `hooks.json`, the MCP server, and the webview cache reload. If an older daemon was running, run `codex-ctl.mjs stop` after current tasks finish to switch to the v1.4.2 daemon.
+- **Panel missing or Hooks didn't activate after install/update**: Restart **Antigravity** so the hooks, MCP server, and webview reload. If an older daemon was running, run `codex-ctl.mjs stop` after current tasks finish.
 - **Releasing locks after supervision**: The bridge daemon auto-exits after 60 minutes of idle time, or run `codex-ctl.mjs stop` to release thread locks immediately.
 
 ---

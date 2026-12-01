@@ -1,5 +1,5 @@
 
-function startPanel(call) {
+function startPanel(call, openLink) {
   const $ = id => document.getElementById(id);
   const notice = $("panel-notice");
   const pages = ["home", "thread", "prefs", "usage"];
@@ -10,6 +10,76 @@ function startPanel(call) {
   const invoke = (name, args = {}) => call(name, { ...args, ticket }, scope.signal);
   const render = chatRenderer(selectThread, refresh);
   const controls = panelControls(invoke, selectThread, refresh);
+  const updateButton = $("update-button");
+  const updateStatus = $("update-status");
+  const dialog = $("update-dialog");
+  const checkButton = $("check-update");
+  const ignoreButton = $("ignore-update");
+  let availableUpdate, ignoredVersion, dialogVersion;
+
+  async function checkUpdates(force = false) {
+    const parent = scope;
+    if (checkButton.disabled) return;
+    checkButton.disabled = true;
+    if (force) updateStatus.textContent = "正在检查…";
+    try {
+      const result = await invoke("check_updates", { force });
+      if (scope !== parent || parent.signal.aborted) return;
+      const ignored = result.ignored || (result.next && result.next.version === ignoredVersion);
+      availableUpdate = ignored ? null : result.next;
+      updateButton.hidden = !availableUpdate;
+      updateStatus.textContent = availableUpdate ? "发现 v" + availableUpdate.version :
+        ignored ? "已忽略当前可用版本" : "当前已是最新版本";
+    } catch (error) {
+      if (scope === parent && !parent.signal.aborted) updateStatus.textContent = "检查更新失败。 " + error.message;
+    } finally {
+      if (scope === parent) checkButton.disabled = false;
+    }
+  }
+
+  updateButton.onclick = () => {
+    dialogVersion = availableUpdate.version;
+    $("current-version").textContent = $("version").textContent;
+    $("latest-version").textContent = "v" + dialogVersion;
+    $("release-notes").href = availableUpdate.notesUrl;
+    const download = $("download-zip");
+    download.hidden = !availableUpdate.zipUrl;
+    if (availableUpdate.zipUrl) download.href = availableUpdate.zipUrl;
+    $("ignore-status").textContent = "";
+    dialog.showModal();
+  };
+
+  ignoreButton.onclick = async () => {
+    const parent = scope;
+    const version = dialogVersion;
+    ignoreButton.disabled = true;
+    try {
+      await invoke("save_settings", { patch: { ignoredUpdateVersion: version } });
+      if (scope !== parent || parent.signal.aborted) return;
+      ignoredVersion = version;
+      if (availableUpdate?.version === version) {
+        availableUpdate = null;
+        updateButton.hidden = true;
+        updateStatus.textContent = "已忽略 v" + version;
+      }
+      dialog.close();
+    } catch (error) {
+      if (scope === parent && !parent.signal.aborted) $("ignore-status").textContent = error.message;
+    } finally {
+      if (scope === parent) ignoreButton.disabled = false;
+    }
+  };
+  dialog.onclick = event => { if (event.target === dialog) dialog.close(); };
+  checkButton.onclick = () => checkUpdates(true);
+  for (const id of ["release-notes", "download-zip"]) $(id).onclick = event => {
+    const parent = scope;
+    const opened = openLink(event.currentTarget.href);
+    if (!opened) return;
+    event.preventDefault();
+    opened.catch(error => {
+      if (scope === parent) $("ignore-status").textContent = error.message;
+    });
+  };
 
   function show(next) {
     page = next;
@@ -44,11 +114,19 @@ function startPanel(call) {
         notice.hidden = true;
         nav.hidden = false;
         controls.update(state.home);
+        ignoredVersion = state.home.defaults?.ignoredUpdateVersion;
+        if (availableUpdate && availableUpdate.version === ignoredVersion) {
+          availableUpdate = null;
+          updateButton.hidden = true;
+          updateStatus.textContent = "已忽略 v" + ignoredVersion;
+          if (dialog.open) dialog.close();
+        }
         const bound = state.home.current?.threadId;
         if (opening) {
           show(threadId ? "thread" : "home");
           opening = false;
           controls.loadModels();
+          checkUpdates();
         } else if (!lastBinding && bound && page === "home" && !threadId) {
           selectThread(bound);
           return;
@@ -72,6 +150,12 @@ function startPanel(call) {
     usageRequest = undefined;
     $("usage-data").hidden = true;
     for (const id of ["usage-status", "usage-periods", "usage-coverage", "heatmap", "day-detail"]) $(id).textContent = "";
+    availableUpdate = null;
+    ignoredVersion = undefined;
+    updateButton.hidden = true;
+    updateStatus.textContent = "";
+    checkButton.disabled = ignoreButton.disabled = false;
+    if (dialog.open) dialog.close();
     ticket = nextTicket;
     threadId = etag = lastBinding = undefined;
     opening = true;

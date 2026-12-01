@@ -1,0 +1,49 @@
+name: Package tagged release
+
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-package-${{ github.ref }}
+
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    env:
+      RELEASE_TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Package plugin
+        run: |
+          node --input-type=module <<'NODE'
+          import { pluginVersion, isStableVersion } from "./lib/update.mjs";
+          if (!isStableVersion(pluginVersion) || process.env.RELEASE_TAG !== "v" + pluginVersion) {
+            throw new Error("The release tag must match the version in plugin.json.");
+          }
+          NODE
+          git archive --format=zip --output=codex-supervisor.zip HEAD \
+            plugin.json hooks.json mcp_config.json assets/logo.svg LICENSE hooks lib mcp skills
+          sha256sum codex-supervisor.zip > codex-supervisor.zip.sha256
+
+      - name: Attach package to release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          files=(codex-supervisor.zip codex-supervisor.zip.sha256)
+          if assets=$(gh release view "$RELEASE_TAG" --json assets --jq '.assets[].name'); then
+            for file in "${files[@]}"; do
+              if ! grep -Fxq "$file" <<< "$assets"; then
+                gh release upload "$RELEASE_TAG" "$file"
+              fi
+            done
+          else
+            gh release create "$RELEASE_TAG" "${files[@]}" --verify-tag --title "$RELEASE_TAG" --generate-notes
+          fi

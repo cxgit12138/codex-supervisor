@@ -6,10 +6,12 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { panelRequest } from "./bridge-client.mjs";
 import { buildPanelState } from "./panel/main.mjs";
 import { readUsage } from "../lib/usage.mjs";
+import { createUpdateChecker, pluginVersion, repositoryUrl } from "../lib/update.mjs";
 
 const directory = path.dirname(fileURLToPath(import.meta.url));
 const resource = { uri: "ui://codex-supervisor/thread.html", name: "Codex Supervisor", mimeType: "text/html;profile=mcp-app" };
 const textField = { type: "string" };
+const checkUpdate = createUpdateChecker();
 const selectionFields = { model: textField, effort: textField };
 const patchField = properties => ({ type: "object", properties, additionalProperties: false });
 function appTool(name, description, fields = {}, required = []) {
@@ -29,8 +31,9 @@ const tools = [
   appTool("read_usage", "统计已授权的监管会话用量。"),
   appTool("read_settings", "读取插件默认设置。"),
   appTool("model_catalog", "读取本机 Codex 模型与支持的思考强度。"),
+  appTool("check_updates", "查看 GitHub 上的正式发布。", { force: { type: "boolean" } }),
   appTool("save_settings", "保存插件默认设置。", {
-    patch: patchField({ ...selectionFields, openDesktop: { type: "boolean" } }),
+    patch: patchField({ ...selectionFields, openDesktop: { type: "boolean" }, ignoredUpdateVersion: textField }),
   }, ["patch"]),
   appTool("save_session", "为当前监管会话保存下一轮选型。", {
     threadId: { type: ["string", "null"] }, patch: patchField(selectionFields),
@@ -43,6 +46,8 @@ function html() {
   const scripts = [sdk, read("panel/app.js"), read("panel/controls.js"), read("panel/view.js"), read("transport.js")].join("\n");
   return read("panel/index.html")
     .replace("<!-- STYLES -->", () => read("panel/styles.css"))
+    .replace("<!-- VERSION -->", () => "v" + pluginVersion)
+    .replace("<!-- REPOSITORY -->", () => repositoryUrl)
     .replace("<!-- SCRIPTS -->", () => scripts.replace(/<\/script/gi, "<\\/script"));
 }
 
@@ -67,7 +72,7 @@ export async function handle(method, params = {}) {
     const versions = ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"];
     return {
       protocolVersion: versions.includes(params.protocolVersion) ? params.protocolVersion : versions.at(-1),
-      capabilities: { tools: {}, resources: {} }, serverInfo: { name: "codex-supervisor-panel", version: "1.0.0" },
+      capabilities: { tools: {}, resources: {} }, serverInfo: { name: "codex-supervisor-panel", version: pluginVersion },
     };
   }
   if (method === "ping") return {};
@@ -98,6 +103,10 @@ export async function handle(method, params = {}) {
           }
         }
         if (tool.name === "model_catalog") state = await panelRequest("models", ticket, {});
+        if (tool.name === "check_updates") {
+          const settings = await panelRequest("settings", ticket, {});
+          state = await checkUpdate({ force: args.force, ignoredVersion: settings.ignoredUpdateVersion });
+        }
         if (tool.name === "read_settings" || tool.name === "save_settings") state = await panelRequest("settings", ticket, { patch });
         if (tool.name === "save_session") state = await panelRequest("session-settings", ticket, { threadId, patch });
         return { content: [], structuredContent: state };

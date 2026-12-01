@@ -4,7 +4,7 @@ const panel = startPanel(async (name, args, signal) => {
   const result = await app.callServerTool({ name, arguments: args }, { signal });
   if (result.isError) throw new Error(result.content[0].text);
   return result.structuredContent;
-});
+}, url => app.getHostCapabilities()?.openLinks && app.openLink({ url }));
 
 let context, ready, ticket;
 function applyContext(change) {
