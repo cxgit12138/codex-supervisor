@@ -52,6 +52,7 @@ function startDaemon(stateDir, extraEnv = {}) {
         ...process.env,
         CODEX_BIN: process.execPath,
         CODEX_BRIDGE_STATE_DIR: stateDir,
+        AGY_CONFIG_DIR: path.join(stateDir, "test-config"),
         CODEX_BRIDGE_LEASE_MS: "30000", // Only the expiry scenario needs a short lease.
         CODEX_BRIDGE_NUDGE_COOLDOWN_MS: "250",
         CODEX_BRIDGE_FLAG_RETRY_MS: "200",

@@ -412,6 +412,14 @@ function scanLogLightCached(filePath, st, threadId) {
       if (model) lastModelSub = formatModelSub(model, effort);
       continue;
     }
+    if (kind === "thread_settings") {
+      if (rec.model) model = rec.model;
+      if ("effort" in rec) effort = rec.effort;
+      if (rec.cwd) cwd = cleanPathPrefix(rec.cwd);
+      if (rec.sandbox) sandbox = rec.sandbox;
+      if (rec.approvalPolicy) approvalPolicy = rec.approvalPolicy;
+      continue;
+    }
     if (kind === "supervisor_prompt") {
       hasSupervisorPrompt = true;
       coreCount += 1;
@@ -426,10 +434,12 @@ function scanLogLightCached(filePath, st, threadId) {
         else if (hasExplicitEffortMeta && "effort" in rec) effEffort = null;
         else if (modelChanged) effEffort = null;
         else effEffort = effort;
-        if (effModel) model = effModel;
-        effort = effEffort || null;
+        if (rec.threadConfigApplied !== false) {
+          if (effModel) model = effModel;
+          effort = effEffort || null;
+        }
         if (rec.turnConfigApplied !== false && effModel) {
-          lastModelSub = formatModelSub(effModel, effort);
+          lastModelSub = formatModelSub(effModel, effEffort);
         }
       }
       continue;
@@ -597,12 +607,14 @@ export function parseThreadLogDisk(filePath, st, threadId, titleHint, dbFallback
   let hasExplicitEffortMeta = false;
   let hasPromptRecords = false;
   let lastModelSub = formatModelSub(meta.model, null);
+  const reportedTurns = new Map();
+  let lastConfiguredTurn;
 
   for (const rec of records) {
     if (rec.kind === "thread_meta") {
       const prevModel = currentModel;
       if (rec.name) meta.name = rec.name;
-      if (rec.cwd) meta.cwd = cleanPathPrefix(rec.cwd);
+      if (rec.cwd) meta.cwd = rec.cwd;
       if (rec.model) {
         meta.model = rec.model;
         currentModel = rec.model;
@@ -620,8 +632,24 @@ export function parseThreadLogDisk(filePath, st, threadId, titleHint, dbFallback
       if (currentModel) {
         lastModelSub = formatModelSub(currentModel, currentEffort);
       }
+    } else if (rec.kind === "thread_settings" || rec.kind === "model_rerouted") {
+      if (rec.kind === "thread_settings") {
+        if (rec.model) currentModel = meta.model = rec.model;
+        if ("effort" in rec) currentEffort = meta.effort = rec.effort;
+        if (rec.cwd) meta.cwd = rec.cwd;
+        if (rec.sandbox) meta.sandbox = rec.sandbox;
+        if (rec.approvalPolicy) meta.approvalPolicy = rec.approvalPolicy;
+      }
+      if (rec.turnId) {
+        const reported = reportedTurns.get(rec.turnId) || {};
+        if (rec.model) reported.model = rec.model;
+        if ("effort" in rec) reported.effort = rec.effort;
+        reportedTurns.set(rec.turnId, reported);
+      }
     } else if (rec.kind === "supervisor_prompt") {
       hasPromptRecords = true;
+      // Rejected/missing-turnId requests are still shown as user messages in Pass 2,
+      // but must NEVER mutate effective thread/turn model or effort state.
       if (rec.committed === false) continue;
       const prevModel = currentModel;
       const effModel = rec.model || currentModel || meta.model || null;
@@ -638,15 +666,18 @@ export function parseThreadLogDisk(filePath, st, threadId, titleHint, dbFallback
       } else {
         effEffort = currentEffort;
       }
-      currentModel = effModel;
-      currentEffort = effEffort || null;
-      if (effModel) meta.model = effModel;
-      meta.effort = currentEffort;
+      if (rec.threadConfigApplied !== false) {
+        currentModel = effModel;
+        currentEffort = effEffort || null;
+        if (effModel) meta.model = effModel;
+        meta.effort = currentEffort;
+      }
       const subStr = formatModelSub(effModel, effEffort);
       if (rec.turnConfigApplied !== false) {
         if (subStr) lastModelSub = subStr;
         if (rec.turnId && !turnModelSub.has(rec.turnId)) {
-          turnModelSub.set(rec.turnId, subStr);
+          turnModelSub.set(rec.turnId, { model: effModel, effort: effEffort });
+          lastConfiguredTurn = rec.turnId;
         }
       }
     }
@@ -655,16 +686,21 @@ export function parseThreadLogDisk(filePath, st, threadId, titleHint, dbFallback
   const promptlessFallbackSub = hasPromptRecords ? null : formatModelSub(meta.model, meta.effort);
   const messages = [];
   let seq = 0;
-  const lastFinalTextByTurn = new Map();
-  const completedMessageItemIds = new Set();
-  const finalizedTurns = new Set();
+  let lastFinalTextByTurn = new Map();
+  let completedMessageItemIds = new Set();
+  let finalizedTurns = new Set();
   let lastErrorText = null;
   let sawFileChangeDetail = false;
 
+  // Never attribute unmapped/unknown turns in prompted logs to the latest turn's model/effort
   const resolveModelSub = (turnId) => {
-    if (turnId && turnModelSub.has(turnId)) return turnModelSub.get(turnId);
+    if (turnId && (turnModelSub.has(turnId) || reportedTurns.has(turnId))) {
+      const choice = { ...turnModelSub.get(turnId), ...reportedTurns.get(turnId) };
+      return formatModelSub(choice.model, choice.effort);
+    }
     return promptlessFallbackSub;
   };
+  if (lastConfiguredTurn) lastModelSub = resolveModelSub(lastConfiguredTurn);
   const joinSub = (...parts) => parts.filter(Boolean).join(" · ") || null;
 
   // Pass 2: render timeline messages using the pre-built turn index
@@ -1612,6 +1648,13 @@ export async function buildPanelState(data = {}, opts = {}) {
     };
   }
 
+  const home = opts.home && {
+    current: rootsMap.get(opts.home.currentThreadId) || null,
+    recent: rootEntries.filter(({ root }) => root.threadId !== opts.home.currentThreadId).slice(0, 5).map(entry => entry.root),
+    selection: opts.home.selection,
+    defaults: opts.home.defaults,
+  };
+
   // Step 6: Structured ETag covering tree identity/metadata, active message content, AND full draft text + draft itemIds
   const treeSigRaw = JSON.stringify(
     sessions.map((s) => [
@@ -1655,6 +1698,7 @@ export async function buildPanelState(data = {}, opts = {}) {
     active?.meta?.pendingRequestsCount || 0,
     draftIdsSig,
     draftSig,
+    home && JSON.stringify(home),
   ].join("|");
 
   if (data.etag && data.etag === etag) {
@@ -1667,5 +1711,6 @@ export async function buildPanelState(data = {}, opts = {}) {
     sessions,
     activeThreadId: activeId,
     active,
+    ...(home ? { home } : {}),
   };
 }

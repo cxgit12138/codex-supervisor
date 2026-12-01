@@ -7,9 +7,15 @@ let threadSeq = 1;
 let turnSeq = 1;
 let serverRpcId = 1000;
 const threadMeta = new Map();
+const savedThreads = new Map(["cold-root", "cold-child"].map(id => [id, {
+  id, source: id === "cold-root" ? "cli" : { subAgent: { thread_spawn: { parent_thread_id: "cold-root" } } },
+  cwd: process.cwd(), model: "old-model", reasoningEffort: "low",
+  sandbox: "workspace-write", approvalPolicy: "on-request", name: id,
+}]));
 const lastTurnByThread = new Map();
 const pendingFromClient = new Map();
 const REPLIES_LOG = process.env.MOCK_REPLIES_LOG || "";
+const PANEL_RPC_LOG = process.env.MOCK_PANEL_RPC_LOG;
 
 function logClientReply(rec) {
   if (!REPLIES_LOG) return;
@@ -51,6 +57,7 @@ rl.on("line", (line) => {
   }
 
   const { id, method, params = {} } = msg;
+  if (PANEL_RPC_LOG) fs.appendFileSync(PANEL_RPC_LOG, JSON.stringify({ method, params }) + "\n");
 
   if (method === "initialize") {
     return send({ jsonrpc: "2.0", id, result: { serverInfo: { name: "mock-codex", version: "1.0.0" } } });
@@ -58,7 +65,17 @@ rl.on("line", (line) => {
   if (method === "initialized") return;
 
   if (method === "model/list") {
-    return send({ jsonrpc: "2.0", id, result: { models: [{ id: "mock-model", isDefault: true }] } });
+    const supportedReasoningEfforts = ["low", "medium", "high"].map(reasoningEffort => ({ reasoningEffort }));
+    return send({ jsonrpc: "2.0", id, result: { models: [
+      { id: "mock-model", isDefault: true, supportedReasoningEfforts },
+      { id: "second-model", supportedReasoningEfforts },
+      { id: "gpt-6.2-sol", supportedReasoningEfforts: [...supportedReasoningEfforts, { reasoningEffort: "max" }] },
+      { id: "gpt-6.2-astra", supportedReasoningEfforts: [...supportedReasoningEfforts, { reasoningEffort: "ultra" }] },
+    ] } });
+  }
+
+  if (method === "config/read") {
+    return send({ jsonrpc: "2.0", id, result: { config: { model: null, model_reasoning_effort: "medium" } } });
   }
 
   if (method === "thread/start") {
@@ -68,6 +85,7 @@ rl.on("line", (line) => {
       source: "cli",
       cwd: params.cwd || process.cwd(),
       model: params.model || "mock-model",
+      ...(params.config && { reasoningEffort: params.config.model_reasoning_effort }),
       sandbox: params.sandbox || "workspace-write",
       approvalPolicy: params.approvalPolicy || "on-request",
       name: null,
@@ -81,16 +99,26 @@ rl.on("line", (line) => {
     return send({ jsonrpc: "2.0", id, result: { ok: true } });
   }
 
+  if (method === "thread/read") {
+    const thread = threadMeta.get(params.threadId) || savedThreads.get(params.threadId);
+    if (thread) return send({ jsonrpc: "2.0", id, result: { thread } });
+  }
+
   if (method === "thread/resume") {
-    const m = threadMeta.get(params.threadId) || {
+    const loaded = threadMeta.get(params.threadId);
+    if (loaded) return send({ jsonrpc: "2.0", id, result: { thread: loaded, ...loaded } });
+    const saved = savedThreads.get(params.threadId);
+    const m = {
+      ...saved,
       id: params.threadId,
-      source: "cli",
-      cwd: params.cwd || process.cwd(),
-      model: params.model || "mock-model",
-      sandbox: params.sandbox || "workspace-write",
-      approvalPolicy: params.approvalPolicy || "on-request",
-      name: "resumed",
+      source: saved?.source || "cli",
+      cwd: params.cwd || saved?.cwd || process.cwd(),
+      model: params.model || saved?.model || "mock-model",
+      sandbox: params.sandbox || saved?.sandbox || "workspace-write",
+      approvalPolicy: params.approvalPolicy || saved?.approvalPolicy || "on-request",
+      name: saved?.name || "resumed",
     };
+    if (params.config) m.reasoningEffort = params.config.model_reasoning_effort;
     threadMeta.set(m.id, m);
     return send({ jsonrpc: "2.0", id, result: { thread: m, ...m } });
   }
@@ -103,6 +131,7 @@ rl.on("line", (line) => {
       source: "cli",
       cwd: params.cwd || src.cwd || process.cwd(),
       model: params.model || src.model || "mock-model",
+      ...(params.config && { reasoningEffort: params.config.model_reasoning_effort }),
       sandbox: params.sandbox || src.sandbox || "workspace-write",
       approvalPolicy: params.approvalPolicy || src.approvalPolicy || "on-request",
       name: null,
@@ -151,6 +180,17 @@ rl.on("line", (line) => {
     const turnId = `turn-${turnSeq++}`;
     lastTurnByThread.set(tid, turnId);
     const promptText = (params.input || []).map((x) => x.text || "").join("\n");
+
+    if (promptText === "mock_transfer_settings") {
+      const notify = (method, data) => send({ jsonrpc: "2.0", method, params: { threadId: tid, ...data } });
+      notify("turn/started", { turn: { id: turnId } });
+      notify("thread/settings/updated", { threadSettings: null });
+      notify("thread/settings/updated", { threadSettings: { model: "next-choice", effort: "low" } });
+      notify("thread/settings/updated", { turnId: prevTurnId || "stale", threadSettings: { model: "stale-choice", effort: "high" } });
+      notify("model/rerouted", { turnId: prevTurnId || "stale", toModel: "stale-reroute" });
+      notify("model/rerouted", { turnId, toModel: "actual-reroute" });
+      return send({ jsonrpc: "2.0", id, result: { turn: { id: turnId } } });
+    }
 
     // Special full-terminal queue setup: emit 50 completed turns BEFORE starting the silent turn
     if (promptText === "emit_50_terminals_then_silent") {

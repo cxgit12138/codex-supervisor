@@ -7,6 +7,7 @@
  */
 
 import { createPanelAccess } from "./panel-access.mjs";
+import { createPreferences, openDesktop } from "../../../lib/preferences.mjs";
 import http from "node:http";
 import net from "node:net";
 import fs from "node:fs";
@@ -298,14 +299,16 @@ function logDaemon(msg) {
  * with ONLY current user SID + SYSTEM via .NET SecurityIdentifier (stripping
  * both inherited and stray explicit ACEs), verify by SID, then reset children.
  */
-function hardenStateDirPermissions() {
+function secureDirectory(dir) {
   if (process.platform !== "win32") {
-    validateAndCanonicalizePosixStatePath(STATE_DIR);
-    fs.chmodSync(STATE_DIR, 0o700);
-    fs.chmodSync(LOGS_DIR, 0o700);
+    const physical = validateAndCanonicalizePosixStatePath(dir);
+    fs.mkdirSync(physical, { recursive: true, mode: 0o700 });
+    fs.chmodSync(physical, 0o700);
     return;
   }
-  runWindowsAclScript("harden", STATE_DIR);
+  runWindowsAclScript("check_only", dir);
+  fs.mkdirSync(dir, { recursive: true });
+  runWindowsAclScript("harden", dir);
 }
 
 function isPidAlive(pid) {
@@ -531,7 +534,16 @@ if (!(await acquireStartupLock())) {
 }
 
 // Harden NTFS DACL ONLY after owning the startup lock, and BEFORE creating HOOKS_DIR or writing secrets
-hardenStateDirPermissions();
+if (process.platform === "win32") runWindowsAclScript("harden", STATE_DIR);
+else {
+  secureDirectory(STATE_DIR);
+  fs.chmodSync(LOGS_DIR, 0o700);
+}
+// New children inherit the already-checked private state directory's permissions.
+for (const name of ["bindings", "session-settings"]) {
+  fs.mkdirSync(path.join(STATE_DIR, name), { recursive: true, mode: 0o700 });
+}
+const preferences = createPreferences(STATE_DIR, secureDirectory, writeJsonAtomic, logDaemon);
 
 function initInstanceHooksDir() {
   fs.mkdirSync(HOOKS_DIR, { recursive: true, mode: 0o700 });
@@ -1437,6 +1449,9 @@ function getThreadState(threadId, { recoverCold = false } = {}) {
       effort: ident?.effort ?? evMeta?.effort ?? null,
       activeTurnModel: null,
       activeTurnEffort: null,
+      activeTurnReportedModel: false,
+      activeTurnReportedEffort: false,
+      settingsRevision: 0,
       hasUnobservedActiveTurn: false,
       sandbox: ident?.sandbox ?? null,
       approvalPolicy: ident?.approvalPolicy ?? null,
@@ -2785,6 +2800,8 @@ function ensureTurnStarted(st, turnId, { source = "notification", emitEvent = fa
   st.activeTurnId = turnId;
   st.activeTurnModel = st.model;
   st.activeTurnEffort = st.effort;
+  st.activeTurnReportedModel = false;
+  st.activeTurnReportedEffort = false;
   st.hasUnobservedActiveTurn = false;
   st.lastTurnId = turnId;
   st.status = "running";
@@ -3812,6 +3829,41 @@ function processServerNotification(msg) {
     const st = getThreadState(threadId);
     const turnId = p.turn?.id || p.turnId || null;
     ensureTurnStarted(st, turnId, { source: "notification", emitEvent: true });
+    return;
+  }
+
+  if (method === "thread/settings/updated" && threadId) {
+    if (!p.threadSettings) return;
+    const st = getThreadState(threadId);
+    if (p.turnId && p.turnId !== st.activeTurnId) return;
+    const { model } = p.threadSettings;
+    const effort = p.threadSettings.effort === undefined && model && model !== st.model
+      ? null : p.threadSettings.effort;
+    if (model) st.model = model;
+    if (effort !== undefined) st.effort = effort;
+    st.settingsRevision++;
+    syncIdentityMetadata(st);
+    if (p.turnId) {
+      if (model) {
+        st.activeTurnModel = model;
+        st.activeTurnReportedModel = true;
+      }
+      if (effort !== undefined) {
+        st.activeTurnEffort = effort;
+        st.activeTurnReportedEffort = true;
+      }
+    }
+    appendThreadLog(st, { kind: "thread_settings", turnId: p.turnId, model, effort });
+    return;
+  }
+
+  if (method === "model/rerouted" && threadId) {
+    const st = threads.get(threadId);
+    if (p.turnId && p.turnId === st?.activeTurnId && p.toModel) {
+      st.activeTurnModel = p.toModel;
+      st.activeTurnReportedModel = true;
+      appendThreadLog(st, { kind: "model_rerouted", turnId: p.turnId, model: p.toModel });
+    }
     return;
   }
 
@@ -4940,24 +4992,98 @@ function resolveNextModelAndEffort(st, body) {
   return { model: nextModel, effort: nextEffort };
 }
 
-function commitAdmittedTurnModelAndEffort(st, turnId, admitted, snapshot, isSameTurnAppend = false) {
+function withPreferredModel(body, selection, defaults = {}, inheritedModel) {
+  const preferredModel = selection.model || defaults.model;
+  const model = body.model || preferredModel;
+  const effort = body.effort || (body.model && (preferredModel || inheritedModel) && body.model !== (preferredModel || inheritedModel)
+    ? undefined : selection.effort || defaults.effort);
+  return { ...body, model, effort };
+}
+
+function currentPanelThread(scope) {
+  const bound = preferences.bound(scope.owner);
+  return scope.threadIds.includes(bound) ? bound : scope.anchor;
+}
+
+function rememberBinding(st) {
+  try {
+    preferences.bind(st.ownerConversationId, st.threadId);
+  } catch (err) {
+    logDaemon(`保存当前对话绑定失败：${err.message}`);
+  }
+}
+
+function sessionSelection(st, body) {
+  return st.ownerConversationId === normalizeConversationId(body.ownerConversationId)
+    ? preferences.selection(st.ownerConversationId, st.threadId) : {};
+}
+
+function consumeSelection(owner, threadId, selection) {
+  if (!Object.keys(selection).length) return;
+  const latest = preferences.selection(owner, threadId);
+  const clear = Object.fromEntries(Object.entries(selection)
+    .filter(([key, value]) => latest[key] === value).map(([key]) => [key, ""]));
+  if (!Object.keys(clear).length) return;
+  try {
+    preferences.saveSelection(owner, threadId, clear);
+  } catch (err) {
+    logDaemon(`清理已应用的会话设置失败：${err.message}`);
+  }
+}
+
+function maybeOpenDesktop(threadId) {
+  if (preferences.settings().openDesktop) openDesktop(threadId);
+}
+
+async function modelList(limit) {
+  const data = await rpcCall("model/list", { limit });
+  return (data.data || data.models || []).map(m => ({
+    id: m.id || m.model || m.slug,
+    displayName: m.displayName || m.id,
+    defaultReasoningEffort: m.defaultReasoningEffort || null,
+    supportedReasoningEfforts: (m.supportedReasoningEfforts || []).map(item => item.reasoningEffort),
+    isDefault: Boolean(m.isDefault),
+  }));
+}
+
+async function panelEffortCheck() {
+  const models = await modelList(100);
+  const { config } = await rpcCall("config/read", { includeLayers: false });
+  return ({ model: modelId, effort }) => {
+    if (!effort) return;
+    const selected = modelId || config.model;
+    const model = models.find(item => selected ? item.id === selected : item.isDefault);
+    const options = model ? [model] : models;
+    if (!options.some(item => item.supportedReasoningEfforts.includes(effort))) {
+      throw Object.assign(new Error("模型不支持该思考强度。"), { statusCode: 400 });
+    }
+  };
+}
+
+function commitAdmittedTurnModelAndEffort(st, turnId, admitted, ctx, isSameTurnAppend = false) {
   const committed =
     Boolean(turnId) &&
     (admitted || (st.completedTurnIds.has(turnId) && !st.supersededTurnIds.has(turnId) && st.lastTurnId === turnId));
-  if (!committed) return { committed: false, turnConfigApplied: false };
-  st.model = snapshot.model;
-  st.effort = snapshot.effort;
+  if (!committed) return { committed: false, turnConfigApplied: false, threadConfigApplied: false };
+  const { snapshot } = ctx;
+  const threadConfigApplied = st.settingsRevision === ctx.settingsRevision;
+  if (threadConfigApplied) {
+    st.model = snapshot.model;
+    st.effort = snapshot.effort;
+    syncIdentityMetadata(st);
+  }
   const turnConfigApplied = !isSameTurnAppend;
   if (turnConfigApplied && st.activeTurnId === turnId) {
-    st.activeTurnModel = snapshot.model;
-    st.activeTurnEffort = snapshot.effort;
+    if (!st.activeTurnReportedModel) st.activeTurnModel = snapshot.model;
+    if (!st.activeTurnReportedEffort) st.activeTurnEffort = snapshot.effort;
   }
-  return { committed: true, turnConfigApplied };
+  return { committed: true, turnConfigApplied, threadConfigApplied };
 }
 
 function prepareTurnStartContext(st, body, explicitSnapshot = null) {
   return {
     snapshot: explicitSnapshot || resolveNextModelAndEffort(st, body),
+    settingsRevision: st.settingsRevision,
     preActiveTurnId: st.activeTurnId,
     preWasBusy: Boolean(
       st.activeTurnId ||
@@ -4977,7 +5103,7 @@ function finalizeTurnStart(st, turnId, ctx) {
   const admitted = markTurnStartedIfNotFinished(st, turnId, ctx.expectedEpoch);
   const createdFreshByRpc = Boolean(admitted && !wasActiveBeforeMark && !wasKnownBeforeRpc);
   const confirmedNewTurn = !ctx.preWasBusy && (createdFreshByRpc || sawFreshTurnStartedNotif);
-  return commitAdmittedTurnModelAndEffort(st, turnId, admitted, ctx.snapshot, !confirmedNewTurn);
+  return commitAdmittedTurnModelAndEffort(st, turnId, admitted, ctx, !confirmedNewTurn);
 }
 
 function isNoActiveTurnError(err) {
@@ -5682,13 +5808,47 @@ async function handleApi(req, res) {
     }
   }
 
-  if (url.pathname === "/panel/scope" && req.method === "POST") {
+  const panelRoute = url.pathname.slice("/panel/".length);
+  const panelFields = { scope: [], settings: ["patch"], "session-settings": ["threadId", "patch"], models: [] };
+  if (url.pathname.startsWith("/panel/") && Object.hasOwn(panelFields, panelRoute) && req.method === "POST") {
     try {
       const body = await readJsonBody(req);
-      if (!auth.startsWith("Panel ") || Object.keys(body).length > 0) {
+      if (!auth.startsWith("Panel ") || Object.keys(body).some(key => !panelFields[panelRoute].includes(key))) {
         return jsonResponse(res, 403, { error: "没有这个会话的面板授权。" });
       }
       const scope = panelAccess.scope(auth.slice(6));
+      const currentThreadId = currentPanelThread(scope);
+      const validateSelection = body.patch?.effort !== "" &&
+        (body.patch?.model !== undefined || body.patch?.effort !== undefined);
+      if (panelRoute === "settings") {
+        if (body.patch === undefined) return jsonResponse(res, 200, preferences.settings());
+        const validateEffort = validateSelection ? await panelEffortCheck() : undefined;
+        const settings = await preferences.saveSettings(body.patch, value => {
+          panelAccess.scope(auth.slice(6));
+          validateEffort?.(value);
+        });
+        return jsonResponse(res, 200, settings);
+      }
+      if (panelRoute === "models") {
+        const models = await modelList(100);
+        const { config } = await rpcCall("config/read", { includeLayers: false });
+        panelAccess.scope(auth.slice(6));
+        return jsonResponse(res, 200, { models, configuredModel: config.model, configuredEffort: config.model_reasoning_effort });
+      }
+      if (panelRoute === "session-settings") {
+        if (body.threadId !== currentThreadId) return jsonResponse(res, 403, { error: "当前会话已切换，请刷新后重试。" });
+        const validateEffort = validateSelection ? await panelEffortCheck() : undefined;
+        if (validateEffort) {
+          const latest = panelAccess.scope(auth.slice(6));
+          if (currentPanelThread(latest) !== currentThreadId) return jsonResponse(res, 403, { error: "当前会话已切换，请刷新后重试。" });
+        }
+        const selection = preferences.saveSelection(scope.owner, currentThreadId, body.patch, ({ model, effort }) => {
+          if (!validateEffort || !effort) return;
+          validateEffort({ effort, model: model || threads.get(currentThreadId)?.model ||
+            threadIdentities.get(currentThreadId)?.model || preferences.settings().model });
+        });
+        return jsonResponse(res, 200, { selection });
+      }
       const roots = new Set(scope.threadIds);
       const inScope = st => roots.has(st.threadId) ||
         (st.isSubagent && roots.has(st.rootParentThreadId));
@@ -5696,7 +5856,10 @@ async function handleApi(req, res) {
         threads: Array.from(threads.values()).filter(inScope).map(st => buildCompactSummary(st)),
         pendingRequests: listPendingRequests().filter(request => roots.has(request.threadId)),
       };
-      return jsonResponse(res, 200, { threadId: scope.threadId, threadIds: scope.threadIds, liveStatus });
+      return jsonResponse(res, 200, {
+        threadId: scope.threadId, threadIds: scope.threadIds, liveStatus, currentThreadId,
+        selection: preferences.selection(scope.owner, currentThreadId), defaults: preferences.settings(),
+      });
     } catch (err) {
       return jsonResponse(res, err.statusCode || 500, { error: err.message });
     }
@@ -5804,14 +5967,7 @@ async function handleApi(req, res) {
     }
     if (url.pathname === "/models" && req.method === "GET") {
       const limit = Number(url.searchParams.get("limit") || 30);
-      const data = await rpcCall("model/list", { limit });
-      const items = (data.data || data.models || []).map((m) => ({
-        id: m.id || m.model || m.slug,
-        displayName: m.displayName || m.id,
-        defaultReasoningEffort: m.defaultReasoningEffort || null,
-        isDefault: Boolean(m.isDefault),
-      }));
-      return jsonResponse(res, 200, { models: items });
+      return jsonResponse(res, 200, { models: await modelList(limit) });
     }
 
     if (url.pathname === "/threads" && req.method === "GET") {
@@ -5851,7 +6007,10 @@ async function handleApi(req, res) {
     }
 
     if (url.pathname === "/start" && req.method === "POST") {
-      const body = await readJsonBody(req);
+      const requested = await readJsonBody(req);
+      const owner = normalizeConversationId(requested.ownerConversationId);
+      const selection = preferences.selection(owner, null);
+      const body = withPreferredModel(requested, selection, preferences.settings());
       const reqMode = validateMode(body.mode);
       const startParams = {
         dynamicTools: [SUPERVISOR_DYNAMIC_TOOL],
@@ -5861,6 +6020,7 @@ async function handleApi(req, res) {
       };
       if (body.cwd) startParams.cwd = body.cwd;
       if (body.model) startParams.model = body.model;
+      if (body.effort) startParams.config = { model_reasoning_effort: body.effort };
       if (body.sandbox) startParams.sandbox = body.sandbox;
       if (body.approvalPolicy) startParams.approvalPolicy = body.approvalPolicy;
       if (body.ephemeral !== undefined) startParams.ephemeral = Boolean(body.ephemeral);
@@ -5879,7 +6039,7 @@ async function handleApi(req, res) {
         const effCwd = thRes.cwd || thRes.thread?.cwd || body.cwd || null;
         const effModel = thRes.model || body.model || null;
         const startRespEffort = extractResponseEffort(thRes);
-        const effEffort = startRespEffort !== undefined ? startRespEffort : null;
+        const effEffort = startRespEffort !== undefined ? startRespEffort : body.effort || null;
         const effSandbox = normalizeSandboxPolicy(thRes.sandbox) || body.sandbox || null;
         const effApproval = normalizeApprovalPolicy(thRes.approvalPolicy) || body.approvalPolicy || null;
 
@@ -5948,11 +6108,14 @@ async function handleApi(req, res) {
             effortExplicit: true,
             committed: commitInfo.committed,
             turnConfigApplied: commitInfo.turnConfigApplied,
+            threadConfigApplied: commitInfo.threadConfigApplied,
             mode: reqMode,
             prompt: body.prompt,
           });
         }
 
+        rememberBinding(st);
+        consumeSelection(owner, null, selection);
         return {
           instanceId: INSTANCE_ID,
           threadId,
@@ -5963,6 +6126,7 @@ async function handleApi(req, res) {
           logPath: st.logPath,
         };
       });
+      if (result.turnId) maybeOpenDesktop(result.threadId);
       return jsonResponse(res, 200, result);
     }
 
@@ -5994,19 +6158,39 @@ async function handleApi(req, res) {
         const wasAlreadyManagedRoot = lockIdentBefore?.kind === "managed_root";
         // R4 P0 #1: Distinguish verified roots from provisional source-less roots so a second /resume never permanently verifies without positive top-level evidence
         const wasAlreadyVerifiedRoot = wasAlreadyManagedRoot && lockIdentBefore.sourceVerified !== false;
+        const overrides = {};
+        if (body.cwd) overrides.cwd = body.cwd;
+        if (body.model) overrides.model = body.model;
+        if (body.sandbox) overrides.sandbox = body.sandbox;
+        if (body.approvalPolicy) overrides.approvalPolicy = body.approvalPolicy;
+        if (body.effort) overrides.config = { model_reasoning_effort: body.effort };
+        const configRequested = Object.keys(overrides).length > 0;
+        const existingOwner = threadOwners.get(body.threadId)?.ownerConversationId;
+        if (body.claimOwner && !reqConvId) {
+          throw Object.assign(new Error("resume --claim requires ANTIGRAVITY_CONVERSATION_ID (ownerConversationId)."), { statusCode: 400 });
+        }
+        if (!body.claimOwner && existingOwner && existingOwner !== reqConvId && (configRequested || body.prompt)) {
+          throw Object.assign(new Error("Only the owning conversation may resume this thread with overrides."), { statusCode: 403 });
+        }
+
         const reservedBuf = !wasAlreadyManagedRoot ? getOrCreatePendingBuffer(body.threadId, { forResume: true }) : null;
         if (reservedBuf) reservedBuf.reservedByResume = true;
-
-        const params = { threadId: body.threadId, excludeTurns: true };
-        if (body.cwd) params.cwd = body.cwd;
-        if (body.model) params.model = body.model;
-        if (body.sandbox) params.sandbox = body.sandbox;
-        if (body.approvalPolicy) params.approvalPolicy = body.approvalPolicy;
-
         activeAdmissionOps += 1;
+        let readSource = { kind: "unknown", rawKind: null };
         let resData;
         try {
-          resData = await rpcCall("thread/resume", params);
+          const claiming = body.claimOwner && existingOwner !== reqConvId;
+          if (configRequested && (!wasAlreadyVerifiedRoot || claiming)) {
+            // thread/read keeps the thread unloaded, so the first resume can still apply overrides.
+            const read = await rpcCall("thread/read", { threadId: body.threadId, includeTurns: false }, 5000);
+            readSource = parseSessionSource(read.thread.source);
+            if (read.thread.id !== body.threadId || isSubagentOrIgnoredKind(threadIdentities.get(body.threadId)?.kind) ||
+                (!wasAlreadyVerifiedRoot && readSource.kind !== "top_level")) {
+              throw Object.assign(new Error("Resume overrides require confirmed top-level source identity."), { statusCode: 409 });
+            }
+            if (claiming) resumeOwnerAction(read);
+          }
+          resData = await rpcCall("thread/resume", { threadId: body.threadId, excludeTurns: true, ...overrides });
         } catch (err) {
           if (reservedBuf) {
             reservedBuf.reservedByResume = false;
@@ -6037,12 +6221,11 @@ async function handleApi(req, res) {
 
         const respSource = parseSessionSource(resData.thread?.source ?? resData.source);
         let bufSource = pendingThreadBuffers.get(body.threadId)?.sourceHint || null;
-        let readSource = { kind: "unknown", rawKind: null };
 
         // R3 P0 #1 + R4 P0 #1 + R4 P1 #2:
         // Probe thread/read whenever root is NOT yet verified and source is still unknown.
         // Only fall back on explicit unsupported-method RPC error; propagate transport/timeout/teardown errors!
-        if (!wasAlreadyVerifiedRoot && respSource.kind === "unknown" && (!bufSource || bufSource.kind === "unknown")) {
+        if (!wasAlreadyVerifiedRoot && readSource.kind === "unknown" && respSource.kind === "unknown" && (!bufSource || bufSource.kind === "unknown")) {
           if (reservedBuf) reservedBuf.reservedByResume = true;
           activeAdmissionOps += 1;
           try {
@@ -6159,22 +6342,39 @@ async function handleApi(req, res) {
           throw err;
         }
 
-        const effCwd = resData.cwd || resData.thread?.cwd || null;
-        const effSandbox = normalizeSandboxPolicy(resData.sandbox);
-        const effApproval = normalizeApprovalPolicy(resData.approvalPolicy);
-
-        // Enforce explicit safety constraints if upstream ignored overrides on an already-loaded thread
-        const mismatches = [];
-        if (body.sandbox && effSandbox && normalizeSandboxPolicy(body.sandbox) !== effSandbox) {
-          mismatches.push(`sandbox requested=${body.sandbox} effective=${effSandbox}`);
-        }
-        if (body.approvalPolicy && effApproval && normalizeApprovalPolicy(body.approvalPolicy) !== effApproval) {
-          mismatches.push(`approvalPolicy requested=${body.approvalPolicy} effective=${effApproval}`);
-        }
-        if (body.cwd && effCwd && normalizeCwd(body.cwd) !== normalizeCwd(effCwd)) {
-          mismatches.push(`cwd requested=${body.cwd} effective=${effCwd}`);
+        function resumeSettings(response) {
+          return {
+            cwd: response.cwd || response.thread?.cwd || null,
+            model: response.model,
+            effort: extractResponseEffort(response),
+            sandbox: normalizeSandboxPolicy(response.sandbox),
+            approvalPolicy: normalizeApprovalPolicy(response.approvalPolicy),
+          };
         }
 
+        function constraintMismatches({ cwd: effCwd, sandbox: effSandbox, approvalPolicy: effApproval, model, effort }) {
+          const mismatches = [];
+          if (body.sandbox && effSandbox && normalizeSandboxPolicy(body.sandbox) !== effSandbox) {
+            mismatches.push(`sandbox requested=${body.sandbox} effective=${effSandbox}`);
+          }
+          if (body.approvalPolicy && effApproval && normalizeApprovalPolicy(body.approvalPolicy) !== effApproval) {
+            mismatches.push(`approvalPolicy requested=${body.approvalPolicy} effective=${effApproval}`);
+          }
+          if (body.cwd && effCwd && normalizeCwd(body.cwd) !== normalizeCwd(effCwd)) {
+            mismatches.push(`cwd requested=${body.cwd} effective=${effCwd}`);
+          }
+          // With a prompt, turn/start applies these two choices directly.
+          if (!body.prompt && body.model && body.model !== model) {
+            mismatches.push(`model requested=${body.model} effective=${model}`);
+          }
+          if (!body.prompt && body.effort && body.effort !== effort) {
+            mismatches.push(`effort requested=${body.effort} effective=${effort}`);
+          }
+          return mismatches;
+        }
+
+        const effective = resumeSettings(resData);
+        const mismatches = constraintMismatches(effective);
         if (mismatches.length > 0) {
           if (!wasAlreadyManagedRoot) {
             discardPendingBuffer(body.threadId, "resume_constraint_mismatch");
@@ -6183,13 +6383,6 @@ async function handleApi(req, res) {
           err.statusCode = 409;
           throw err;
         }
-
-        // 2. Side-effect-free activity view combining existing state, upstream snapshot, and buffered early events
-        const existingSt = threads.get(body.threadId) || null;
-        const existingOwnerRec = threadOwners.get(body.threadId) || null;
-        const currentOwnerId = existingSt ? existingSt.ownerConversationId : (existingOwnerRec?.ownerConversationId ?? null);
-        const currentOwnerGen = existingSt ? existingSt.ownerGen : (existingOwnerRec?.ownerGen ?? 0);
-        const activityView = computeBufferedActivityView(body.threadId, resData, existingSt);
 
         // R5 P0: Unverified provisional roots stay strictly observation-only — NEVER bind owner or send prompts!
         if (!sourceVerified) {
@@ -6211,10 +6404,13 @@ async function handleApi(req, res) {
           }
         }
 
-        // 3. Synchronous ownership claim/transfer checks BEFORE mutating state or replaying buffer
-        pruneExpiredBatchesAndNotifications();
-        let ownerAction = "none"; // "none" | "adopt_unowned" | "transfer_owned"
-        if (sourceVerified && reqConvId) {
+        function resumeOwnerAction(response) {
+          pruneExpiredBatchesAndNotifications();
+          const existingSt = threads.get(body.threadId);
+          const owner = threadOwners.get(body.threadId);
+          const currentOwnerId = existingSt ? existingSt.ownerConversationId : owner?.ownerConversationId;
+          const currentOwnerGen = existingSt ? existingSt.ownerGen : owner?.ownerGen;
+          const activityView = computeBufferedActivityView(body.threadId, response, existingSt);
           if (!currentOwnerId) {
             const hasWaiters = existingSt ? existingSt.waiters.size > 0 : false;
             const hasBatch = hasActiveBatchForThread(body.threadId);
@@ -6225,9 +6421,8 @@ async function handleApi(req, res) {
               !activityView.indeterminate &&
               !hasWaiters &&
               !hasBatch;
-            if (canAdopt) {
-              ownerAction = "adopt_unowned";
-            } else if (body.claimOwner) {
+            if (canAdopt) return "adopt_unowned";
+            if (body.claimOwner) {
               if (!wasAlreadyManagedRoot) discardPendingBuffer(body.threadId, "resume_claim_busy");
               const err = new Error("Cannot claim unowned thread while it has an active turn, waiter, or in-flight batch.");
               err.statusCode = 409;
@@ -6248,38 +6443,31 @@ async function handleApi(req, res) {
               err.statusCode = 409;
               throw err;
             }
-            ownerAction = "transfer_owned";
+            return "transfer_owned";
           }
-        } else if (body.claimOwner) {
-          if (!wasAlreadyManagedRoot) discardPendingBuffer(body.threadId, "resume_claim_no_conv");
-          const err = new Error("resume --claim requires ANTIGRAVITY_CONVERSATION_ID (ownerConversationId).");
-          err.statusCode = 400;
-          throw err;
+          return "none";
         }
 
+        const existingSt = threads.get(body.threadId);
+        const ownerAction = sourceVerified && reqConvId ? resumeOwnerAction(resData) : "none";
         // 4. Commit managed_root identity, metadata, and owner synchronously
         commitManagedRootIdentity(body.threadId, {
           sourceVerified,
           sourceKind: effectiveSource.rawKind || (sourceVerified ? "top_level" : "unknown"),
           name: resData.thread?.name || existingSt?.name || null,
-          cwd: effCwd || existingSt?.cwd || null,
-          model: resData.model || existingSt?.model || null,
-          sandbox: effSandbox || existingSt?.sandbox || null,
-          approvalPolicy: effApproval || existingSt?.approvalPolicy || null,
+          cwd: effective.cwd || existingSt?.cwd || null,
+          model: effective.model || existingSt?.model || null,
+          sandbox: effective.sandbox || existingSt?.sandbox || null,
+          approvalPolicy: effective.approvalPolicy || existingSt?.approvalPolicy || null,
         });
         const st = getThreadState(body.threadId, { recoverCold: true });
-        const prevModel = st.model;
-        const nextModel = resData.model || st.model;
-        const resumeRespEffort = extractResponseEffort(resData);
-        st.cwd = effCwd || st.cwd;
-        st.model = nextModel;
-        if (resumeRespEffort !== undefined) {
-          st.effort = resumeRespEffort;
-        } else if (nextModel !== prevModel) {
-          st.effort = null;
-        }
-        st.sandbox = effSandbox || st.sandbox;
-        st.approvalPolicy = effApproval || st.approvalPolicy;
+        const previousModel = st.model;
+        st.cwd = effective.cwd || st.cwd;
+        st.model = effective.model || st.model;
+        if (effective.effort !== undefined) st.effort = effective.effort;
+        else if (st.model !== previousModel) st.effort = null;
+        st.sandbox = effective.sandbox || st.sandbox;
+        st.approvalPolicy = effective.approvalPolicy || st.approvalPolicy;
         st.name = resData.thread?.name || st.name;
         const resumedStatusType = resData.thread?.status?.type || null;
         if (resumedStatusType === "active" && !st.activeTurnId) {
@@ -6368,11 +6556,13 @@ async function handleApi(req, res) {
             effortExplicit: true,
             committed: commitInfo.committed,
             turnConfigApplied: commitInfo.turnConfigApplied,
+            threadConfigApplied: commitInfo.threadConfigApplied,
             mode: reqMode,
             prompt: body.prompt,
           });
         }
 
+        if (sourceVerified && st.ownerConversationId === reqConvId) rememberBinding(st);
         return {
           instanceId: INSTANCE_ID,
           threadId: body.threadId,
@@ -6403,6 +6593,7 @@ async function handleApi(req, res) {
       const params = { threadId: body.threadId, excludeTurns: true };
       if (body.cwd) params.cwd = body.cwd;
       if (body.model) params.model = body.model;
+      if (body.effort) params.config = { model_reasoning_effort: body.effort };
       if (body.sandbox) params.sandbox = body.sandbox;
       if (body.approvalPolicy) params.approvalPolicy = body.approvalPolicy;
       if (body.ephemeral !== undefined) params.ephemeral = Boolean(body.ephemeral);
@@ -6515,6 +6706,7 @@ async function handleApi(req, res) {
               effortExplicit: true,
               committed: commitInfo.committed,
               turnConfigApplied: commitInfo.turnConfigApplied,
+              threadConfigApplied: commitInfo.threadConfigApplied,
               mode: reqMode,
               prompt: body.prompt,
             });
@@ -6524,6 +6716,7 @@ async function handleApi(req, res) {
           }
         }
 
+        rememberBinding(st);
         return {
           instanceId: INSTANCE_ID,
           sourceThreadId: body.threadId,
@@ -6540,17 +6733,19 @@ async function handleApi(req, res) {
     }
 
     if (url.pathname === "/send" && req.method === "POST") {
-      const body = await readJsonBody(req);
-      if (!body.threadId || !body.prompt) {
+      const requested = await readJsonBody(req);
+      if (!requested.threadId || !requested.prompt) {
         return jsonResponse(res, 400, { error: "threadId and prompt required" });
       }
-      assertControllableManagedRoot(body.threadId, "send");
-      const reqMode = validateMode(body.mode);
-      const out = await withThreadLock(body.threadId, async () => {
+      assertControllableManagedRoot(requested.threadId, "send");
+      const reqMode = validateMode(requested.mode);
+      const out = await withThreadLock(requested.threadId, async () => {
         // R4 P0 #2: Recheck authority inside lock and fence in-flight RPC commit with routingGen
-        assertControllableManagedRoot(body.threadId, "send");
-        const capturedRoutingGen = getThreadRoutingGen(body.threadId);
-        const st = getThreadState(body.threadId, { recoverCold: true });
+        assertControllableManagedRoot(requested.threadId, "send");
+        const capturedRoutingGen = getThreadRoutingGen(requested.threadId);
+        const st = getThreadState(requested.threadId, { recoverCold: true });
+        const selection = sessionSelection(st, requested);
+        const body = withPreferredModel(requested, selection, {}, st.model);
         const cursorBefore = st.nextSeq - 1;
         const turnParams = {
           threadId: body.threadId,
@@ -6573,6 +6768,10 @@ async function handleApi(req, res) {
         const turnId = tRes.turn?.id || tRes.turnId || null;
         const commitInfo = finalizeTurnStart(st, turnId, turnCtx);
         if (st.ownerConversationId) refreshConversationFlags(st.ownerConversationId);
+        if (commitInfo.committed) {
+          consumeSelection(st.ownerConversationId, st.threadId, selection);
+          if (st.ownerConversationId === normalizeConversationId(body.ownerConversationId)) rememberBinding(st);
+        }
         appendThreadLog(st, {
           kind: "supervisor_prompt",
           action: "send",
@@ -6582,6 +6781,7 @@ async function handleApi(req, res) {
           effortExplicit: true,
           committed: commitInfo.committed,
           turnConfigApplied: commitInfo.turnConfigApplied,
+          threadConfigApplied: commitInfo.threadConfigApplied,
           mode: reqMode,
           prompt: body.prompt,
         });
@@ -6593,6 +6793,7 @@ async function handleApi(req, res) {
           status: st.status,
         };
       });
+      if (out.turnId) maybeOpenDesktop(out.threadId);
       return jsonResponse(res, 200, out);
     }
 
@@ -6626,10 +6827,14 @@ async function handleApi(req, res) {
         if (!expectedTurnId) {
           if (body.fallbackSend && !explicitTurnId) {
             const cursorBefore = st.nextSeq - 1;
-            const turnCtx = prepareTurnStartContext(st, body, { model: st.model, effort: st.effort });
+            const selection = sessionSelection(st, body);
+            const next = withPreferredModel(body, selection, {}, st.model);
+            const turnCtx = prepareTurnStartContext(st, next);
             const tRes = await rpcCall("turn/start", {
               threadId: body.threadId,
               input: makeTextInput(body.prompt),
+              model: next.model,
+              effort: next.effort,
             });
             assertRoutingGenUnchanged(body.threadId, capturedRoutingGen, "steer_fallback");
             if (threads.get(body.threadId) !== st) {
@@ -6639,6 +6844,7 @@ async function handleApi(req, res) {
             }
             const turnId = tRes.turn?.id || tRes.turnId || null;
             const commitInfo = finalizeTurnStart(st, turnId, turnCtx);
+            if (commitInfo.committed) consumeSelection(st.ownerConversationId, st.threadId, selection);
             if (st.ownerConversationId) refreshConversationFlags(st.ownerConversationId);
             appendThreadLog(st, {
               kind: "supervisor_prompt",
@@ -6649,6 +6855,7 @@ async function handleApi(req, res) {
               effortExplicit: true,
               committed: commitInfo.committed,
               turnConfigApplied: commitInfo.turnConfigApplied,
+              threadConfigApplied: commitInfo.threadConfigApplied,
               prompt: body.prompt,
             });
             return {
@@ -6698,10 +6905,14 @@ async function handleApi(req, res) {
           if (body.fallbackSend && !explicitTurnId && !st.activeTurnId && isNoActiveTurnError(err)) {
             assertRoutingGenUnchanged(body.threadId, capturedRoutingGen, "steer_fallback");
             const fbCursorBefore = st.nextSeq - 1;
-            const turnCtx = prepareTurnStartContext(st, body, { model: st.model, effort: st.effort });
+            const selection = sessionSelection(st, body);
+            const next = withPreferredModel(body, selection, {}, st.model);
+            const turnCtx = prepareTurnStartContext(st, next);
             const tRes = await rpcCall("turn/start", {
               threadId: body.threadId,
               input: makeTextInput(body.prompt),
+              model: next.model,
+              effort: next.effort,
             });
             assertRoutingGenUnchanged(body.threadId, capturedRoutingGen, "steer_fallback");
             if (threads.get(body.threadId) !== st) {
@@ -6711,6 +6922,7 @@ async function handleApi(req, res) {
             }
             const turnId = tRes.turn?.id || tRes.turnId || null;
             const commitInfo = finalizeTurnStart(st, turnId, turnCtx);
+            if (commitInfo.committed) consumeSelection(st.ownerConversationId, st.threadId, selection);
             if (st.ownerConversationId) refreshConversationFlags(st.ownerConversationId);
             appendThreadLog(st, {
               kind: "supervisor_prompt",
@@ -6721,6 +6933,7 @@ async function handleApi(req, res) {
               effortExplicit: true,
               committed: commitInfo.committed,
               turnConfigApplied: commitInfo.turnConfigApplied,
+              threadConfigApplied: commitInfo.threadConfigApplied,
               prompt: body.prompt,
             });
             return {
@@ -6735,6 +6948,7 @@ async function handleApi(req, res) {
           throw err;
         }
       });
+      if (out.turnId) maybeOpenDesktop(out.threadId);
       return jsonResponse(res, 200, out);
     }
 

@@ -9,23 +9,36 @@ import { buildPanelState } from "./panel/main.mjs";
 const directory = path.dirname(fileURLToPath(import.meta.url));
 const resource = { uri: "ui://codex-supervisor/thread.html", name: "Codex Supervisor", mimeType: "text/html;profile=mcp-app" };
 const textField = { type: "string" };
+const selectionFields = { model: textField, effort: textField };
+const patchField = properties => ({ type: "object", properties, additionalProperties: false });
+function appTool(name, description, fields = {}, required = []) {
+  return {
+    name, description,
+    inputSchema: { ...patchField({ ticket: textField, ...fields }), required: ["ticket", ...required] },
+    _meta: { ui: { visibility: ["app"] } },
+  };
+}
 const tools = [
   {
     name: "open_thread", description: "用 codex-ctl panel 返回的 ticket 打开已授权的监管会话。",
     inputSchema: { type: "object", properties: { ticket: textField }, additionalProperties: false },
     _meta: { ui: { resourceUri: resource.uri }, "com.google.antigravity/ui": { entrypoints: [{ type: "aux_pane", title: resource.name }] } },
   },
-  {
-    name: "read_panel", description: "读取已授权的监管会话。",
-    inputSchema: { type: "object", properties: { ticket: textField, threadId: textField, etag: textField }, required: ["ticket"], additionalProperties: false },
-    _meta: { ui: { visibility: ["app"] } },
-  },
+  appTool("read_panel", "读取已授权的监管会话。", { threadId: textField, etag: textField }),
+  appTool("read_settings", "读取插件默认设置。"),
+  appTool("model_catalog", "读取本机 Codex 模型与支持的思考强度。"),
+  appTool("save_settings", "保存插件默认设置。", {
+    patch: patchField({ ...selectionFields, openDesktop: { type: "boolean" } }),
+  }, ["patch"]),
+  appTool("save_session", "为当前监管会话保存下一轮选型。", {
+    threadId: { type: ["string", "null"] }, patch: patchField(selectionFields),
+  }, ["threadId", "patch"]),
 ];
 
 function html() {
   const read = file => fs.readFileSync(path.join(directory, file), "utf8");
   const sdk = gunzipSync(fs.readFileSync(path.join(directory, "vendor/ext-apps-2.0.4.js.gz"))).toString("utf8");
-  const scripts = [sdk, read("panel/app.js"), read("panel/view.js"), read("transport.js")].join("\n");
+  const scripts = [sdk, read("panel/app.js"), read("panel/controls.js"), read("panel/view.js"), read("transport.js")].join("\n");
   return read("panel/index.html")
     .replace("<!-- STYLES -->", () => read("panel/styles.css"))
     .replace("<!-- SCRIPTS -->", () => scripts.replace(/<\/script/gi, "<\\/script"));
@@ -33,6 +46,18 @@ function html() {
 
 function textResult(text) {
   return { content: [{ type: "text", text }] };
+}
+
+function validArgs(schema, value) {
+  return value && typeof value === "object" && !Array.isArray(value) &&
+    (schema.required || []).every(key => Object.hasOwn(value, key)) &&
+    Object.entries(value).every(([key, field]) => {
+      if (!Object.hasOwn(schema.properties, key)) return false;
+      const property = schema.properties[key];
+      const types = Array.isArray(property.type) ? property.type : [property.type];
+      return types.includes(field === null ? "null" : typeof field) &&
+        (property.type !== "object" || validArgs(property, field));
+    });
 }
 
 export async function handle(method, params = {}) {
@@ -53,18 +78,23 @@ export async function handle(method, params = {}) {
     if (tool) {
       const args = params.arguments ?? {};
       try {
-        if (typeof args !== "object" || Array.isArray(args) || Object.entries(args).some(([key, value]) =>
-          !Object.hasOwn(tool.inputSchema.properties, key) || typeof value !== "string")) throw new Error("面板请求参数无效。");
+        if (!validArgs(tool.inputSchema, args)) throw new Error("面板请求参数无效。");
         if (tool.name === "open_thread") {
           if (args.ticket === undefined) return textResult("在当前对话运行 codex-ctl panel 以授权监管会话。");
           await panelRequest("scope", args.ticket, {});
           return textResult("已打开授权的监管会话。");
         }
-        const scope = await panelRequest("scope", args.ticket, {});
-        const state = await buildPanelState({ threadId: args.threadId ?? scope.threadId, etag: args.etag }, {
-          rootIds: scope.threadIds,
-          liveStatusOverride: scope.liveStatus,
-        });
+        const { ticket, threadId, etag, patch } = args;
+        let state;
+        if (tool.name === "read_panel") {
+          const scope = await panelRequest("scope", ticket, {});
+          state = await buildPanelState({ threadId: threadId ?? scope.threadId, etag }, {
+            rootIds: scope.threadIds, liveStatusOverride: scope.liveStatus, home: scope,
+          });
+        }
+        if (tool.name === "model_catalog") state = await panelRequest("models", ticket, {});
+        if (tool.name === "read_settings" || tool.name === "save_settings") state = await panelRequest("settings", ticket, { patch });
+        if (tool.name === "save_session") state = await panelRequest("session-settings", ticket, { threadId, patch });
         return { content: [], structuredContent: state };
       } catch (error) {
         return { ...textResult(error.message), isError: true };

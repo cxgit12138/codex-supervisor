@@ -2,7 +2,7 @@
 
 [![Release](https://img.shields.io/github/v/release/cxgit12138/codex-supervisor?color=blue)](https://github.com/cxgit12138/codex-supervisor/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Node.js](https://img.shields.io/badge/Node.js-%3E%3D22-green.svg)](https://nodejs.org/)
+[![Node.js](https://img.shields.io/badge/Node.js-%3E%3D22.13-green.svg)](https://nodejs.org/)
 [![Zero Dependencies](https://img.shields.io/badge/Dependencies-0-brightgreen.svg)](#)
 
 [中文文档](#中文文档) | [English](#english) | [更新日志 / Changelog](CHANGELOG.md)
@@ -47,7 +47,7 @@
 ### 环境要求
 
 - **Antigravity**（支持插件与 MCP Apps 侧栏）
-- **Node.js >= 22**
+- **Node.js >= 22.13**
 - 本机已安装并登录 **OpenAI Codex**（以下任一即可）：
   - **Codex Desktop App**（Windows 自动发现 `%LOCALAPPDATA%\OpenAI\Codex\bin\*\codex.exe`，macOS 自动发现 `/Applications/Codex.app/Contents/Resources/codex`）
   - **Codex CLI**（`codex` 已加入系统 `PATH`，或通过环境变量 `CODEX_BIN` 手动指定可执行文件路径）
@@ -94,7 +94,7 @@ git clone https://github.com/cxgit12138/codex-supervisor.git "$HOME/.gemini/conf
 
 ### 快速上手
 
-派单后，在所属对话运行 `node $CTL panel <threadId>`，把返回的 `ticket` 交给 `open_thread`，即可打开指定会话。接管或重启 Bridge 后请重新授权。
+派单后，在所属对话运行 `node $CTL panel <threadId>`，把返回的 `ticket` 交给 `open_thread`，即可打开指定会话。派单前也可以在当前对话运行不带线程 ID 的 `node $CTL panel`，授权主页并选择下一轮模型与思考强度。接管或重启 Bridge 后请重新授权。
 
 启用插件后，直接在 Antigravity 对话中用自然语言指挥即可：
 
@@ -143,7 +143,7 @@ codex-supervisor/
 
 | 命令 | 说明 |
 | :--- | :--- |
-| `panel <threadId>` | 为所属对话的主会话申请面板授权 |
+| `panel [threadId]` | 为所属对话申请面板授权 |
 | `models` / `threads` | 列出本地 Codex 可用模型、历史会话与默认配置 |
 | `start` / `send` | 新建会话并派发任务，或在原线程继续追问/返工（支持 `--model` / `--effort` / `--mode plan\|default` / `--sandbox` / `--approval`） |
 | `resume` / `fork` | 接管或无冲突分叉本地已有 Codex 会话（支持 `resume --claim` 对干净线程显式转移自动通知路由） |
@@ -179,7 +179,8 @@ codex-supervisor/
    - 桥接进程 `bridge-daemon.mjs` 会在空闲 **60 分钟后自动退出**；如果结束后想立刻切回 Codex Desktop App 编辑同一会话，可让 Antigravity 执行 `stop`（或运行 `codex-ctl.mjs stop`）立即释放线程写锁。
 
 6. **权限与模型默认行为**
-   - 未显式指定 `--model` 或 `--effort` 时，默认继承你本机 `~/.codex/config.toml` 的配置；
+   - 新线程依次使用显式参数、主页选型、插件默认值和 Codex 本机配置。续聊无显式参数且无主页选型时，沿用线程设置。
+   - 全局默认值保存在 `~/.gemini/config/codex-supervisor/settings.json`。桌面唤起默认关闭。
    - 权限模式由 Antigravity 根据任务风险自动选择（可信仓库开发 / 需审批 / 只读审查），你也可以在对话中随时明确指定（例如「只读模式审查」「改文件前先让我审批」）。
 
 7. **如何自定义 `codex` 可执行文件路径？**
@@ -202,7 +203,7 @@ codex-supervisor/
 ### Requirements
 
 - **Antigravity** with plugin and MCP Apps side-pane support
-- **Node.js >= 22**
+- **Node.js >= 22.13**
 - Local **OpenAI Codex** installed and authenticated (Codex Desktop App or `codex` CLI on `PATH`, or `CODEX_BIN` env var)
 
 ### Install & Upgrade

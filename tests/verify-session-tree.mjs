@@ -793,6 +793,7 @@ async function startIsolatedDaemon(stateDir, mockCwd, extraEnv = {}) {
     env: {
       ...process.env,
       CODEX_BRIDGE_STATE_DIR: stateDir,
+      AGY_CONFIG_DIR: path.join(stateDir, "test-config"),
       CODEX_BIN: process.execPath,
       CODEX_BRIDGE_IDLE_MS: "0",
       ...extraEnv,

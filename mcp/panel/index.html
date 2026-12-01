@@ -6,10 +6,45 @@
   <title>Codex Supervisor</title>
   <style><!-- STYLES --></style>
 </head>
-<body>
-  <div class="shell">
-    <div id="panel-notice" class="empty-state" role="status">请在所属对话授权后打开监管面板。</div>
-    <div id="thread" hidden>
+<body><div class="shell" id="panel">
+  <header class="panel-header">
+    <b><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="m12 3 8 4.5v9L12 21l-8-4.5v-9zM4 7.5l8 4.5 8-4.5M12 12v9"/></svg>Codex Supervisor</b>
+    <nav id="panel-nav" aria-label="面板导航" hidden>
+      <button id="back" type="button" hidden>主页</button>
+      <button id="prefs-nav" type="button" aria-label="设置" title="设置"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M3 6h8m4 0h6M3 12h2m4 0h12M3 18h12m4 0h2"/><circle cx="13" cy="6" r="2"/><circle cx="7" cy="12" r="2"/><circle cx="17" cy="18" r="2"/></svg></button>
+    </nav>
+  </header>
+  <main class="panel-main">
+  <div id="panel-notice" class="empty-state" role="status">在当前对话运行 codex-ctl panel，使用返回的授权打开监管会话。</div>
+  <section id="home" hidden>
+    <section>
+      <h2>当前会话 <span id="sync-badge" class="scope-badge">跟随默认</span></h2>
+      <div id="session-config" class="choice-card">
+        <label>工作模型<select id="session-model" disabled></select></label>
+        <label>思考强度<select id="session-effort" disabled></select></label>
+        <small>修改后将在下一轮生效，全局默认在右上角设置。</small>
+      </div>
+      <small id="session-feedback" role="status"></small>
+    </section>
+    <div>
+      <section>
+        <h2>当前对话 <span id="binding-badge" class="scope-badge">待派单</span></h2>
+        <button type="button" id="current-card" hidden><i id="current-dot" class="dot"></i><span class="session-label"><strong id="current-name"></strong><small id="current-meta"></small></span><span class="enter">进入<svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="m6 4 4 4-4 4"/></svg></span></button>
+        <p id="unbound">尚未关联 Codex 会话，左侧发送任务后自动绑定</p>
+      </section>
+      <section><h2>最近监管会话</h2><div id="recent"></div></section>
+    </div>
+  </section>
+  <section id="prefs" hidden>
+    <h2>常规设置</h2>
+    <div id="global-config" class="choice-card">
+      <label>全局默认工作模型<select id="model-select" disabled></select></label>
+      <label>全局默认思考强度<select id="effort-select" disabled></select></label>
+      <label class="desktop-toggle"><input type="checkbox" id="open-desktop" disabled> 派单后打开 Codex 桌面会话</label>
+    </div>
+    <small id="settings-feedback" role="status"></small>
+  </section>
+      <div id="thread" hidden>
     <div id="panel-shell" class="panel-shell">
       <!-- Primary Chat Column -->
       <div id="chat-column" class="chat-column">
@@ -152,6 +187,7 @@
       </aside>
     </div>
     </div>
+  </main>
   </div>
 
   <script><!-- SCRIPTS --></script>

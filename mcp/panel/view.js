@@ -2,14 +2,25 @@
 function startPanel(call) {
   const $ = id => document.getElementById(id);
   const notice = $("panel-notice");
-  const thread = $("thread");
+  const pages = ["home", "thread", "prefs"];
+  const nav = $("panel-nav");
   const empty = { sessions: [], active: null, activeThreadId: null };
-  let ticket, threadId, etag, timer, request;
-  const render = chatRenderer(id => {
+  let ticket, threadId, etag, timer, request, scope, page, opening, lastBinding;
+  const render = chatRenderer(selectThread, refresh);
+  const controls = panelControls((name, args) => call(name, { ...args, ticket }, scope.signal), selectThread, refresh);
+
+  function show(next) {
+    page = next;
+    for (const id of pages) $(id).hidden = id !== next;
+    $("back").hidden = next === undefined || next === "home";
+  }
+
+  function selectThread(id) {
     threadId = id;
     etag = undefined;
+    show("thread");
     refresh();
-  }, refresh);
+  }
 
   function cancelRequest() {
     clearTimeout(timer);
@@ -29,7 +40,18 @@ function startPanel(call) {
         etag = state.etag;
         threadId = state.activeThreadId ?? undefined;
         notice.hidden = true;
-        thread.hidden = false;
+        nav.hidden = false;
+        controls.update(state.home);
+        const bound = state.home.current?.threadId;
+        if (opening) {
+          show(threadId ? "thread" : "home");
+          opening = false;
+          controls.loadModels();
+        } else if (!lastBinding && bound && page === "home" && !threadId) {
+          selectThread(bound);
+          return;
+        }
+        lastBinding = bound;
         render(state);
       }
     } catch (err) {
@@ -43,16 +65,29 @@ function startPanel(call) {
 
   function reset(nextTicket) {
     cancelRequest();
+    scope?.abort();
+    scope = new AbortController();
     ticket = nextTicket;
-    threadId = etag = undefined;
+    threadId = etag = lastBinding = undefined;
+    opening = true;
     render(empty, true);
-    thread.hidden = true;
+    controls.reset();
+    show();
+    nav.hidden = true;
     notice.hidden = false;
     notice.textContent = ticket ? "正在读取授权会话…" : "请在所属对话执行 codex-ctl panel，再用返回的授权打开面板。";
     refresh();
   }
 
+  $("back").onclick = () => show("home");
+  $("prefs-nav").onclick = () => {
+    show("prefs");
+    controls.loadModels();
+  };
   document.addEventListener("visibilitychange", refresh);
-  window.addEventListener("pagehide", cancelRequest);
+  window.addEventListener("pagehide", () => {
+    cancelRequest();
+    scope?.abort();
+  });
   return { reset };
 }

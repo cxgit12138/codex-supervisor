@@ -97,6 +97,7 @@ function startDaemon(stateDir, extraEnv = {}) {
       env: {
         ...process.env,
         CODEX_BRIDGE_STATE_DIR: stateDir,
+        AGY_CONFIG_DIR: path.join(stateDir, "test-config"),
         CODEX_BIN: NODE_BIN,
         CODEX_BRIDGE_IDLE_MS: "0",
         CODEX_BRIDGE_NUDGE_COOLDOWN_MS: "50",
@@ -167,6 +168,7 @@ function runCtl(stateDir, args, { convId = null, extraEnv = {}, timeoutMs = 15_0
   const env = {
     ...process.env,
     CODEX_BRIDGE_STATE_DIR: stateDir,
+    AGY_CONFIG_DIR: path.join(stateDir, "test-config"),
     CODEX_BIN: NODE_BIN,
     ...extraEnv,
   };

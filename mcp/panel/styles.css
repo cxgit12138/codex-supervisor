@@ -1149,3 +1149,42 @@ html, body {
   outline: 2px solid var(--cs-primary);
   outline-offset: -2px;
 }
+
+.panel-header, .panel-header b, #panel-nav { display: flex; align-items: center; gap: 8px; }
+.panel-header { flex: none; justify-content: space-between; padding: 8px 12px; border-bottom: 1px solid var(--cs-border); }
+.panel-header svg { width: 16px; height: 16px; color: var(--cs-primary); flex: none; }
+#panel-nav button, .choice-card select, #current-card, #recent button {
+  font: inherit; color: var(--cs-fg); background: var(--cs-bg);
+  border: 1px solid var(--cs-border); border-radius: 7px; padding: 5px 8px;
+}
+#panel-nav button { display: grid; place-items: center; min-height: 28px; cursor: pointer; }
+.panel-main { flex: 1; min-height: 0; overflow: auto; }
+#home, #prefs { padding: 12px; }
+#home h2, #prefs h2 { font-size: 13px; margin: 0 0 8px; }
+#home h2 { display: flex; justify-content: space-between; gap: 8px; }
+#home section + section { margin-top: 12px; }
+#home > section { margin-bottom: 12px; min-width: 0; }
+.scope-badge { font-size: 10px; font-weight: 500; padding: 1px 6px; border-radius: 5px; color: var(--cs-primary); background: color-mix(in srgb, var(--cs-primary) 10%, var(--cs-surface)); }
+.choice-card { position: relative; overflow: hidden; display: grid; gap: 10px; padding: 10px; border: 1px solid var(--cs-border); border-radius: 8px; background: var(--cs-surface); }
+.choice-card label, #home small, #prefs small { color: var(--cs-fg-muted); font-size: 11px; }
+.choice-card select { display: block; width: 100%; margin-top: 4px; }
+.desktop-toggle { display: flex; align-items: center; gap: 6px; }
+#current-card, #recent button { display: flex; width: 100%; align-items: center; gap: 8px; text-align: left; cursor: pointer; }
+#current-card { background: color-mix(in srgb, var(--cs-primary) 8%, var(--cs-surface)); border-color: color-mix(in srgb, var(--cs-primary) 34%, var(--cs-border)); border-left: 3px solid var(--cs-primary); padding: 10px; }
+#current-card:hover, #recent button:hover, #panel-nav button:hover { background: var(--cs-muted); }
+.session-label { display: grid; min-width: 0; }
+.session-label > * { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.enter { display: flex; align-items: center; margin-left: auto; white-space: nowrap; color: var(--cs-primary); }
+#unbound { padding: 8px; margin: 0; color: var(--cs-fg-muted); border: 1px dashed var(--cs-border); border-radius: 7px; }
+#recent { display: grid; gap: 4px; }
+.beam::after { position: absolute; inset: 0; content: ""; pointer-events: none; background: linear-gradient(105deg, transparent 35%, color-mix(in srgb, var(--cs-primary) 33%, transparent), transparent 65%); animation: beam-sweep .48s ease-out both; }
+@keyframes beam-sweep { from { transform: translateX(-100%); } to { transform: translateX(100%); } }
+@media (prefers-reduced-motion: reduce) {
+  .beam { border-color: var(--cs-primary); }
+  .beam::after { display: none; }
+}
+@media (min-width: 620px) {
+  #home { display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 7fr); align-items: start; gap: 12px; }
+}
+#thread { height: 100%; }
+#panel-notice { margin: auto; }

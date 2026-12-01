@@ -17,10 +17,10 @@ export function createPanelAccess(owners, identities, now = Date.now) {
       identity?.kind === "managed_root" && identity.sourceVerified !== false;
   };
 
-  function issue(owner, threadId) {
+  function issue(owner, threadId = null) {
     const entry = owners.get(threadId);
-    if (!owner || typeof threadId !== "string" || !ownsRoot(owner, threadId)) throw forbidden();
-    const payload = Buffer.from(JSON.stringify([owner, threadId, entry.ownerGen, now() + lifetimeMs])).toString("base64url");
+    if (!owner || (threadId !== null && (typeof threadId !== "string" || !ownsRoot(owner, threadId)))) throw forbidden();
+    const payload = Buffer.from(JSON.stringify([owner, threadId, entry?.ownerGen ?? null, now() + lifetimeMs])).toString("base64url");
     return payload + "." + sign(payload).toString("base64url");
   }
 
@@ -30,10 +30,10 @@ export function createPanelAccess(owners, identities, now = Date.now) {
     if (!timingSafeEqual(sign(payload), Buffer.from(signature, "base64url"))) throw forbidden();
     const [owner, anchor, ownerGen, expiresAt] = JSON.parse(Buffer.from(payload, "base64url").toString("utf8"));
     const entry = owners.get(anchor);
-    if (now() >= expiresAt || !ownsRoot(owner, anchor) || entry.ownerGen !== ownerGen) throw forbidden();
+    if (now() >= expiresAt || (anchor !== null && (!ownsRoot(owner, anchor) || entry.ownerGen !== ownerGen))) throw forbidden();
 
     const threadId = requestedThread === undefined ? anchor : requestedThread;
-    if (typeof threadId !== "string" || !ownsRoot(owner, threadId)) throw forbidden();
+    if (requestedThread !== undefined && (typeof threadId !== "string" || !ownsRoot(owner, threadId))) throw forbidden();
     const threadIds = Array.from(owners.keys()).filter(id => ownsRoot(owner, id));
     return { owner, anchor, threadId, threadIds };
   }

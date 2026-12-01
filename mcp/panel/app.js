@@ -1470,6 +1470,7 @@ function chatRenderer(selectThread, refresh) {
   scroller.addEventListener("touchstart", onUserScrollInterrupt, { passive: true });
   scroller.addEventListener("pointerdown", onUserScrollInterrupt, { passive: true });
   document.addEventListener("keydown", (e) => {
+    if ($("thread").hidden) return;
     if (state.drawerOpen && !isDrawerPinnedActive()) return;
     if (sessionDrawerEl.contains(e.target)) return;
     if (e.key === " " && e.target instanceof HTMLElement && e.target.closest("button, summary, select, input, textarea")) {

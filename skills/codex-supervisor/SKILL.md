@@ -82,8 +82,10 @@ specifies otherwise):
    - Optional flags on `start`, `resume`, `fork`, and `send`:
      - `--cwd <dir>` (target workspace directory; defaults to the shell's
        current directory on `start` if omitted)
-     - `--model <id>` and `--effort <low|medium|high|xhigh>` (omit to use
-       Codex's configured defaults; can also switch model/effort on any `send`)
+     - `--model <id>` and `--effort <low|medium|high|xhigh>`. Explicit flags
+       override the panel's next-turn choices. A new thread can use global
+       plugin defaults or the local Codex configuration. An existing thread
+       keeps its selection on `send` when no flags or next-turn choices are set.
      - `--mode <plan|default>` (optional; omit for normal execution. Pass
        `--mode plan` to enter Codex Plan collaboration mode with built-in
        `request_user_input` and structured `plan` output; pass `--mode default`
