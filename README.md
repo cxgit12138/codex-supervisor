@@ -17,8 +17,9 @@
 
 ### 核心特性
 
-- **MCP Apps 侧栏实时对话面板**
-  - 左 Codex / 右 Antigravity 双边气泡流，实时同步派单、插队、主动汇报、审批问答、执行出错与最终回复，支持长气泡折叠与丝滑增量更新；
+- **原生本地 Sidecar 侧栏实时对话面板（`127.0.0.1` 秒开，零外网沙箱白屏）**
+  - 左 Codex / 右 Antigravity 双边气泡流，实时同步派单、插队、主动汇报、审批问答、执行出错与最终回复，支持 Markdown / Diff / JSON 富文本渲染、点击本地文件路径直达编辑器 `fileView`、长气泡折叠与丝滑增量更新；
+  - 纯本地 `127.0.0.1` Sidecar 渲染，冷启动直接从本地日志与设置秒出主页、最近会话、三级会话树与年度用量，**不阻塞等待 `bridge-daemon` 启动**，守护进程上线后自动无缝切换实时流；
   - 内置**右侧滑出三级会话树抽屉（`项目 → 主会话 → 子代理`）**：按项目分组管理所有监管会话，实时挂载并展示 Codex 派生的只读/执行子代理（支持点击直接查看子代理完整对话与工具轨迹，且严格隔离子代理事件，绝不污染监工 `wait` / `Hook` / `inbox` 通知）；支持关键字筛选、手动折叠记忆与完整键盘导航；
   - 支持 **三档详略切换**（`简洁` 仅核心对话 / `默认` 含过程说明、计划与系统状态 / `详细` 展开全部读取文件、搜索代码、列出目录、执行命令、修改文件、查看图片、网页搜索、MCP 工具、协作子代理等工具调用与可折叠输出）；
   - 顶部显示工作区目录、模型名与沙箱标签，每条 Codex 气泡自动标注当前回合的模型名与思考深度（`model · effort`）；
@@ -39,15 +40,15 @@
   - 自动复用本机 `~/.codex` 登录态、配置与历史记录，**无需打开 Codex Desktop App 即可工作**；
   - 若 Codex Desktop App 正占用某会话写锁，可使用 `fork` 无冲突分叉续聊。
 - **开箱即用 & 安全隔离**
-  - **0 外部 npm 依赖**，Node.js 内置模块和随插件打包的 MCP Apps SDK；
-  - 桥接服务仅监听 `127.0.0.1` 随机端口 + 随机 Bearer Token，运行态与日志统一落在 `~/.gemini/cache/codex-supervisor/`（Windows 自动收紧 NTFS DACL，macOS/Linux 为 `0o700` / `0o600`），不污染任何项目仓库；
-  - 面板按 Bridge 签发的短期授权连接当前对话：写操作、当前对话绑定与通知路由严格按对话隔离，首页最近列表、会话树抽屉与年度用量支持跨对话只读浏览本机全部已记录的监管会话及子代理。
+  - **0 外部 npm 依赖**，仅依赖 Node.js 内置模块与随包打包的 `markdown-it`；
+  - 桥接服务与 Sidecar 面板均仅监听 `127.0.0.1`（随机 Token 鉴权），运行态与日志统一落在 `~/.gemini/cache/codex-supervisor/`（Windows 自动收紧 NTFS DACL，macOS/Linux 为 `0o700` / `0o600`），不污染任何项目仓库；
+  - 面板严格按当前对话隔离写操作、当前对话绑定与通知路由，同时支持跨对话只读浏览本机全部已记录的监管会话、子代理与年度用量。
 
 ---
 
 ### 环境要求
 
-- **Antigravity**（支持插件与 MCP Apps 侧栏）
+- **Antigravity**（支持插件与本地 Sidecar 侧栏）
 - **Node.js >= 22.13**
 - 本机已安装并登录 **OpenAI Codex**（以下任一即可）：
   - **Codex Desktop App**（Windows 自动发现 `%LOCALAPPDATA%\OpenAI\Codex\bin\*\codex.exe`，macOS 自动发现 `/Applications/Codex.app/Contents/Resources/codex`）
@@ -96,7 +97,7 @@ git clone https://github.com/cxgit12138/codex-supervisor.git "$HOME/.gemini/conf
 
 ### 快速上手
 
-草稿侧栏会在对话建立后自动连接。Bridge 重启后，侧栏会自动恢复当前对话已保存归属的绑定，并可直接只读浏览本机全部历史监管会话与旧版日志；如需在当前对话接管旧版会话的控制权与自动通知路由，再运行一次 `node $CTL resume <threadId> --claim` 确认归属即可。派单前即可在已建立的对话主页选择模型和思考强度。要从对话中打开特定线程，Antigravity 可以运行 `node $CTL panel <threadId>`，把返回的 `ticket` 交给 `open_thread`。
+草稿侧栏会在对话建立后自动连接。即使 `bridge-daemon` 尚未启动，侧栏也能直接从本地秒开主页、最近会话、三级会话树与年度用量，并自动恢复当前对话已保存归属的绑定；守护进程启动后自动无缝切入实时流。如需在当前对话接管旧版会话的控制权与自动通知路由，运行一次 `node $CTL resume <threadId> --claim` 确认归属即可。派单前即可在主页选择模型和思考强度。
 
 启用插件后，直接在 Antigravity 对话中用自然语言指挥即可：
 
@@ -123,10 +124,7 @@ codex-supervisor/
 ├── assets/
 │   ├── logo.svg                        # 插件图标
 │   └── demo.gif                        # 实时监工与双边对话演示动图
-├── mcp_config.json                     # MCP 服务注册
-├── mcp/
-│   ├── panel/                          # 三级会话树和聊天面板
-│   └── vendor/                         # 随包 MCP Apps SDK
+├── sidecars/codex_panel/               # 原生本地 127.0.0.1 Sidecar 面板（三级会话树、聊天流、设置、用量热力图、markdown-it）
 ├── skills/codex-supervisor/            # 渐进式披露 Skill（低上下文开销）
 │   ├── SKILL.md                        # Antigravity 监工操作协议
 │   └── scripts/
@@ -196,7 +194,7 @@ codex-supervisor/
 
 ### Highlights
 
-- **MCP Apps Side-Pane Chat Viewer & Slide-Out Session Tree (`mcp/panel`)**: Live left (Codex) / right (Antigravity) conversation stream with a **right-side slide-out 3-level Session Tree drawer (`Project → Main Session → Subagent`)**, real-time & historical Codex subagent inspection (strictly isolated from supervisor wakeups/hooks), keyword filtering, 3-tier detail switcher (`Minimal` / `Default` / `Detailed`), collapsible long bubbles, workspace & model badges, per-bubble `model · effort` indicators, Antigravity light/dark theme sync, and ETag polling at **zero LLM token cost**.
+- **Native Local Sidecar Chat Viewer & Slide-Out Session Tree (`sidecars/codex_panel`)**: 100% local `127.0.0.1` rendering (instant open with zero remote sandbox latency and offline-first startup from local logs/settings, upgrading seamlessly when the live bridge connects) with a **right-side slide-out 3-level Session Tree drawer (`Project → Main Session → Subagent`)**, paged navigation & full-index search, Markdown/Diff/JSON reply formatting with clickable `fileView` file links, yearly token usage heatmap, per-conversation model/effort controls, Antigravity light/dark theme sync, and ETag polling at **zero LLM token cost**.
 - **Zero-Polling Reactive Supervision + Activity-Aware Stall Watchdog + Hook Notifications**: A local `127.0.0.1` bridge daemon (`bridge-daemon.mjs`) holds the `codex app-server --stdio` session (verified against `codex-cli 0.169.1`) and wakes background `wait` calls only on milestones, requests, completion, errors, or genuine turn silence (default 10 min stall watchdog + 30 min per-request hard ceiling, eliminating spurious wakeups on healthy long runs; graceful fallback to 600s fixed wait on older daemons). Even when Antigravity is busy without an active `wait`, bundled `hooks.json` (`PreInvocation` and conditional `Stop` on clients emitting `NO_TOOL_CALL` + `continuationActive: false`) injects fixed-template reminders between tool turns — including deduplicated `turn_watchdog` inbox alerts when an owned running turn stalls or hits the 30 min no-contact ceiling — so Antigravity can safely inspect paginated untrusted Codex payloads (≤16 KiB/page, auto-ACK on complete CLI stdout) via `codex-ctl.mjs inbox` and arm `wait` before going idle.
 - **Native Bidirectional `message_supervisor` Tool**: Codex can proactively push non-blocking progress updates (`wait_for_reply: false`) or pause to ask the supervisor for decisions (`wait_for_reply: true`).
 - **Mid-Turn Steering (`turn/steer`), Approvals & Thread Forking**: Inject corrections while Codex is still working, handle command/patch/permission approvals explicitly, and `fork` Codex Desktop threads cleanly without writer-lock conflicts.
@@ -204,7 +202,7 @@ codex-supervisor/
 
 ### Requirements
 
-- **Antigravity** with plugin and MCP Apps side-pane support
+- **Antigravity** with plugin and local Sidecar side-pane support
 - **Node.js >= 22.13**
 - Local **OpenAI Codex** installed and authenticated (Codex Desktop App or `codex` CLI on `PATH`, or `CODEX_BIN` env var)
 
@@ -226,7 +224,7 @@ git clone https://github.com/cxgit12138/codex-supervisor.git "$env:USERPROFILE\.
 git clone https://github.com/cxgit12138/codex-supervisor.git "$HOME/.gemini/config/plugins/codex-supervisor"
 ```
 
-To upgrade, run `git pull` (or check out the latest release tag), stop any older running bridge daemon via `codex-ctl.mjs stop` after active tasks finish, and restart **Antigravity** once so `hooks.json` and the MCP server reload cleanly.
+To upgrade, run `git pull` (or check out the latest release tag), stop any older running bridge daemon via `codex-ctl.mjs stop` after active tasks finish, and restart **Antigravity** once so `hooks.json` and the Sidecar panel reload cleanly.
 
 Open **`+` → Codex Supervisor** in the conversation's side pane to view its supervised thread or configure its first dispatch. See [CHANGELOG.md](CHANGELOG.md) for release history, and run `node tests/verify-hooks-e2e.mjs` / `node tests/verify-watchdog.mjs` / `node tests/verify-session-tree.mjs` to execute all portable E2E suites.
 
@@ -235,7 +233,7 @@ Open **`+` → Codex Supervisor** in the conversation's side pane to view its su
 - **Codex Desktop writer locks (`already has an active writer`)**: On Windows, once Codex Desktop App opens a thread during a run, it holds the file writer lock until the Desktop App exits. Use **`fork`** to branch the thread cleanly without closing Desktop App, or exit Desktop App before calling `resume`. New sessions do not require Codex Desktop App to be running.
 - **Why older Desktop threads aren't in the side-pane session tree**: The panel only lists sessions supervised via this plugin and subagents spawned by them (`~/.gemini/cache/codex-supervisor/logs/`). `resume` or `fork` any Desktop thread once to bring it into the panel.
 - **`message_supervisor` availability**: Dynamic tools are registered on `thread/start`, so native `message_supervisor` pings/questions apply to newly started threads (resumed/forked threads still support full `send`, `steer`, `interrupt`, approvals, and live side-pane viewing).
-- **Panel missing or Hooks didn't activate after install/update**: Restart **Antigravity** so the hooks, MCP server, and webview reload. If an older daemon was running, run `codex-ctl.mjs stop` after current tasks finish.
+- **Panel missing or Hooks didn't activate after install/update**: Restart **Antigravity** so the hooks and Sidecar panel reload. If an older daemon was running, run `codex-ctl.mjs stop` after current tasks finish.
 - **Releasing locks after supervision**: The bridge daemon auto-exits after 60 minutes of idle time, or run `codex-ctl.mjs stop` to release thread locks immediately.
 
 ---

@@ -3,13 +3,13 @@ import fs from "node:fs";
 import { test } from "node:test";
 import vm from "node:vm";
 import { gunzipSync } from "node:zlib";
-import { handle } from "../mcp/server.mjs";
+import { renderSidecarHtml } from "../sidecars/codex_panel/main.mjs";
 
 const read = relative => fs.readFileSync(new URL(relative, import.meta.url), "utf8");
-const gzip = fs.readFileSync(new URL("../mcp/vendor/markdown-it-15.0.3.js.gz", import.meta.url));
+const gzip = fs.readFileSync(new URL("../sidecars/codex_panel/vendor/markdown-it-15.0.3.js.gz", import.meta.url));
 const context = vm.createContext({ URL });
 vm.runInContext(gunzipSync(gzip).toString("utf8"), context);
-vm.runInContext(read("../mcp/panel/reply.js"), context);
+vm.runInContext(read("../sidecars/codex_panel/reply.js"), context);
 const { replyFormat, replyLinkTarget } = context;
 const tokensOf = text => replyFormat(text).tokens;
 const linksOf = text => Array.from(tokensOf(text).flatMap(block => block.children || [])
@@ -129,15 +129,14 @@ test("only first paragraphs become tasks, including continued lines and markers 
   assert.equal(heading.content, "[x] heading");
 });
 
-test("single-file MCP resource inlines the vendor and the reply renderer ahead of the panel", async () => {
-  const response = await handle("resources/read", { uri: "ui://codex-supervisor/thread.html" });
-  const { text } = response.contents[0];
-  const script = text.indexOf("e.markdownit=t()");
-  const reply = text.indexOf("const replyMarkdown = markdownit");
-  const panel = text.indexOf("function chatRenderer");
-  assert.ok(script > 0 && script < reply && reply < panel);
-  assert.doesNotMatch(text, /<script\b[^>]*\bsrc\s*=/i);
-  assert.ok(Buffer.byteLength(text) < 10 * 1024 * 1024);
+test("sidecar HTML loads markdown-it and the reply renderer ahead of the panel", async () => {
+  const text = renderSidecarHtml();
+  const vendor = text.indexOf('src="/vendor/markdown-it.js"');
+  const reply = text.indexOf('src="/reply.js"');
+  const panel = text.indexOf('src="/app.js"');
+  const transport = text.indexOf('src="/transport.js"');
+  assert.ok(vendor > 0 && vendor < reply && reply < panel && panel < transport);
+  assert.doesNotMatch(text, /ext-apps|usercontent\.goog/i);
 });
 
 test("long replies with thousands of internal newlines do not stall diff detection", () => {

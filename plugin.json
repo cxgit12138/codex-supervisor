@@ -13,7 +13,7 @@
     "openai",
     "supervisor",
     "subagent",
-    "mcp-app",
+    "sidecar",
     "app-server",
     "steering"
   ],

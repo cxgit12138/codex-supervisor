@@ -5,7 +5,7 @@ function startPanel(call, openLink, openFile) {
   const pages = ["home", "thread", "prefs", "usage"];
   const nav = $("panel-nav");
   const empty = { sessions: [], active: null, activeThreadId: null };
-  let launchTicket, ticket, selectedThreadId = null, initialTarget = null, etag, timer, request, scope, page, opening, lastBinding, passiveReconnect;
+  let launchTicket, ticket, selectedThreadId = null, initialTarget = null, etag, timer, request, scope, page, opening, lastBinding, passiveReconnect, wasDaemonOnline = false;
   let treeQuery = "", treeOffset = 0, treePageToken, offsetHistory = [], lastNextOffset = 0;
   let usageRequest, usageTimer;
   const invoke = (name, args = {}) => call(name, { ...args, ticket }, scope.signal);
@@ -153,12 +153,12 @@ function startPanel(call, openLink, openFile) {
       const readArgs = { ticket, threadId: wantThread ? selectedThreadId : null, etag };
       if (treeQuery) readArgs.query = treeQuery;
       if (treeOffset > 0) readArgs.offset = treeOffset;
-      if (treePageToken) readArgs.pageToken = treePageToken;
+      if (treeOffset > 0 && treePageToken) readArgs.pageToken = treePageToken;
       const state = await call("read_panel", readArgs, pending.signal);
       if (request !== pending) return;
+      if (state.pageToken) treePageToken = state.pageToken;
       if (!state.unchanged) {
         etag = state.etag;
-        if (state.pageToken) treePageToken = state.pageToken;
         if (state.pageReset || (!state.hasPrevRoots && treeOffset > 0)) {
           treeOffset = 0;
           offsetHistory = [];
@@ -167,6 +167,11 @@ function startPanel(call, openLink, openFile) {
         notice.hidden = true;
         nav.hidden = false;
         controls.update(state.home);
+        const nowDaemonOnline = Boolean(state.daemonOnline);
+        if (!opening && nowDaemonOnline && (!wasDaemonOnline || controls.needsOnlineRefresh?.())) {
+          controls.loadModels(true);
+        }
+        wasDaemonOnline = nowDaemonOnline;
         ignoredVersion = state.home.defaults?.ignoredUpdateVersion;
         if (availableUpdate && availableUpdate.version === ignoredVersion) {
           availableUpdate = null;
@@ -183,6 +188,14 @@ function startPanel(call, openLink, openFile) {
           opening = false;
           controls.loadModels();
           checkUpdates();
+        } else if (
+          bound &&
+          bound !== lastBinding &&
+          ((page === "home" && !selectedThreadId) || (page === "thread" && selectedThreadId === lastBinding))
+        ) {
+          lastBinding = bound;
+          selectThread(bound);
+          return;
         } else if (page === "thread" && !state.activeThreadId) {
           selectedThreadId = null;
           etag = undefined;
@@ -190,20 +203,14 @@ function startPanel(call, openLink, openFile) {
           show("home");
           render(state, false, { closeDrawerOnHome: true });
           return;
-        } else if (!lastBinding && bound && page === "home" && !selectedThreadId) {
-          lastBinding = bound;
-          selectThread(bound);
-          return;
         }
         lastBinding = bound;
         render(state);
+      } else if (!opening && wasDaemonOnline && controls.needsOnlineRefresh?.()) {
+        controls.loadModels(true);
       }
     } catch (err) {
       if (request !== pending) return;
-      if (err.code === "MCP_SERVER_UNAVAILABLE") {
-        notice.textContent = err.message;
-        return;
-      }
       if (err.code === "PANEL_RETRYABLE") {
         retryDelay = 1000;
         return;
@@ -212,6 +219,7 @@ function startPanel(call, openLink, openFile) {
       launchTicket = undefined;
       clear();
       notice.textContent = err.message;
+      // clear() resets `request`, so schedule the single reconnect timer explicitly here
       timer = setTimeout(refresh, 5000);
     } finally {
       if (request === pending) timer = setTimeout(refresh, retryDelay ?? (ticket ? 1400 : 3000));
@@ -235,6 +243,7 @@ function startPanel(call, openLink, openFile) {
     ticket = undefined;
     selectedThreadId = initialTarget = null;
     etag = lastBinding = undefined;
+    wasDaemonOnline = false;
     treeQuery = "";
     treeOffset = 0;
     treePageToken = undefined;

@@ -12,7 +12,7 @@ function panelControls(invoke, selectThread, refresh) {
   const unbound = $("unbound");
   const unboundText = unbound.textContent;
   const workspace = thread => thread.projectName || "";
-  let home, catalog, loading, saving, generation = 0, recentKey;
+  let home, catalog, loading, saving, generation = 0, recentKey, pendingForce = false;
   let beamTimer;
 
   function beam(box) {
@@ -39,7 +39,7 @@ function panelControls(invoke, selectThread, refresh) {
   }
 
   function draw() {
-    const available = Boolean(home && catalog && !saving);
+    const available = Boolean(home && catalog && Array.isArray(catalog.models) && catalog.models.length > 0 && !saving);
     for (const select of [sessionModel, sessionEffort, modelSelect, effortSelect]) select.disabled = !available;
     desktop.disabled = !home || saving;
     if (!home) return;
@@ -66,8 +66,12 @@ function panelControls(invoke, selectThread, refresh) {
     options(effortSelect, levels(fallbackModel), defaults.effort, "跟随 Codex");
   }
 
-  async function loadModels() {
-    if (loading || catalog) return;
+  async function loadModels(force = false) {
+    if (loading) {
+      if (force) pendingForce = true;
+      return;
+    }
+    if (catalog && !(force && (catalog.fromCache || catalog.offline))) return;
     const since = generation;
     loading = true;
     try {
@@ -79,8 +83,15 @@ function panelControls(invoke, selectThread, refresh) {
       if (since === generation) {
         loading = false;
         draw();
+        if (pendingForce) {
+          pendingForce = false;
+          if (!catalog || catalog.fromCache || catalog.offline) loadModels(true);
+        }
       }
     }
+  }
+  function needsOnlineRefresh() {
+    return !catalog || Boolean(catalog.fromCache || catalog.offline);
   }
 
   function update(next) {
@@ -171,7 +182,7 @@ function panelControls(invoke, selectThread, refresh) {
   function reset() {
     generation++;
     home = catalog = recentKey = undefined;
-    loading = saving = false;
+    loading = saving = pendingForce = false;
     clearTimeout(beamTimer);
     for (const box of [sessionBox, globalBox]) box.classList.remove("beam");
     card.hidden = true;
@@ -185,7 +196,7 @@ function panelControls(invoke, selectThread, refresh) {
     for (const id of ["session-feedback", "settings-feedback"]) $(id).textContent = "";
     draw();
   }
-  return { update, loadModels, reset, draft };
+  return { update, loadModels, needsOnlineRefresh, reset, draft };
 }
 
 function renderUsage(data) {

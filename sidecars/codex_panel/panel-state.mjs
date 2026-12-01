@@ -48,7 +48,7 @@ function loadDiskExclusions(exclusionsFile) {
 
 function pruneExpiredPageSnapshots(nowMs) {
   for (const [tok, snap] of pageSnapshots.entries()) {
-    if (nowMs - snap.createdAt > PAGE_SNAPSHOT_TTL_MS) pageSnapshots.delete(tok);
+    if (nowMs < snap.createdAt || nowMs - snap.createdAt > PAGE_SNAPSHOT_TTL_MS) pageSnapshots.delete(tok);
   }
 }
 
@@ -63,8 +63,23 @@ function getValidPageSnapshot(token, query, nowMs) {
   return snap;
 }
 
+function arraysEqual(a, b) {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
 function createPageSnapshot(query, orderedIds, nowMs) {
   pruneExpiredPageSnapshots(nowMs);
+  for (const [existingToken, existingSnap] of pageSnapshots.entries()) {
+    if (existingSnap.query === query && arraysEqual(existingSnap.orderedIds, orderedIds)) {
+      pageSnapshots.delete(existingToken);
+      pageSnapshots.set(existingToken, existingSnap);
+      return { token: existingToken, snap: existingSnap };
+    }
+  }
   while (pageSnapshots.size >= MAX_PAGE_SNAPSHOTS) {
     const oldest = pageSnapshots.keys().next().value;
     if (oldest) pageSnapshots.delete(oldest);
@@ -1926,7 +1941,7 @@ export async function buildPanelState(data = {}, opts = {}) {
   ].join("|");
 
   if (data.etag && data.etag === etag) {
-    return { unchanged: true, etag };
+    return { unchanged: true, etag, pageToken };
   }
 
   return {

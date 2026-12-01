@@ -5,7 +5,7 @@
  *   - bridge-daemon.mjs explicit admission, early buffering, subagent hierarchy,
  *     single-reply request cancellation, HTTP control guards, eviction anti-replay,
  *     /status no-keepalive & HTTP 200 contract, /threads pagination
- *   - mcp/panel/main.mjs SQLite PRAGMA column fallback, lock backoff,
+ *   - sidecars/codex_panel/panel-state.mjs SQLite PRAGMA column fallback, lock backoff,
  *     40-root windowing, orphan hiding, legacy vscode preservation, ETag stability/invalidation
  *   - V3 frontend structural & accessibility invariants
  *
@@ -32,7 +32,7 @@ import {
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "..");
 const DAEMON_JS = path.join(REPO_ROOT, "skills", "codex-supervisor", "scripts", "bridge-daemon.mjs");
-const PANEL_DIR = path.join(REPO_ROOT, "mcp", "panel");
+const PANEL_DIR = path.join(REPO_ROOT, "sidecars", "codex_panel");
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -1858,7 +1858,7 @@ await runTest("D7. R5 P0 & P1 #1 Provisional roots block owner/approvals/prompts
       process.env.CODEX_BRIDGE_STATE_DIR = stateDir;
       process.env.CODEX_HOME = codexHome;
       process.env.CODEX_STATE_DB = dbPath;
-      const { buildPanelState, resetCachesForTest } = await import("../mcp/panel/main.mjs");
+      const { buildPanelState, resetCachesForTest } = await import("../sidecars/codex_panel/panel-state.mjs");
       resetCachesForTest();
       const liveBefore = (await rawHttp(d.state.port, "GET", "/status", { headers: auth })).json;
       const panelBefore = await buildPanelState({}, { liveStatusOverride: liveBefore });
@@ -1981,7 +1981,7 @@ await runTest("D8. R5 P1 #2 Positive source received after eviction persists ver
     process.env.CODEX_BRIDGE_STATE_DIR = stateDir;
     process.env.CODEX_HOME = codexHome;
     process.env.CODEX_STATE_DB = dbPath;
-    const { buildPanelState, resetCachesForTest } = await import("../mcp/panel/main.mjs");
+    const { buildPanelState, resetCachesForTest } = await import("../sidecars/codex_panel/panel-state.mjs");
 
     // Offline sidebar BEFORE verification: provisional_root log with no SQLite source must stay held back
     resetCachesForTest();
@@ -2053,7 +2053,7 @@ await runTest("S1. Panel SQLite PRAGMA column fallback, lock backoff, 40-root wi
   process.env.CODEX_HOME = codexHome;
   process.env.CODEX_STATE_DB = dbPath;
 
-  const { buildPanelState, resetCachesForTest } = await import("../mcp/panel/main.mjs");
+  const { buildPanelState, resetCachesForTest } = await import("../sidecars/codex_panel/panel-state.mjs");
 
   try {
     // Create SQLite DB intentionally MISSING `agent_role` column to verify per-column PRAGMA fallback!
@@ -2371,7 +2371,7 @@ await runTest("S2. Panel positive root evidence, cycle-no-fallback, >400 log cac
   process.env.CODEX_HOME = codexHome;
   process.env.CODEX_STATE_DB = dbPath;
 
-  const { buildPanelState, resetCachesForTest } = await import("../mcp/panel/main.mjs");
+  const { buildPanelState, resetCachesForTest } = await import("../sidecars/codex_panel/panel-state.mjs");
 
   try {
     // DB intentionally MISSING `source` column!

@@ -4,10 +4,10 @@ All notable changes to **Codex Supervisor** are documented in this file.
 
 ## [1.5.0]
 
-- The MCP Apps side pane opens the delegated thread after authorization. It keeps the three-level session tree (with paged navigation & full-index search), read-only subagent timelines, and v1.4.2 color palette.
-- Conversation binding, next-turn model/effort selection, and notification routing stay strictly isolated per Antigravity conversation, while the Home recent list, Session Tree drawer, and yearly usage heatmap show all locally supervised sessions (including pre-1.5.0 legacy logs). Opening Codex Desktop is opt-in.
-- The usage view shows supervised Token totals across all recorded local supervised logs, weighted cache hits, and a daily heatmap.
-- The panel links to stable releases and lets users ignore a version. Stable Git tags produce a plugin ZIP and SHA-256 checksum.
+- **Native Local Sidecar Panel (`sidecars/codex_panel`)**: Restores instant `127.0.0.1` local Sidecar rendering (eliminating remote MCP App sandbox white-screen delays) with offline-first startup from local logs/settings and automatic live Bridge upgrade. Keeps the three-level session tree (with paged navigation & full-index search), read-only subagent timelines, Markdown/Diff/JSON reply formatting with native `fileView` file links, and the v1.4.2 color palette.
+- **Dual-Boundary Isolation & Model/Effort Controls**: Conversation binding, next-turn model/effort selection, and notification routing stay strictly isolated per Antigravity conversation (with cached local model catalog for instant offline controls), while the Home recent list, Session Tree drawer, and yearly usage heatmap show all locally supervised sessions (including pre-1.5.0 legacy logs). Opening Codex Desktop is opt-in.
+- **Yearly Usage Heatmap**: Summarizes supervised token totals across all recorded local supervised logs, weighted cache hit rates, and a 365-day daily heatmap.
+- **Release Checks & Packaging**: The panel links to stable releases and lets users ignore a version. Stable Git tags produce a plugin ZIP and SHA-256 checksum.
 
 ## [1.4.2] - 2026-11-28
 

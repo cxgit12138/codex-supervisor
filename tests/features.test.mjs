@@ -8,7 +8,7 @@ import { once } from "node:events";
 import { fileURLToPath } from "node:url";
 import { after, test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
-import { createPanelAccess } from "../skills/codex-supervisor/scripts/panel-access.mjs";
+import { createPanelAccess, matchesPanelOwner } from "../skills/codex-supervisor/scripts/panel-access.mjs";
 import { readUsage } from "../lib/usage.mjs";
 import { threadOwnerFile } from "../lib/thread-ownership.mjs";
 import { createUpdateChecker, pluginVersion, repositoryUrl } from "../lib/update.mjs";
@@ -26,11 +26,21 @@ const nativeFetch = globalThis.fetch;
 let latestTag = "v1.5.9";
 globalThis.fetch = (url, options) => String(url).startsWith("https://api.github.com/") ?
   Promise.resolve(Response.json([{ tag_name: latestTag }])) : nativeFetch(url, options);
-const { handle } = await import("../mcp/server.mjs");
-const tool = (name, args = {}) => handle("tools/call", { name, arguments: args });
-const paneTool = (owner, name, args = {}) => handle("tools/call", {
-  name, arguments: args, _meta: { "antigravity.google/conversation_id": owner },
-});
+const { ALLOWED_SIDECAR_TOOLS, handleSidecarTool, renderSidecarHtml, resetSidecarStateForTest } = await import("../sidecars/codex_panel/main.mjs");
+async function callSidecar(owner, name, args = {}) {
+  try {
+    const structuredContent = await handleSidecarTool({ name, args, conversationId: owner || "" });
+    return { content: [], structuredContent };
+  } catch (err) {
+    return {
+      content: [{ type: "text", text: err?.message || "面板请求失败。" }],
+      isError: true,
+      ...(err?.code ? { _meta: { code: err.code } } : {}),
+    };
+  }
+}
+const tool = (name, args = {}) => callSidecar("", name, args);
+const paneTool = (owner, name, args = {}) => callSidecar(owner, name, args);
 async function result(name, args) {
   const output = await tool(name, args);
   assert.equal(output.isError, undefined, output.content[0]?.text);
@@ -64,22 +74,20 @@ test("panel ticket is limited to one owner and its anchor generation", () => {
   assert.throws(() => access.scope(fresh), { statusCode: 403 });
 });
 
-test("MCP advertises one panel and an anonymous open does not disclose a thread", async () => {
-  const { tools } = await handle("tools/list");
-  assert.equal(tools.filter(item => item._meta?.["com.google.antigravity/ui"]).length, 1);
-  assert.equal((await tool("open_thread")).structuredContent, undefined);
-  assert.equal((await tool("open_thread"))._meta, undefined);
-  assert.deepEqual(tools.find(item => item.name === "connect_panel")._meta.ui.visibility, ["app"]);
+test("sidecar advertises one local panel and an anonymous open does not disclose a thread", async () => {
+  const manifest = JSON.parse(fs.readFileSync(path.join(root, "sidecars", "codex_panel", "sidecar.json"), "utf8"));
+  assert.equal(manifest.has_web_ui, true);
+  assert.equal(manifest.ui_config.views.filter(v => v.entrypoint === "SIDECAR_UI_ENTRYPOINT_AUX_PANE").length, 1);
   assert.deepEqual((await result("connect_panel", {})), { ticket: null, threadId: null });
   assert.equal((await tool("connect_panel", { conversationId: "a" })).isError, true);
-  for (const args of [{ conversationId: "a" }, { threadId: "thread-a" }, { callId: "123" }]) {
-    assert.equal((await tool("open_thread", args)).isError, true);
-  }
   assert.equal((await tool("read_panel")).isError, true);
-  const { contents } = await handle("resources/read", { uri: "ui://codex-supervisor/thread.html" });
-  assert.match(contents[0].text, /COLLAPSE_TRIGGER_PX = COLLAPSE_MAX_PX \+ 56/);
-  assert.match(contents[0].text, /app\.connect\(/);
-  assert.equal(fs.existsSync(path.join(root, "sidecars", "codex_panel", "sidecar.json")), false);
+  const html = renderSidecarHtml();
+  assert.match(html, /src="\/preload\.js"/);
+  assert.match(html, /src="\/transport\.js"/);
+  assert.doesNotMatch(html, /ext-apps|usercontent\.goog/i);
+  assert.equal(fs.existsSync(path.join(root, "sidecars", "codex_panel", "sidecar.json")), true);
+  assert.equal(fs.existsSync(path.join(root, "mcp_config.json")), false);
+  assert.equal(fs.existsSync(path.join(root, "mcp")), false);
 });
 
 test("an old response cannot render after a view reset", async () => {
@@ -98,7 +106,7 @@ test("an old response cannot render after a view reset", async () => {
     panelControls: () => ({ update() {}, loadModels() {}, reset() {} }),
     setTimeout: () => 1, clearTimeout() {},
   });
-  vm.runInContext(fs.readFileSync(path.join(root, "mcp/panel/view.js"), "utf8"), context);
+  vm.runInContext(fs.readFileSync(path.join(root, "sidecars/codex_panel/view.js"), "utf8"), context);
   const panel = context.startPanel((name, args, signal) => {
     if (name === "connect_panel") {
       connections.push(args);
@@ -130,36 +138,44 @@ test("an old response cannot render after a view reset", async () => {
   assert.equal(seen.at(-1), "bound");
 });
 
-test("a tool result can open the panel and changing conversations clears the grant", async () => {
-  let app;
+test("sidecar transport boots immediately, syncs theme changes, and propagates structured errors", async () => {
+  let themeColor = "rgb(248, 250, 252)";
+  let observerCb;
   const resets = [];
-  const errors = [];
+  const docEl = { dataset: {}, appendChild() {} };
+  let capturedCall;
   const context = vm.createContext({
-    document: { documentElement: { dataset: {} } }, matchMedia: () => ({ matches: false }),
-    startPanel: () => ({ reset: ticket => resets.push(ticket), showError: msg => errors.push(msg) }),
-    SupervisorSDK: { App: class {
-      constructor() { app = this; }
-      connect() { return Promise.resolve(); }
-      getHostContext() { return { conversationId: "a" }; }
-    } },
+    URLSearchParams,
+    document: {
+      documentElement: docEl,
+      createElement() { return { style: {}, remove() {} }; },
+    },
+    getComputedStyle: () => ({ getPropertyValue: () => themeColor, color: themeColor }),
+    MutationObserver: class {
+      constructor(cb) { observerCb = cb; }
+      observe() {}
+    },
+    window: {
+      location: { search: "?conversationId=conv-a" },
+      matchMedia: () => ({ matches: false, addEventListener() {} }),
+      sidecar: {
+        conversationId: "conv-a",
+        fetch: async () => ({ ok: false, status: 403, json: async () => ({ isError: true, error: "invalid ticket" }) }),
+      },
+    },
+    startPanel: (call) => {
+      capturedCall = call;
+      return { reset: ticket => resets.push(ticket) };
+    },
   });
-  vm.runInContext(fs.readFileSync(path.join(root, "mcp/transport.js"), "utf8"), context);
-  app.ontoolinput({ arguments: { ticket: "unverified-input" } });
-  await Promise.resolve();
-  assert.equal(resets.at(-1), undefined);
-  app.ontoolresult({ content: [], _meta: { ticket: "first-ticket" } });
-  assert.equal(resets.at(-1), "first-ticket");
-  app.ontoolinput({ arguments: {} });
-  app.ontoolresult({ content: [] });
-  assert.equal(resets.at(-1), undefined);
-  app.ontoolresult({ isError: true, content: [{ type: "text", text: "invalid ticket" }], _meta: { ticket: "invalid" } });
-  assert.equal(errors.at(-1), "invalid ticket");
-  app.ontoolresult({ content: [], _meta: { ticket: "a-ticket" } });
-  assert.equal(resets.at(-1), "a-ticket");
-  app.onhostcontextchanged({ theme: "dark" });
-  assert.equal(resets.at(-1), "a-ticket");
-  app.onhostcontextchanged({ conversationId: "b" });
-  assert.equal(resets.at(-1), undefined);
+  vm.runInContext(fs.readFileSync(path.join(root, "sidecars/codex_panel/transport.js"), "utf8"), context);
+  assert.equal(resets.length, 1);
+  assert.equal(resets[0], undefined);
+  assert.equal(docEl.dataset.theme, "light");
+  themeColor = "rgb(15, 23, 42)";
+  observerCb();
+  assert.equal(docEl.dataset.theme, "dark");
+  await assert.rejects(() => capturedCall("read_panel", {}), /invalid ticket/);
 });
 
 test("home controls follow the bound model and clear previous conversation data", async () => {
@@ -176,7 +192,7 @@ test("home controls follow the bound model and clear previous conversation data"
   const context = vm.createContext({
     document: { getElementById, createElement: element }, Option: class {}, clearTimeout, setTimeout() {},
   });
-  vm.runInContext(fs.readFileSync(path.join(root, "mcp/panel/controls.js"), "utf8"), context);
+  vm.runInContext(fs.readFileSync(path.join(root, "sidecars/codex_panel/controls.js"), "utf8"), context);
   const models = [
     { id: "gpt-6.2-sol", supportedReasoningEfforts: ["max"] },
     { id: "gpt-6.2-astra", supportedReasoningEfforts: ["ultra"] },
@@ -301,7 +317,8 @@ test("cold panels restore owned messages and history without loading Codex threa
   let scopes = 0;
   const fetchBeforeClaim = globalThis.fetch;
   globalThis.fetch = (url, options) => {
-    if (String(url).endsWith("/panel/scope") && options.headers.Authorization === "Panel " + opened.ticket && ++scopes === 2) {
+    const auth = String(options?.headers?.Authorization || "");
+    if (String(url).endsWith("/panel/scope") && auth.startsWith("Panel ") && matchesPanelOwner(auth.slice(6), "a") && ++scopes === 2) {
       cli("b", "resume", current.threadId, "--claim");
     }
     return fetchBeforeClaim(url, options);
@@ -392,15 +409,7 @@ test("the MCP panel enforces strict ticket and write isolation while allowing lo
   assert.equal((await paneTool("b", "save_session", { ticket: switched.ticket, threadId: first.threadId, patch: { model: "denied" } })).isError, true);
   const targeted = (await paneTool("a", "connect_panel", { ticket })).structuredContent;
   assert.deepEqual(targeted, { ticket, threadId: first.threadId });
-  assert.equal((await paneTool("b", "open_thread", { ticket })).isError, true);
-  const opened = await tool("open_thread", { ticket });
-  assert.equal(opened.isError, undefined);
-  assert.deepEqual(opened._meta, { ticket });
-  assert.equal(opened.structuredContent, undefined);
-  assert.ok(opened.content.every(block => !block.text.includes(ticket)));
-  const rejected = await tool("open_thread", { ticket: "invalid" });
-  assert.equal(rejected.isError, true);
-  assert.equal(rejected._meta, undefined);
+  assert.equal((await tool("connect_panel", { ticket: "invalid" })).isError, true);
   const scope = (await tool("read_panel", { ticket })).structuredContent;
   assert.equal(scope.activeThreadId, first.threadId);
   assert.deepEqual(new Set(scope.sessions.map(thread => thread.threadId)), new Set([first.threadId, ownFork.threadId, second.threadId]));
@@ -470,91 +479,102 @@ test("the MCP panel enforces strict ticket and write isolation while allowing lo
   assert.equal((await tool("read_panel", { ticket: other, threadId: historicalId })).structuredContent.activeThreadId, historicalId);
 }));
 
-test("a mounted pane survives MCP re-registration and connects when a draft gains an owner", async () => {
-  let registered = false, hasOwner = false, poll, draftShown = false, misses = 0;
+test("a mounted sidecar pane survives transient retryable state and connects when a draft gains an owner", async () => {
+  let retryable = false, hasOwner = false, poll, draftShown = false;
   const elements = new Map(), rendered = [], calls = [];
+  const docEl = { dataset: {}, appendChild() {} };
   const document = {
-    documentElement: { dataset: {} }, addEventListener() {},
+    documentElement: docEl, addEventListener() {},
+    createElement() { return { style: {}, remove() {} }; },
     getElementById(id) {
       if (!elements.has(id)) elements.set(id, {});
       return elements.get(id);
     },
   };
   const context = vm.createContext({
-    document, window: { addEventListener() {} }, matchMedia: () => ({ matches: false }), AbortController,
-    setTimeout(fn, ms) { if (ms === 800) queueMicrotask(fn); else poll = fn; return 1; }, clearTimeout() {},
+    URLSearchParams,
+    document,
+    getComputedStyle: () => ({ color: "rgb(15, 23, 42)" }),
+    window: {
+      location: { search: "" },
+      addEventListener() {},
+      matchMedia: () => ({ matches: false, addEventListener() {} }),
+      sidecar: {
+        conversationId: "",
+        async fetch(_url, init) {
+          const { name } = JSON.parse(init.body);
+          calls.push(name);
+          if (retryable) {
+            return { ok: false, status: 409, json: async () => ({ isError: true, error: "busy", code: "PANEL_RETRYABLE" }) };
+          }
+          if (name === "connect_panel") return { ok: true, status: 200, json: async () => ({ result: { ticket: hasOwner ? "grant" : null, threadId: hasOwner ? "bound" : null } }) };
+          if (name === "read_panel") return { ok: true, status: 200, json: async () => ({ result: { activeThreadId: "bound", home: { defaults: {} } } }) };
+          return { ok: true, status: 200, json: async () => ({ result: {} }) };
+        },
+      },
+    },
+    AbortController,
+    setTimeout(fn) { poll = fn; return 1; }, clearTimeout() {},
     chatRenderer: () => state => rendered.push(state.activeThreadId),
     panelControls: () => ({ reset() {}, draft() { draftShown = true; }, update() {}, loadModels() {} }),
-    SupervisorSDK: { App: class {
-      async connect() {
-        this.ontoolinput({ arguments: {} });
-        this.ontoolresult({ content: [{ type: "text", text: "old launch" }] });
-      }
-      getHostContext() { return { theme: "dark" }; }
-      async callServerTool({ name }) {
-        calls.push(name);
-        if (!registered) {
-          const status = ++misses % 2 ? "not found" : "is not ready (status MCP_SERVER_STATUS_PENDING)";
-          throw new Error('[permission_denied] permission_denied: mcp server "codex-supervisor_panel" ' + status);
-        }
-        if (name === "connect_panel") return { structuredContent: { ticket: hasOwner ? "grant" : null, threadId: hasOwner ? "bound" : null } };
-        if (name === "read_panel") return { structuredContent: { activeThreadId: "bound", home: { defaults: {} } } };
-        return { structuredContent: {} };
-      }
-    } },
   });
-  for (const file of ["mcp/panel/view.js", "mcp/transport.js"]) vm.runInContext(fs.readFileSync(path.join(root, file), "utf8"), context);
+  for (const file of ["sidecars/codex_panel/view.js", "sidecars/codex_panel/transport.js"]) {
+    vm.runInContext(fs.readFileSync(path.join(root, file), "utf8"), context);
+  }
   await new Promise(setImmediate);
-  assert.equal(document.getElementById("panel-notice").textContent, "正在重新连接监管服务…");
-  registered = true;
-  await poll();
+  await new Promise(setImmediate);
   assert.equal(draftShown, true);
   assert.equal(document.getElementById("home").hidden, false);
   assert.equal(calls.includes("read_panel"), false);
   hasOwner = true;
   await poll();
   assert.equal(rendered.at(-1), "bound");
-  registered = false;
+  retryable = true;
   await poll();
   assert.equal(document.getElementById("thread").hidden, false);
   assert.equal(document.getElementById("panel-notice").hidden, true);
-  registered = true;
+  retryable = false;
   await poll();
   assert.equal(rendered.at(-1), "bound");
   assert.equal(calls.at(-1), "read_panel");
 });
 
 test("pending session choices and global defaults apply to a new thread, and home excludes current", () => withBridge(async cli => {
+  const ownResult = async (name, args) => {
+    const out = await paneTool("a", name, args);
+    assert.equal(out.isError, undefined, out.content[0]?.text);
+    return out.structuredContent;
+  };
   const { ticket, threadId } = (await paneTool("a", "connect_panel")).structuredContent;
   assert.equal(threadId, null);
-  const unbound = await result("read_panel", { ticket });
+  const unbound = await ownResult("read_panel", { ticket });
   assert.equal(unbound.home.current, null);
   assert.deepEqual(unbound.home.recent, []);
   assert.equal(unbound.home.defaults.openDesktop, false);
-  const catalog = await result("model_catalog", { ticket });
+  const catalog = await ownResult("model_catalog", { ticket });
   assert.deepEqual(catalog.models[0].supportedReasoningEfforts, ["low", "medium", "high"]);
   assert.equal(catalog.configuredEffort, "medium");
-  await result("save_settings", { ticket, patch: { model: "default-model", effort: "low" } });
-  await result("save_session", { ticket, threadId: null, patch: { model: "second-model", effort: "high" } });
-  assert.equal((await result("read_settings", { ticket })).model, "default-model");
+  await ownResult("save_settings", { ticket, patch: { model: "default-model", effort: "low" } });
+  await ownResult("save_session", { ticket, threadId: null, patch: { model: "second-model", effort: "high" } });
+  assert.equal((await ownResult("read_settings", { ticket })).model, "default-model");
 
   const first = cli("a", "start", "--name", "当前会话");
-  const started = await result("read_panel", { ticket });
+  const started = await ownResult("read_panel", { ticket });
   assert.equal(started.home.current.threadId, first.threadId);
   assert.equal(started.home.current.model, "second-model");
   assert.equal(started.home.current.effort, "high");
   assert.deepEqual(started.home.selection, {});
-  assert.equal((await tool("save_session", { ticket, threadId: null, patch: { effort: "low" } })).isError, true);
+  assert.equal((await paneTool("a", "save_session", { ticket, threadId: null, patch: { effort: "low" } })).isError, true);
 
   const history = Array.from({ length: 9 }, () => cli("a", "fork", first.threadId).threadId);
-  const latest = await result("read_panel", { ticket, threadId: first.threadId });
+  const latest = await ownResult("read_panel", { ticket, threadId: first.threadId });
   assert.equal(latest.activeThreadId, first.threadId);
   assert.equal(latest.home.current.threadId, history.at(-1));
   assert.equal(latest.home.recent.length, 8);
   assert.ok(!latest.home.recent.some(thread => thread.threadId === latest.home.current.threadId));
   const third = cli("b", "start");
   cli("a", "resume", third.threadId, "--claim");
-  const claimed = await result("read_panel", { ticket });
+  const claimed = await ownResult("read_panel", { ticket });
   assert.equal(claimed.home.current.threadId, third.threadId);
 }));
 
@@ -868,7 +888,7 @@ test("update checks recover from API failure and hide non-upgrades", async () =>
   assert.deepEqual(await check(), { current: pluginVersion, next: null, ignored: false });
 });
 
-test("MCP ignores only the selected version and exposes no install tool", () => withBridge(async cli => {
+test("sidecar ignores only the selected version and exposes no install tool", () => withBridge(async cli => {
   const { ticket } = cli("a", "panel");
   const release = await result("check_updates", { ticket });
   assert.equal(release.next.version, "1.5.9");
@@ -878,8 +898,8 @@ test("MCP ignores only the selected version and exposes no install tool", () => 
   latestTag = "v1.6.0";
   assert.equal((await result("check_updates", { ticket, force: true })).next.version, "1.6.0");
   assert.equal((await tool("check_updates", {})).isError, true);
-  const { tools } = await handle("tools/list");
-  assert.ok(!tools.some(({ name }) => /install|replace/.test(name)));
+  assert.ok(!ALLOWED_SIDECAR_TOOLS.some(name => /install|replace/.test(name)));
+  assert.equal((await tool("install_update", { ticket })).isError, true);
 }));
 
 test("cross-model session selection drops incompatible global default effort on start", () => withBridge(async cli => {
@@ -918,20 +938,18 @@ test("saveSettings propagates non-ENOENT read errors instead of overwriting pref
   assert.deepEqual(JSON.parse(fs.readFileSync(settingsFile, "utf8")), original);
 });
 
-test("passive connect_panel does not respawn a stopped bridge daemon", async () => {
+test("connect_panel does not respawn a stopped bridge daemon and returns offline fast-path", async () => {
   const daemonJson = path.join(stateDir, "daemon.json");
   fs.rmSync(daemonJson, { force: true });
-  const res = await handle("tools/call", {
-    name: "connect_panel",
-    arguments: { passive: true },
-    _meta: { "antigravity.google/conversation_id": "conv-passive-stopped" },
-  });
-  assert.equal(res.isError, true);
+  resetSidecarStateForTest();
+  const res = await paneTool("conv-passive-stopped", "connect_panel", { passive: true });
+  assert.equal(res.isError, undefined);
+  assert.equal(res.structuredContent.offline, true);
   assert.equal(fs.existsSync(daemonJson), false);
 });
 
 test("V7: persisted exclusions block log-less negative ancestors, offline unattached_subagent, and provisional roots from usage/tree", async () => {
-  const { buildPanelState, resetCachesForTest } = await import("../mcp/panel/main.mjs");
+  const { buildPanelState, resetCachesForTest } = await import("../sidecars/codex_panel/panel-state.mjs");
   const isoDir = fs.mkdtempSync(path.join(temp, "v7-excl-"));
   const logsDir = path.join(isoDir, "logs");
   fs.mkdirSync(logsDir, { recursive: true });
@@ -1023,7 +1041,7 @@ test("V7: persisted exclusions block log-less negative ancestors, offline unatta
 });
 
 test("V7: snapshot offset pagination reaches root #2001, survives deletion/reordering, and resets on expired token", async () => {
-  const { buildPanelState, resetCachesForTest } = await import("../mcp/panel/main.mjs");
+  const { buildPanelState, resetCachesForTest } = await import("../sidecars/codex_panel/panel-state.mjs");
   const isoDir = fs.mkdtempSync(path.join(temp, "v7-page-"));
   const logsDir = path.join(isoDir, "logs");
   fs.mkdirSync(logsDir, { recursive: true });
@@ -1114,7 +1132,7 @@ test("V7: mixed-version legacy Bridge fallback keeps single-conversation isolati
     panelControls: () => ({ update() {}, loadModels() {}, reset() {} }),
     setTimeout(fn, ms) { retryDelay = ms; return 1; }, clearTimeout() {},
   });
-  vm.runInContext(fs.readFileSync(path.join(root, "mcp/panel/view.js"), "utf8"), context);
+  vm.runInContext(fs.readFileSync(path.join(root, "sidecars/codex_panel/view.js"), "utf8"), context);
   const panel = context.startPanel((name) => {
     if (name === "connect_panel") return Promise.resolve({ ticket: "tok", threadId: "th-hist" });
     readCount++;
@@ -1145,7 +1163,7 @@ test("V7: mixed-version legacy Bridge fallback keeps single-conversation isolati
     panelControls: () => ({ update() {}, loadModels() {}, reset() {} }),
     setTimeout(fn, ms) { delay2 = ms; return 1; }, clearTimeout() {},
   });
-  vm.runInContext(fs.readFileSync(path.join(root, "mcp/panel/view.js"), "utf8"), ctx2);
+  vm.runInContext(fs.readFileSync(path.join(root, "sidecars/codex_panel/view.js"), "utf8"), ctx2);
   const p2 = ctx2.startPanel((name) => {
     if (name === "connect_panel") return Promise.resolve({ ticket: "tok", threadId: "th-hist" });
     r2++;
@@ -1172,7 +1190,8 @@ test("V7: defaults change mid-read triggers automatic rebuild and legacy Bridge 
   let scopeCalls = 0;
   const origFetch = globalThis.fetch;
   globalThis.fetch = async (url, options) => {
-    if (String(url).endsWith("/panel/scope") && options.headers.Authorization === "Panel " + tB && ++scopeCalls === 2) {
+    const auth = String(options?.headers?.Authorization || "");
+    if (String(url).endsWith("/panel/scope") && auth.startsWith("Panel ") && matchesPanelOwner(auth.slice(6), "b") && ++scopeCalls === 2) {
       await paneTool("a", "save_settings", { ticket: tA, patch: { model: "gpt-6.2-astra" } });
     }
     return origFetch(url, options);
@@ -1237,7 +1256,7 @@ test("V7 R2 regressions: real-Bridge exclusion->provisional->verify_root->restar
   });
 
   // 2. Legacy allowedRoots fallback with 42 roots: requesting #41 while #42 is bound must NOT evict #41
-  const { buildPanelState, resetCachesForTest } = await import("../mcp/panel/main.mjs");
+  const { buildPanelState, resetCachesForTest } = await import("../sidecars/codex_panel/panel-state.mjs");
   const isoDir = fs.mkdtempSync(path.join(temp, "v7-r2-"));
   fs.mkdirSync(path.join(isoDir, "logs"), { recursive: true });
   const prevState = process.env.CODEX_BRIDGE_STATE_DIR;
@@ -1287,24 +1306,25 @@ test("V7 R2 regressions: real-Bridge exclusion->provisional->verify_root->restar
     resetCachesForTest();
   }
 
-  // 5. Early ontoolresult error before app.connect() resolves must surface showError once ready
-  let earlyApp, resolveConnect;
-  const earlyErrors = [], earlyResets = [];
-  const earlyCtx = vm.createContext({
-    document: { documentElement: { dataset: {} } }, matchMedia: () => ({ matches: false }),
-    startPanel: () => ({ reset: t => earlyResets.push(t), showError: m => earlyErrors.push(m) }),
-    SupervisorSDK: { App: class {
-      constructor() { earlyApp = this; }
-      connect() { return new Promise(r => { resolveConnect = r; }); }
-      getHostContext() { return { conversationId: "a" }; }
-    } },
+  // 5. Non-JSON HTTP 502 error from sidecar transport surfaces readable error message
+  let badCall;
+  const badCtx = vm.createContext({
+    URLSearchParams,
+    setTimeout: fn => { queueMicrotask(fn); return 1; },
+    document: { documentElement: { dataset: {}, appendChild() {} }, createElement() { return { style: {}, remove() {} }; } },
+    getComputedStyle: () => ({ getPropertyValue: () => "", color: "rgb(255, 255, 255)" }),
+    window: {
+      location: { search: "" },
+      matchMedia: () => ({ matches: false, addEventListener() {} }),
+      sidecar: {
+        conversationId: "a",
+        fetch: async () => ({ ok: false, status: 502, json: async () => { throw new SyntaxError("bad json"); } }),
+      },
+    },
+    startPanel: (call) => { badCall = call; return { reset() {} }; },
   });
-  vm.runInContext(fs.readFileSync(path.join(root, "mcp/transport.js"), "utf8"), earlyCtx);
-  earlyApp.ontoolresult({ isError: true, content: [{ type: "text", text: "early open_thread error" }] });
-  resolveConnect();
-  await new Promise(setImmediate);
-  assert.deepEqual(earlyErrors, ["early open_thread error"]);
-  assert.deepEqual(earlyResets, []);
+  vm.runInContext(fs.readFileSync(path.join(root, "sidecars/codex_panel/transport.js"), "utf8"), badCtx);
+  await assert.rejects(() => badCall("read_panel", {}), /HTTP 502/);
 
   // 6. Usage page retries on PANEL_RETRYABLE after 1000ms
   const uEls = new Map();
@@ -1324,7 +1344,7 @@ test("V7 R2 regressions: real-Bridge exclusion->provisional->verify_root->restar
     setTimeout(fn, ms) { if (ms === 1000) { usageRetryCb = fn; usageRetryMs = ms; } return 1; },
     clearTimeout() {},
   });
-  vm.runInContext(fs.readFileSync(path.join(root, "mcp/panel/view.js"), "utf8"), uCtx);
+  vm.runInContext(fs.readFileSync(path.join(root, "sidecars/codex_panel/view.js"), "utf8"), uCtx);
   const uPanel = uCtx.startPanel((name) => {
     if (name === "connect_panel") return Promise.resolve({ ticket: "tok", threadId: null });
     if (name === "read_panel") return Promise.resolve({ activeThreadId: null, sessions: [], home: { currentThreadId: null, defaults: {}, selection: {}, recent: [] }, etag: "u1" });
@@ -1466,7 +1486,7 @@ test("V7 R3 regressions: exclusion cap/SQLite-indirect cold start, legacy Bridge
   });
 
   // 2. Legacy Bridge selection fallback (controls.js + buildPanelState) vs new Bridge explicit null
-  const { buildPanelState, resetCachesForTest } = await import("../mcp/panel/main.mjs");
+  const { buildPanelState, resetCachesForTest } = await import("../sidecars/codex_panel/panel-state.mjs");
   const isoDir = fs.mkdtempSync(path.join(temp, "v7-r3-"));
   fs.mkdirSync(path.join(isoDir, "logs"), { recursive: true });
   const prevState = process.env.CODEX_BRIDGE_STATE_DIR;
@@ -1506,7 +1526,7 @@ test("V7 R3 regressions: exclusion cap/SQLite-indirect cold start, legacy Bridge
         Option: class { constructor(text, value) { this.text = text; this.value = value; } },
         setTimeout, clearTimeout,
       });
-      vm.runInContext(fs.readFileSync(path.join(root, "mcp/panel/controls.js"), "utf8"), ctx);
+      vm.runInContext(fs.readFileSync(path.join(root, "sidecars/codex_panel/controls.js"), "utf8"), ctx);
       const ctrl = ctx.panelControls(() => Promise.resolve({
         configuredModel: "gpt-5.4", configuredEffort: "medium",
         models: [{ id: "gpt-5.4", displayName: "GPT-5.4", isDefault: true, supportedReasoningEfforts: ["low", "medium", "high"] }],
@@ -1525,11 +1545,11 @@ test("V7 R3 regressions: exclusion cap/SQLite-indirect cold start, legacy Bridge
     resetCachesForTest();
   }
 
-  // 3. Legacy Bridge 42-root pagination/search AND HTTP 409 PANEL_RETRYABLE through actual MCP server.mjs path
+  // 3. Legacy Bridge 42-root pagination/search AND HTTP 409 PANEL_RETRYABLE through actual sidecar main.mjs path
   const origFetch = globalThis.fetch;
   const legacyTok = createPanelAccess(new Map(), new Map()).issue("a");
   fs.mkdirSync(stateDir, { recursive: true });
-  fs.writeFileSync(path.join(stateDir, "daemon.json"), JSON.stringify({ port: 43210 }));
+  fs.writeFileSync(path.join(stateDir, "daemon.json"), JSON.stringify({ port: 43210, token: "mock-tok" }));
   const baseMs = Date.parse("2026-12-01T00:00:00.000Z");
   const legacy42Threads = [];
   const legacy42Ids = [];
