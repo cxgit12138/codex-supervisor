@@ -1482,6 +1482,13 @@ export async function buildPanelState(data = {}, opts = {}) {
     descendantsByRoot.get(resolvedRootId).push(c);
   }
 
+  if (opts.usagePaths) {
+    const scopedIds = Array.from(descendantsByRoot, ([rootId, children]) =>
+      [rootId, ...children.map(child => child.threadId)]
+    ).flat();
+    return scopedIds.map(id => logById.get(id)?.filePath).filter(Boolean);
+  }
+
   const isStatusActive = (s) => s === "running" || s === "waiting_input";
 
   // Compute per-root rollups & group sort keys

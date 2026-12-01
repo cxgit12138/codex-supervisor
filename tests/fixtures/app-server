@@ -256,6 +256,23 @@ rl.on("line", (line) => {
       return complete("Child admitted");
     }
 
+    if (promptText === "mock_usage" || promptText === "mock_usage_until_steer") {
+      const sample = (inputTokens, cachedInputTokens, outputTokens, reasoningOutputTokens) =>
+        ({ inputTokens, cachedInputTokens, outputTokens, reasoningOutputTokens, totalTokens: inputTokens + outputTokens });
+      const usage = (total, last) => send({ jsonrpc: "2.0", method: "thread/tokenUsage/updated",
+        params: { threadId: tid, turnId, tokenUsage: { total, last } } });
+      if (promptText === "mock_usage_until_steer") {
+        const snapshot = sample(80, 40, 20, 5);
+        usage(snapshot, snapshot);
+        return;
+      }
+      const first = sample(1_000_000, 500_000, 500_000, 100_000);
+      usage(first, first);
+      usage(sample(2_000_000, 1_300_000, 750_000, 150_000), sample(1000, 200, 100, 20));
+      complete("用量已记录");
+      return;
+    }
+
     if (promptText.startsWith("stay_running")) {
       return;
     }

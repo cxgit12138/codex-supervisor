@@ -5,6 +5,7 @@ import { gunzipSync } from "node:zlib";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { panelRequest } from "./bridge-client.mjs";
 import { buildPanelState } from "./panel/main.mjs";
+import { readUsage } from "../lib/usage.mjs";
 
 const directory = path.dirname(fileURLToPath(import.meta.url));
 const resource = { uri: "ui://codex-supervisor/thread.html", name: "Codex Supervisor", mimeType: "text/html;profile=mcp-app" };
@@ -25,6 +26,7 @@ const tools = [
     _meta: { ui: { resourceUri: resource.uri }, "com.google.antigravity/ui": { entrypoints: [{ type: "aux_pane", title: resource.name }] } },
   },
   appTool("read_panel", "读取已授权的监管会话。", { threadId: textField, etag: textField }),
+  appTool("read_usage", "统计已授权的监管会话用量。"),
   appTool("read_settings", "读取插件默认设置。"),
   appTool("model_catalog", "读取本机 Codex 模型与支持的思考强度。"),
   appTool("save_settings", "保存插件默认设置。", {
@@ -86,11 +88,14 @@ export async function handle(method, params = {}) {
         }
         const { ticket, threadId, etag, patch } = args;
         let state;
-        if (tool.name === "read_panel") {
+        if (tool.name === "read_panel" || tool.name === "read_usage") {
           const scope = await panelRequest("scope", ticket, {});
-          state = await buildPanelState({ threadId: threadId ?? scope.threadId, etag }, {
-            rootIds: scope.threadIds, liveStatusOverride: scope.liveStatus, home: scope,
-          });
+          const options = { rootIds: scope.threadIds, liveStatusOverride: scope.liveStatus };
+          if (tool.name === "read_usage") {
+            state = await readUsage(await buildPanelState({}, { ...options, usagePaths: true }));
+          } else {
+            state = await buildPanelState({ threadId: threadId ?? scope.threadId, etag }, { ...options, home: scope });
+          }
         }
         if (tool.name === "model_catalog") state = await panelRequest("models", ticket, {});
         if (tool.name === "read_settings" || tool.name === "save_settings") state = await panelRequest("settings", ticket, { patch });

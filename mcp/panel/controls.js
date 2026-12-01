@@ -163,3 +163,41 @@ function panelControls(invoke, selectThread, refresh) {
   }
   return { update, loadModels, reset };
 }
+
+function renderUsage(data) {
+  const $ = id => document.getElementById(id);
+  const millions = n => n === 0 ? "0M" : n < 10000 ? "<0.01M" : (n / 1000000).toFixed(2) + "M";
+  const titles = ["今天", "本周", "本月", "近一年"];
+  $("usage-coverage").textContent = data.periods[3].partial ? "部分会话接管时没有累计用量，只统计已知的增量。" : "";
+  $("usage-periods").replaceChildren(...data.periods.map((period, index) => {
+    const card = document.createElement("article");
+    const title = document.createElement("span");
+    const value = document.createElement("strong");
+    const cache = document.createElement("small");
+    title.textContent = titles[index];
+    value.textContent = millions(period.totalTokens);
+    cache.textContent = "缓存命中 " + (period.hitRate === null ? "—" : (100 * period.hitRate).toFixed(1) + "%");
+    card.append(title, value, cache);
+    return card;
+  }));
+  const days = document.createDocumentFragment();
+  const peak = Math.max(1, ...Object.values(data.days).map(day => day.totalTokens));
+  const date = new Date(data.start + "T12:00:00");
+  for (let i = 0; i < (date.getDay() + 6) % 7; i++) days.append(document.createElement("span"));
+  for (let i = 0; i < 365; i++, date.setDate(date.getDate() + 1)) {
+    const key = [date.getFullYear(), String(date.getMonth() + 1).padStart(2, "0"), String(date.getDate()).padStart(2, "0")].join("-");
+    const day = data.days[key];
+    const cell = document.createElement("button");
+    cell.type = "button";
+    cell.dataset.level = day?.totalTokens ? Math.min(4, Math.ceil(4 * Math.sqrt(day.totalTokens / peak))) : 0;
+    const detail = key + (day ? " · 共 " + millions(day.totalTokens) + " · 输入 " + millions(day.inputTokens) +
+      " · 缓存读取 " + (day.cacheSamples ? millions(day.cachedInputTokens) : "—") + " · 输出 " + millions(day.outputTokens) +
+      " · 推理 " + (day.reasoningSamples ? millions(day.reasoningOutputTokens) : "—") : " · 无用量记录");
+    cell.title = detail;
+    cell.setAttribute("aria-label", detail);
+    for (const event of ["mouseenter", "focus", "click"]) cell.addEventListener(event, () => { $("day-detail").textContent = detail; });
+    days.append(cell);
+  }
+  $("heatmap").replaceChildren(days);
+  $("day-detail").textContent = "";
+}

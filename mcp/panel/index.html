@@ -11,6 +11,7 @@
     <b><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="m12 3 8 4.5v9L12 21l-8-4.5v-9zM4 7.5l8 4.5 8-4.5M12 12v9"/></svg>Codex Supervisor</b>
     <nav id="panel-nav" aria-label="面板导航" hidden>
       <button id="back" type="button" hidden>主页</button>
+      <button id="usage-nav" type="button" aria-label="用量统计" title="用量统计"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M3 3v18h18M7 16v-4m5 4V7m5 9v-6"/></svg></button>
       <button id="prefs-nav" type="button" aria-label="设置" title="设置"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M3 6h8m4 0h6M3 12h2m4 0h12M3 18h12m4 0h2"/><circle cx="13" cy="6" r="2"/><circle cx="7" cy="12" r="2"/><circle cx="17" cy="18" r="2"/></svg></button>
     </nav>
   </header>
@@ -43,6 +44,17 @@
       <label class="desktop-toggle"><input type="checkbox" id="open-desktop" disabled> 派单后打开 Codex 桌面会话</label>
     </div>
     <small id="settings-feedback" role="status"></small>
+  </section>
+  <section id="usage" hidden>
+    <h2>监管会话用量</h2>
+    <p id="usage-status" role="status"></p>
+    <div id="usage-data" hidden>
+      <div id="usage-periods"></div>
+      <p id="usage-coverage"></p>
+      <h2>近一年每日 Token</h2>
+      <div id="heatmap"></div>
+      <p id="day-detail" role="status"></p>
+    </div>
   </section>
       <div id="thread" hidden>
     <div id="panel-shell" class="panel-shell">
