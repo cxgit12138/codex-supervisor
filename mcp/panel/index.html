@@ -16,14 +16,14 @@
     </nav>
   </header>
   <main class="panel-main">
-  <div id="panel-notice" class="empty-state" role="status">在当前对话运行 codex-ctl panel，使用返回的授权打开监管会话。</div>
+  <div id="panel-notice" class="empty-state" role="status">正在连接当前对话…</div>
   <section id="home" hidden>
     <section>
       <h2>当前会话 <span id="sync-badge" class="scope-badge">跟随默认</span></h2>
       <div id="session-config" class="choice-card">
         <label>工作模型<select id="session-model" disabled></select></label>
         <label>思考强度<select id="session-effort" disabled></select></label>
-        <small>修改后将在下一轮生效，全局默认在右上角设置。</small>
+        <small id="session-hint">修改后将在下一轮生效，全局默认在右上角设置。</small>
       </div>
       <small id="session-feedback" role="status"></small>
     </section>

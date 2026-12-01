@@ -1,27 +1,43 @@
 
 const app = new SupervisorSDK.App({ name: "Codex Supervisor", version: "1.0.0" }, {});
-const panel = startPanel(async (name, args, signal) => {
-  const result = await app.callServerTool({ name, arguments: args }, { signal });
-  if (result.isError) throw new Error(result.content[0].text);
-  return result.structuredContent;
-}, url => app.getHostCapabilities()?.openLinks && app.openLink({ url }));
+async function callPanelTool(name, args, signal) {
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    try {
+      const result = await app.callServerTool({ name, arguments: args }, { signal });
+      if (result.isError) throw new Error(result.content[0].text);
+      return result.structuredContent;
+    } catch (error) {
+      // 重载时宿主会短暂移除服务，这次请求还没有交给插件。
+      if (!/mcp server "[^"]+" (?:not found|is not ready \(status MCP_SERVER_STATUS_PENDING\))/i.test(error.message)) throw error;
+      if (attempt === 2) throw Object.assign(new Error("正在重新连接监管服务…"), { code: "MCP_SERVER_UNAVAILABLE" });
+      await new Promise(resolve => setTimeout(resolve, 800));
+      signal.throwIfAborted();
+    }
+  }
+}
+const panel = startPanel(callPanelTool, url => app.getHostCapabilities()?.openLinks && app.openLink({ url }));
 
 let context, ready, ticket;
 function applyContext(change) {
   const next = { ...context, ...change };
   if (context && (next.conversationId !== context.conversationId || next.toolInfo?.id !== context.toolInfo?.id)) {
     ticket = undefined;
-    panel.reset();
+    if (ready) panel.reset();
   }
   context = next;
   document.documentElement.dataset.theme = next.theme || (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
 }
 
 app.onhostcontextchanged = applyContext;
-app.ontoolinput = ({ arguments: args }) => {
-  const input = args?.Arguments || args;
-  ticket = typeof input?.ticket === "string" ? input.ticket : undefined;
+function setTicket(value) {
+  ticket = typeof value === "string" ? value : undefined;
   if (ready) panel.reset(ticket);
+}
+
+app.ontoolinput = ({ arguments: args }) => setTicket((args?.Arguments || args)?.ticket);
+app.ontoolresult = result => {
+  const grant = result._meta?.ticket;
+  if (!result.isError && typeof grant === "string" && grant !== ticket) setTicket(grant);
 };
 
 app.connect().then(() => {

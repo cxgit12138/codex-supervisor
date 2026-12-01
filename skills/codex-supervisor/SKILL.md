@@ -101,10 +101,11 @@ specifies otherwise):
      ```
    - Record `threadId` and `cursor` (format `<instanceId>:<seq>`) from the JSON
      output.
-   - For a visible Antigravity side pane, run `node $CTL panel <threadId>`
-     from the owning conversation, then call the plugin MCP tool `open_thread`
-     with only the returned `ticket`. Keep this credential out of chat text.
-     Request a fresh ticket after a bridge restart or ownership transfer.
+   - To open the owning conversation's side pane, call `open_thread` with
+     `{}`. The user can also open **+ → Codex Supervisor** directly.
+     To focus a specific thread, run `node $CTL panel <threadId>` in its
+     owning conversation and pass the returned `ticket` to `open_thread`.
+     Keep this credential out of chat text.
 3. **Wait reactively on blocking/terminal events (NEVER poll in a loop)**:
    - **Three operating states**:
      - **Doing other work while Codex runs**: you do NOT have to block on `wait` immediately. The bundled plugin hooks (`PreInvocation`, plus `Stop` on clients that emit `terminationReason: "NO_TOOL_CALL"` and `continuationActive: false`) automatically inject a concise `[Codex Supervisor]` system reminder between tool turns whenever unread Codex events or blocking requests arrive for this conversation. When reminded, call `node $CTL inbox` to read the untrusted payload as normal tool output (bounded at 16 KiB per page; if `hasMore: true`, call `inbox` again to drain remaining items; notifications are retained in memory for the current daemon instance up to 60 minutes and auto-acknowledged once CLI finishes writing stdout—pass `--no-ack` + `inbox ack <batchId>` for deferred manual ACK), then `respond` / `steer` / continue as needed.

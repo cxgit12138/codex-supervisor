@@ -90,13 +90,13 @@ git clone https://github.com/cxgit12138/codex-supervisor.git "$HOME/.gemini/conf
 
 安装完成后：
 1. 在 Antigravity 的 **Plugins / Customizations** 页面确认 **Codex Supervisor** 已启用（首次安装或升级后建议重启一次客户端）；
-2. 点击右侧边栏的 **`+`** 按钮，选择 **Codex Supervisor** 即可打开实时监工对话面板。
+2. 在对话右侧点击 **`+` → Codex Supervisor**。侧栏会连接当前对话，当前 Bridge 已绑定线程时直接显示该会话。
 
 ---
 
 ### 快速上手
 
-派单后，在所属对话运行 `node $CTL panel <threadId>`，把返回的 `ticket` 交给 `open_thread`，即可打开指定会话。派单前也可以在当前对话运行不带线程 ID 的 `node $CTL panel`，授权主页并选择下一轮模型与思考强度。接管或重启 Bridge 后请重新授权。
+草稿侧栏会在对话建立后自动连接。Bridge 重启后，侧栏会自动恢复已保存归属的当前绑定和最近会话。旧版只留下绑定与日志的线程，需要在所属对话通过 `node $CTL resume <threadId> --claim` 确认一次归属。派单前即可在已建立的对话主页选择模型和思考强度。要从对话中打开特定线程，Antigravity 可以运行 `node $CTL panel <threadId>`，把返回的 `ticket` 交给 `open_thread`。
 
 启用插件后，直接在 Antigravity 对话中用自然语言指挥即可：
 
@@ -228,7 +228,7 @@ git clone https://github.com/cxgit12138/codex-supervisor.git "$HOME/.gemini/conf
 
 To upgrade, run `git pull` (or check out the latest release tag), stop any older running bridge daemon via `codex-ctl.mjs stop` after active tasks finish, and restart **Antigravity** once so `hooks.json` and the MCP server reload cleanly.
 
-Then open the live chat panel via the MCP Apps **`+`** button → **Codex Supervisor**, and ask Antigravity to delegate a task to Codex. See [CHANGELOG.md](CHANGELOG.md) for release history, and run `node tests/verify-hooks-e2e.mjs` / `node tests/verify-watchdog.mjs` / `node tests/verify-session-tree.mjs` to execute all portable E2E suites.
+Open **`+` → Codex Supervisor** in the conversation's side pane to view its supervised thread or configure its first dispatch. See [CHANGELOG.md](CHANGELOG.md) for release history, and run `node tests/verify-hooks-e2e.mjs` / `node tests/verify-watchdog.mjs` / `node tests/verify-session-tree.mjs` to execute all portable E2E suites.
 
 ### Notes & Troubleshooting
 

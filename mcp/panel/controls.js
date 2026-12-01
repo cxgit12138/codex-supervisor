@@ -9,6 +9,8 @@ function panelControls(invoke, selectThread, refresh) {
   const desktop = $("open-desktop");
   const card = $("current-card");
   const recent = $("recent");
+  const unbound = $("unbound");
+  const unboundText = unbound.textContent;
   const workspace = thread => thread.projectName || "";
   let home, catalog, loading, saving, generation = 0, recentKey;
   let beamTimer;
@@ -81,7 +83,9 @@ function panelControls(invoke, selectThread, refresh) {
     if (current && home?.current?.threadId === current.threadId && current.model && home.current.model !== current.model) beam(sessionBox);
     home = next;
     card.hidden = !current;
-    $("unbound").hidden = Boolean(current);
+    unbound.hidden = Boolean(current);
+    unbound.textContent = unboundText;
+    $("session-hint").hidden = false;
     $("binding-badge").textContent = current ? "已绑定" : "待派单";
     $("current-dot").className = "dot dot-" + (current?.status || "idle");
     $("current-name").textContent = current?.name || "";
@@ -109,6 +113,16 @@ function panelControls(invoke, selectThread, refresh) {
       if (next.recent.length === 0) recent.textContent = "暂无监管会话";
     }
     draw();
+  }
+
+  function draft() {
+    $("binding-badge").textContent = "草稿";
+    $("sync-badge").textContent = "待开始";
+    unbound.hidden = false;
+    unbound.textContent = "发送第一条消息后，面板会自动连接到这个对话。";
+    $("session-hint").hidden = true;
+    for (const select of [sessionModel, sessionEffort]) options(select, [], "", "对话开始后可选");
+    recent.textContent = "暂无监管会话";
   }
 
   async function save(event) {
@@ -156,12 +170,15 @@ function panelControls(invoke, selectThread, refresh) {
     card.hidden = true;
     recent.replaceChildren();
     for (const id of ["current-name", "current-meta"]) $(id).textContent = "";
-    for (const select of [sessionModel, sessionEffort, modelSelect, effortSelect]) select.replaceChildren();
+    for (const select of [sessionModel, sessionEffort, modelSelect, effortSelect]) {
+      select.replaceChildren();
+      delete select.dataset.options;
+    }
     desktop.checked = false;
     for (const id of ["session-feedback", "settings-feedback"]) $(id).textContent = "";
     draw();
   }
-  return { update, loadModels, reset };
+  return { update, loadModels, reset, draft };
 }
 
 function renderUsage(data) {

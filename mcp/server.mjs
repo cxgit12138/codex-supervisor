@@ -3,7 +3,8 @@ import path from "node:path";
 import readline from "node:readline";
 import { gunzipSync } from "node:zlib";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { panelRequest } from "./bridge-client.mjs";
+import { connectPanel, panelRequest } from "./bridge-client.mjs";
+import { matchesPanelOwner } from "../skills/codex-supervisor/scripts/panel-access.mjs";
 import { buildPanelState } from "./panel/main.mjs";
 import { readUsage } from "../lib/usage.mjs";
 import { createUpdateChecker, pluginVersion, repositoryUrl } from "../lib/update.mjs";
@@ -23,9 +24,14 @@ function appTool(name, description, fields = {}, required = []) {
 }
 const tools = [
   {
-    name: "open_thread", description: "用 codex-ctl panel 返回的 ticket 打开已授权的监管会话。",
+    name: "open_thread", description: "打开当前 Antigravity 对话的监管面板。可传 codex-ctl panel 返回的 ticket 打开指定线程。",
     inputSchema: { type: "object", properties: { ticket: textField }, additionalProperties: false },
     _meta: { ui: { resourceUri: resource.uri }, "com.google.antigravity/ui": { entrypoints: [{ type: "aux_pane", title: resource.name }] } },
+  },
+  {
+    name: "connect_panel", description: "连接侧栏所属的监管会话。",
+    inputSchema: patchField({ ticket: textField }),
+    _meta: { ui: { visibility: ["app"] } },
   },
   appTool("read_panel", "读取已授权的监管会话。", { threadId: textField, etag: textField }),
   appTool("read_usage", "统计已授权的监管会话用量。"),
@@ -86,10 +92,17 @@ export async function handle(method, params = {}) {
       const args = params.arguments ?? {};
       try {
         if (!validArgs(tool.inputSchema, args)) throw new Error("面板请求参数无效。");
+        // 手动打开和恢复旧侧栏时，宿主在这次 tools/call 上标明所属对话。
+        const hostId = params._meta?.["antigravity.google/conversation_id"];
+        const owner = typeof hostId === "string" ? hostId.trim() : undefined;
+        if (tool.name === "connect_panel") {
+          return { content: [], structuredContent: await connectPanel(owner, args.ticket) };
+        }
+        if (owner && args.ticket && !matchesPanelOwner(args.ticket, owner)) throw new Error("面板票据属于其他对话。");
         if (tool.name === "open_thread") {
-          if (args.ticket === undefined) return textResult("在当前对话运行 codex-ctl panel 以授权监管会话。");
+          if (args.ticket === undefined) return textResult("打开当前对话的监管面板。");
           await panelRequest("scope", args.ticket, {});
-          return textResult("已打开授权的监管会话。");
+          return { ...textResult("监管会话已授权。"), _meta: { ticket: args.ticket } };
         }
         const { ticket, threadId, etag, patch } = args;
         let state;
@@ -100,6 +113,11 @@ export async function handle(method, params = {}) {
             state = await readUsage(await buildPanelState({}, { ...options, usagePaths: true }));
           } else {
             state = await buildPanelState({ threadId: threadId ?? scope.threadId, etag }, { ...options, home: scope });
+          }
+          if (scope.threadIds.length) {
+            // Ownership can change while the panel is reading the logs.
+            const latest = new Set((await panelRequest("scope", ticket, {})).threadIds);
+            if (scope.threadIds.some(id => !latest.has(id))) throw new Error("监管会话归属已变更，请重新连接面板。");
           }
         }
         if (tool.name === "model_catalog") state = await panelRequest("models", ticket, {});

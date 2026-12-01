@@ -8,6 +8,7 @@
 
 import { createPanelAccess } from "./panel-access.mjs";
 import { createPreferences, openDesktop } from "../../../lib/preferences.mjs";
+import { loadThreadOwners, threadIdPattern, threadOwnerFile } from "../../../lib/thread-ownership.mjs";
 import http from "node:http";
 import net from "node:net";
 import fs from "node:fs";
@@ -540,7 +541,7 @@ else {
   fs.chmodSync(LOGS_DIR, 0o700);
 }
 // New children inherit the already-checked private state directory's permissions.
-for (const name of ["bindings", "session-settings"]) {
+for (const name of ["bindings", "session-settings", "thread-owners"]) {
   fs.mkdirSync(path.join(STATE_DIR, name), { recursive: true, mode: 0o700 });
 }
 const preferences = createPreferences(STATE_DIR, secureDirectory, writeJsonAtomic, logDaemon);
@@ -680,10 +681,22 @@ let finishedIntWatermark = -1;
 const finishedIntAbove = new Set();
 const finishedOtherReqKeys = new Set();
 const threads = new Map(); // threadId -> ThreadState
-const threadOwners = new Map(); // threadId -> { ownerConversationId, ownerGen } (preserved across idle eviction)
+const threadOwners = loadThreadOwners(STATE_DIR);
+for (const record of threadOwners.values()) {
+  record.ownerGen = nextOwnerGen++;
+  record.restored = true;
+}
 const threadRoutingGen = new Map(); // threadId -> monotonic routing generation bumped on revocation
 const threadIdentities = new Map(); // threadId -> lightweight identity preserved across eviction
-const panelAccess = createPanelAccess(threadOwners, threadIdentities);
+// Older logs did not record ownership. Keep their IDs distinct from threads seen for the first time.
+const unverifiedHistory = new Set(fs.readdirSync(LOGS_DIR, { withFileTypes: true })
+  .filter(entry => entry.isFile() && entry.name.endsWith(".jsonl"))
+  .map(entry => entry.name.slice(0, -6)));
+const hasHistory = id => {
+  const log = fs.lstatSync(path.join(LOGS_DIR, id + ".jsonl"), { throwIfNoEntry: false });
+  return log?.isFile() && log.size > 0;
+};
+const panelAccess = createPanelAccess(threadOwners, threadIdentities, Date.now, hasHistory);
 const evictedThreadMeta = new Map(); // threadId -> { nextSeq, evictedBefore, startedTurnIds, completedTurnIds, supersededTurnIds, lastTurnId, status, updatedAt, updatedAtIso, cwd, model, effort, name }
 const coldEvictedThreads = new Map(); // threadId -> { minNextSeq, startedTurnIds, completedTurnIds, supersededTurnIds }
 const admissionDroppedLifecycle = new Map(); // threadId -> tsMs (preserved across whole-bucket eviction/TTL)
@@ -798,8 +811,16 @@ function convFlagKey(conversationId) {
 
 function setThreadOwnerRecord(threadId, ownerConversationId, ownerGen) {
   if (!threadId || threadId === "unknown") return;
-  // Preserve valid ownership for the entire daemon instance lifetime (never silently evict)
+  if (threadIdPattern.test(threadId)) {
+    writeJsonAtomic(threadOwnerFile(STATE_DIR, threadId), { ownerConversationId });
+  }
   threadOwners.set(threadId, { ownerConversationId: ownerConversationId || null, ownerGen });
+}
+
+function removeThreadOwnerRecord(threadId) {
+  if (!threadOwners.has(threadId)) return;
+  if (threadIdPattern.test(threadId)) writeJsonAtomic(threadOwnerFile(STATE_DIR, threadId), null);
+  threadOwners.delete(threadId);
 }
 
 function createWatchdogState(turnId = null, ownerGen = 0) {
@@ -837,10 +858,11 @@ function resetWatchdogState(st, receiptOutcome = "cancelled", { reschedule = tru
 function bindNewThreadOwner(st, rawConvId) {
   const convId = normalizeConversationId(rawConvId);
   const prevOwner = st.ownerConversationId;
+  const ownerGen = nextOwnerGen++;
+  setThreadOwnerRecord(st.threadId, convId, ownerGen);
   st.ownerConversationId = convId;
-  st.ownerGen = nextOwnerGen++;
+  st.ownerGen = ownerGen;
   resetWatchdogState(st, "cancelled");
-  setThreadOwnerRecord(st.threadId, st.ownerConversationId, st.ownerGen);
   if (prevOwner && prevOwner !== st.ownerConversationId) refreshConversationFlags(prevOwner);
   if (st.ownerConversationId) refreshConversationFlags(st.ownerConversationId);
 }
@@ -1418,7 +1440,7 @@ function getThreadState(threadId, { recoverCold = false } = {}) {
     const logPath = path.join(LOGS_DIR, `${threadId.replace(/[^a-zA-Z0-9_-]/g, "_")}.jsonl`);
     const ident = threadIdentities.get(threadId) || null;
     const isSubagent = ident?.kind === "managed_subagent";
-    const savedOwner = isSubagent ? null : threadOwners.get(threadId);
+    const savedOwner = isSubagent || ident?.sourceVerified === false ? null : threadOwners.get(threadId);
     const ownerGen = isSubagent ? 0 : (savedOwner?.ownerGen ?? 0);
     const evMeta = evictedThreadMeta.get(threadId) || null;
     const coldRec = coldEvictedThreads.get(threadId) || null;
@@ -3090,6 +3112,7 @@ function isSubagentOrIgnoredKind(kind) {
 function recordUnattachedSubagentIdentity(threadId, parentThreadId = null) {
   const existing = threadIdentities.get(threadId);
   if (existing?.kind === "managed_root" || existing?.kind === "managed_subagent") return;
+  removeThreadOwnerRecord(threadId);
   // R3 P1 #2: Keep ONLY the minimal exclusion record outside the bounded pendingThreadBuffers byte budget.
   // Optional metadata (agentPath/nickname/role/cwd/model/name) lives strictly in pendingThreadBuffers within budget.
   const safeParent =
@@ -3202,8 +3225,8 @@ function reevaluateDescendantsOf(ancestorThreadId, reason = "Ancestor thread rec
 }
 
 function revokeProvisionalRootRouting(threadId, reason = "Thread reclassified as non-root") {
+  removeThreadOwnerRecord(threadId);
   bumpThreadRoutingGen(threadId);
-  threadOwners.delete(threadId);
   evictedThreadMeta.delete(threadId);
   coldEvictedThreads.delete(threadId);
   const st = threads.get(threadId);
@@ -3274,6 +3297,8 @@ function commitManagedSubagent(threadId, meta) {
   const wasProvisionalRoot = existing?.kind === "managed_root" && existing.sourceVerified === false;
   if (wasProvisionalRoot) {
     revokeProvisionalRootRouting(threadId, "Thread reclassified as subagent_spawn");
+  } else {
+    removeThreadOwnerRecord(threadId);
   }
 
   const hint = subagentSpawnHints.get(threadId) || null;
@@ -3698,6 +3723,8 @@ function handleServerNotification(msg) {
             sourceKind: parsedSource.rawKind || "internal",
           });
           threads.delete(tid);
+        } else {
+          removeThreadOwnerRecord(tid);
         }
         threadIdentities.set(tid, { kind: "ignored", sourceKind: parsedSource.rawKind });
         discardPendingBuffer(tid, "internal_ignored");
@@ -3750,6 +3777,8 @@ function handleServerNotification(msg) {
             sourceVerified: true,
           });
           threads.delete(tid);
+        } else {
+          removeThreadOwnerRecord(tid);
         }
         threadIdentities.set(tid, { kind: "ignored", sourceKind: "subagent:unmanaged_or_cycle" });
         discardPendingBuffer(tid, "subagent_unmanaged_or_cycle");
@@ -5841,14 +5870,19 @@ async function handleApi(req, res) {
       if (panelRoute === "session-settings") {
         if (body.threadId !== currentThreadId) return jsonResponse(res, 403, { error: "当前会话已切换，请刷新后重试。" });
         const validateEffort = validateSelection ? await panelEffortCheck() : undefined;
+        let loggedModel;
         if (validateEffort) {
+          if (threadOwners.get(currentThreadId)?.restored && !threadIdentities.has(currentThreadId)) {
+            const { readLoggedThreadModel } = await import("../../../mcp/panel/main.mjs");
+            loggedModel = readLoggedThreadModel(path.join(LOGS_DIR, currentThreadId + ".jsonl"), currentThreadId);
+          }
           const latest = panelAccess.scope(auth.slice(6));
           if (currentPanelThread(latest) !== currentThreadId) return jsonResponse(res, 403, { error: "当前会话已切换，请刷新后重试。" });
         }
         const selection = preferences.saveSelection(scope.owner, currentThreadId, body.patch, ({ model, effort }) => {
           if (!validateEffort || !effort) return;
           validateEffort({ effort, model: model || threads.get(currentThreadId)?.model ||
-            threadIdentities.get(currentThreadId)?.model || preferences.settings().model });
+            threadIdentities.get(currentThreadId)?.model || loggedModel || preferences.settings().model });
         });
         return jsonResponse(res, 200, { selection });
       }
@@ -5918,7 +5952,7 @@ async function handleApi(req, res) {
     const isKnownRoot =
       ident?.kind === "managed_root" ||
       threads.has(threadId) ||
-      threadOwners.has(threadId) ||
+      (threadOwners.has(threadId) && !threadOwners.get(threadId).restored) ||
       evictedThreadMeta.has(threadId);
     if (!isKnownRoot) {
       const err = new Error(`Thread "${threadId}" is not managed in this daemon instance; run \`resume ${threadId}\` first.`);
@@ -6168,11 +6202,15 @@ async function handleApi(req, res) {
         if (body.approvalPolicy) overrides.approvalPolicy = body.approvalPolicy;
         if (body.effort) overrides.config = { model_reasoning_effort: body.effort };
         const configRequested = Object.keys(overrides).length > 0;
-        const existingOwner = threadOwners.get(body.threadId)?.ownerConversationId;
+        const existingOwner = threadOwners.get(body.threadId);
+        const currentOwnerId = existingOwner?.ownerConversationId;
         if (body.claimOwner && !reqConvId) {
           throw Object.assign(new Error("resume --claim requires ANTIGRAVITY_CONVERSATION_ID (ownerConversationId)."), { statusCode: 400 });
         }
-        if (!body.claimOwner && existingOwner && existingOwner !== reqConvId && (configRequested || body.prompt)) {
+        if (!body.claimOwner && !existingOwner && unverifiedHistory.has(body.threadId)) {
+          throw Object.assign(new Error("Cannot verify the previous owner of this thread. Use resume --claim to take ownership."), { statusCode: 409 });
+        }
+        if (!body.claimOwner && currentOwnerId && currentOwnerId !== reqConvId && (configRequested || body.prompt)) {
           throw Object.assign(new Error("Only the owning conversation may resume this thread with overrides."), { statusCode: 403 });
         }
 
@@ -6182,7 +6220,7 @@ async function handleApi(req, res) {
         let readSource = { kind: "unknown", rawKind: null };
         let resData;
         try {
-          const claiming = body.claimOwner && existingOwner !== reqConvId;
+          const claiming = body.claimOwner && currentOwnerId !== reqConvId;
           if (configRequested && (!wasAlreadyVerifiedRoot || claiming)) {
             // thread/read keeps the thread unloaded, so the first resume can still apply overrides.
             const read = await rpcCall("thread/read", { threadId: body.threadId, includeTurns: false }, 5000);
@@ -6285,6 +6323,8 @@ async function handleApi(req, res) {
                 sourceKind: detectedSource.rawKind || "internal",
               });
               threads.delete(body.threadId);
+            } else {
+              removeThreadOwnerRecord(body.threadId);
             }
             threadIdentities.set(body.threadId, { kind: "ignored", sourceKind: detectedSource.rawKind || "internal" });
             discardPendingBuffer(body.threadId, "resume_rejected_internal");
@@ -6389,6 +6429,10 @@ async function handleApi(req, res) {
 
         // R5 P0: Unverified provisional roots stay strictly observation-only — NEVER bind owner or send prompts!
         if (!sourceVerified) {
+          if (threadOwners.get(body.threadId)?.restored) {
+            if (!wasAlreadyManagedRoot) discardPendingBuffer(body.threadId, "resume_restored_root_source_unknown");
+            throw Object.assign(new Error("Cannot verify the source of the restored thread."), { statusCode: 409 });
+          }
           if (body.prompt) {
             if (!wasAlreadyManagedRoot) discardPendingBuffer(body.threadId, "resume_provisional_prompt_rejected");
             const err = new Error(
@@ -6411,10 +6455,9 @@ async function handleApi(req, res) {
           pruneExpiredBatchesAndNotifications();
           const existingSt = threads.get(body.threadId);
           const owner = threadOwners.get(body.threadId);
-          const currentOwnerId = existingSt ? existingSt.ownerConversationId : owner?.ownerConversationId;
           const currentOwnerGen = existingSt ? existingSt.ownerGen : owner?.ownerGen;
           const activityView = computeBufferedActivityView(body.threadId, response, existingSt);
-          if (!currentOwnerId) {
+          if (!owner?.ownerConversationId) {
             const hasWaiters = existingSt ? existingSt.waiters.size > 0 : false;
             const hasBatch = hasActiveBatchForThread(body.threadId);
             // Allow unowned adoption when NOT running/active-non-waiting/indeterminate (preserving unowned waiting-request takeover semantics!)
@@ -6431,7 +6474,7 @@ async function handleApi(req, res) {
               err.statusCode = 409;
               throw err;
             }
-          } else if (currentOwnerId !== reqConvId && body.claimOwner) {
+          } else if (owner.ownerConversationId !== reqConvId && body.claimOwner) {
             const reasons = [];
             if (activityView.running || activityView.waitingInput || activityView.activeTurnId || activityView.indeterminate) {
               reasons.push(`status=${activityView.running ? "running" : activityView.waitingInput ? "waiting_input" : "active"}`);
@@ -6447,6 +6490,8 @@ async function handleApi(req, res) {
               throw err;
             }
             return "transfer_owned";
+          } else if (owner.ownerConversationId === reqConvId && existingSt && !existingSt.ownerConversationId) {
+            return "restore_owner";
           }
           return "none";
         }
@@ -6479,11 +6524,19 @@ async function handleApi(req, res) {
           st.hasUnobservedActiveTurn = false;
         }
 
-        if (ownerAction === "adopt_unowned") {
+        let ownerGen;
+        if (ownerAction !== "none") {
+          ownerGen = ownerAction === "restore_owner" ? threadOwners.get(st.threadId).ownerGen : nextOwnerGen++;
+          setThreadOwnerRecord(st.threadId, reqConvId, ownerGen);
+        }
+        if (ownerAction === "restore_owner") {
           st.ownerConversationId = reqConvId;
-          st.ownerGen = nextOwnerGen++;
+          st.ownerGen = ownerGen;
           resetWatchdogState(st, "cancelled");
-          setThreadOwnerRecord(st.threadId, st.ownerConversationId, st.ownerGen);
+        } else if (ownerAction === "adopt_unowned") {
+          st.ownerConversationId = reqConvId;
+          st.ownerGen = ownerGen;
+          resetWatchdogState(st, "cancelled");
           for (const r of pendingServerRequests.values()) {
             if (r.threadId === st.threadId) {
               r.ownerGen = st.ownerGen;
@@ -6499,13 +6552,12 @@ async function handleApi(req, res) {
         } else if (ownerAction === "transfer_owned") {
           const oldOwner = st.ownerConversationId;
           st.ownerConversationId = reqConvId;
-          st.ownerGen = nextOwnerGen++;
+          st.ownerGen = ownerGen;
           resetWatchdogState(st, "cancelled");
           st.hookNotifications = [];
           st.overflowTotal = 0;
           st.overflowAckedThrough = 0;
           st.overflowUpdatedAtMs = 0;
-          setThreadOwnerRecord(st.threadId, st.ownerConversationId, st.ownerGen);
           if (oldOwner) refreshConversationFlags(oldOwner);
           refreshConversationFlags(st.ownerConversationId);
         }

@@ -99,14 +99,24 @@ rl.on("line", (line) => {
     return send({ jsonrpc: "2.0", id, result: { ok: true } });
   }
 
+  function resumeSnapshot(thread) {
+    if (thread.id !== process.env.MOCK_PANEL_SOURCELESS_RESUME) return thread;
+    const snapshot = { ...thread };
+    delete snapshot.source;
+    return snapshot;
+  }
+
   if (method === "thread/read") {
     const thread = threadMeta.get(params.threadId) || savedThreads.get(params.threadId);
-    if (thread) return send({ jsonrpc: "2.0", id, result: { thread } });
+    if (thread) return send({ jsonrpc: "2.0", id, result: { thread: resumeSnapshot(thread) } });
   }
 
   if (method === "thread/resume") {
     const loaded = threadMeta.get(params.threadId);
-    if (loaded) return send({ jsonrpc: "2.0", id, result: { thread: loaded, ...loaded } });
+    if (loaded) {
+      const thread = resumeSnapshot(loaded);
+      return send({ jsonrpc: "2.0", id, result: { thread, ...thread } });
+    }
     const saved = savedThreads.get(params.threadId);
     const m = {
       ...saved,
@@ -120,7 +130,8 @@ rl.on("line", (line) => {
     };
     if (params.config) m.reasoningEffort = params.config.model_reasoning_effort;
     threadMeta.set(m.id, m);
-    return send({ jsonrpc: "2.0", id, result: { thread: m, ...m } });
+    const thread = resumeSnapshot(m);
+    return send({ jsonrpc: "2.0", id, result: { thread, ...thread } });
   }
 
   if (method === "thread/fork") {

@@ -5,7 +5,7 @@ function startPanel(call, openLink) {
   const pages = ["home", "thread", "prefs", "usage"];
   const nav = $("panel-nav");
   const empty = { sessions: [], active: null, activeThreadId: null };
-  let ticket, threadId, etag, timer, request, scope, page, opening, lastBinding;
+  let launchTicket, ticket, threadId, etag, timer, request, scope, page, opening, lastBinding;
   let usageRequest;
   const invoke = (name, args = {}) => call(name, { ...args, ticket }, scope.signal);
   const render = chatRenderer(selectThread, refresh);
@@ -102,10 +102,22 @@ function startPanel(call, openLink) {
 
   async function refresh() {
     cancelRequest();
-    if (!ticket || document.hidden) return;
+    if (!scope || document.hidden) return;
     const pending = new AbortController();
     request = pending;
     try {
+      if (!ticket) {
+        const grant = await call("connect_panel", launchTicket ? { ticket: launchTicket } : {}, pending.signal);
+        if (request !== pending) return;
+        if (!grant.ticket) {
+          controls.draft();
+          notice.hidden = true;
+          show("home");
+          return;
+        }
+        ticket = grant.ticket;
+        threadId = grant.threadId ?? undefined;
+      }
       const state = await call("read_panel", { ticket, threadId, etag }, pending.signal);
       if (request !== pending) return;
       if (!state.unchanged) {
@@ -136,14 +148,19 @@ function startPanel(call, openLink) {
       }
     } catch (err) {
       if (request !== pending) return;
-      reset();
+      if (err.code === "MCP_SERVER_UNAVAILABLE") {
+        notice.textContent = err.message;
+        return;
+      }
+      clear();
       notice.textContent = err.message;
+      timer = setTimeout(refresh, 5000);
     } finally {
-      if (request === pending) timer = setTimeout(refresh, 1400);
+      if (request === pending) timer = setTimeout(refresh, ticket ? 1400 : 3000);
     }
   }
 
-  function reset(nextTicket) {
+  function clear() {
     cancelRequest();
     scope?.abort();
     scope = new AbortController();
@@ -156,7 +173,7 @@ function startPanel(call, openLink) {
     updateStatus.textContent = "";
     checkButton.disabled = ignoreButton.disabled = false;
     if (dialog.open) dialog.close();
-    ticket = nextTicket;
+    ticket = undefined;
     threadId = etag = lastBinding = undefined;
     opening = true;
     render(empty, true);
@@ -164,7 +181,12 @@ function startPanel(call, openLink) {
     show();
     nav.hidden = true;
     notice.hidden = false;
-    notice.textContent = ticket ? "正在读取授权会话…" : "请在所属对话执行 codex-ctl panel，再用返回的授权打开面板。";
+    notice.textContent = "正在连接当前对话…";
+  }
+
+  function reset(nextTicket) {
+    clear();
+    launchTicket = nextTicket;
     refresh();
   }
 

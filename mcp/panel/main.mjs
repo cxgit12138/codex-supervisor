@@ -1126,6 +1126,11 @@ function parseActiveMessagesCached(filePath, threadId, titleHint, dbFallback) {
   return base.parsed;
 }
 
+export function readLoggedThreadModel(filePath, threadId) {
+  const stat = fs.lstatSync(filePath, { throwIfNoEntry: false });
+  if (stat?.isFile() && stat.size) return scanLogLightCached(filePath, stat, threadId).model;
+}
+
 function listLogFiles(logsDir = getRuntimePaths().logsDir) {
   if (!fs.existsSync(logsDir)) return [];
   const out = [];
