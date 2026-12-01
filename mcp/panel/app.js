@@ -1,9 +1,8 @@
 // Render the chat and its right-side session tree.
-function chatRenderer(selectThread, refresh) {
+function chatRenderer(selectThread, refresh, replyActions) {
   const WIDE_BREAKPOINT_PX = 720;
   const COLLAPSE_MAX_PX = 260;
   const COLLAPSE_TRIGGER_PX = COLLAPSE_MAX_PX + 56; // Avoid folding bubbles that only overflow by 1-2 lines
-  const CHEVRON_SVG = `<svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6l4 4 4-4"/></svg>`;
   const FOLDER_SVG = `<svg class="tree-proj-ico" width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" aria-hidden="true"><path d="M2 4.5A1.5 1.5 0 0 1 3.5 3h3l1.3 1.5h4.7A1.5 1.5 0 0 1 14 6v5.5A1.5 1.5 0 0 1 12.5 13h-9A1.5 1.5 0 0 1 2 11.5v-7z"/></svg>`;
   const SUBAGENT_SVG = `<svg class="tree-sub-ico" width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 3v5a2 2 0 0 0 2 2h6"/><path d="M9.5 7.5L12 10l-2.5 2.5"/></svg>`;
   const $ = (id) => document.getElementById(id);
@@ -61,7 +60,6 @@ function chatRenderer(selectThread, refresh) {
 
   const bubbleAnimCleanups = new WeakMap();
 
-  // ---------- Safe Markdown Rendering ----------
   const esc = (s) =>
     String(s ?? "").replace(/[&<>"']/g, (c) => ({
       "&": "&amp;",
@@ -70,97 +68,6 @@ function chatRenderer(selectThread, refresh) {
       '"': "&quot;",
       "'": "&#39;",
     }[c]));
-
-  function renderInline(line) {
-    const parts = String(line || "").split(/(`[^`]+`)/g);
-    return parts
-      .map((part) => {
-        if (part.startsWith("`") && part.endsWith("`") && part.length >= 2) {
-          return `<code>${esc(part.slice(1, -1))}</code>`;
-        }
-        return esc(part).replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
-      })
-      .join("");
-  }
-
-  function renderMarkdown(raw) {
-    const text = String(raw || "").replace(/\r\n/g, "\n");
-    const blocks = [];
-    const linesAll = text.split("\n");
-    let inFence = false;
-    let buf = [];
-    const flushBuf = (type) => {
-      if (!buf.length) return;
-      blocks.push({ type, val: buf.join("\n") });
-      buf = [];
-    };
-    for (const line of linesAll) {
-      if (/^```/.test(line.trimStart())) {
-        if (!inFence) {
-          flushBuf("text");
-          inFence = true;
-        } else {
-          flushBuf("code");
-          inFence = false;
-        }
-      } else {
-        buf.push(line);
-      }
-    }
-    flushBuf(inFence ? "code" : "text");
-
-    return blocks
-      .map((b) => {
-        if (b.type === "code") {
-          return `<pre><code>${esc(b.val.replace(/\n$/, ""))}</code></pre>`;
-        }
-        const lines = b.val.split("\n");
-        let out = "";
-        let inUl = false;
-        let para = [];
-        const flushPara = () => {
-          if (!para.length) return;
-          out += `<p>${para.map(renderInline).join("<br>")}</p>`;
-          para = [];
-        };
-        const closeUl = () => {
-          if (!inUl) return;
-          out += "</ul>";
-          inUl = false;
-        };
-        for (const line of lines) {
-          const trimmed = line.trim();
-          if (!trimmed) {
-            flushPara();
-            closeUl();
-            continue;
-          }
-          const heading = trimmed.match(/^#{1,4}\s+(.+)$/);
-          if (heading) {
-            flushPara();
-            closeUl();
-            out += `<p class="md-heading">${renderInline(heading[1])}</p>`;
-            continue;
-          }
-          const bullet = trimmed.match(/^[-*]\s+(.+)$/);
-          if (bullet) {
-            flushPara();
-            if (!inUl) {
-              out += "<ul>";
-              inUl = true;
-            }
-            out += `<li>${renderInline(bullet[1])}</li>`;
-          } else {
-            closeUl();
-            para.push(line);
-          }
-        }
-        flushPara();
-        closeUl();
-        return out;
-      })
-      .join("");
-  }
 
   function fmtTime(iso) {
     if (!iso) return "";
@@ -798,9 +705,12 @@ function chatRenderer(selectThread, refresh) {
     if (label) label.textContent = expanded ? "收起" : "显示更多";
   }
 
-  function buildMessageHtml(m, threadId, activeMeta) {
+  function buildMessage(m, threadId, activeMeta) {
+    const row = replyElement("div", "msg-row side-" + m.side);
+    row.dataset.rowId = m.id;
     if (m.side === "system") {
-      return `<div class="msg-row side-system" data-row-id="${esc(m.id)}"><span class="system-divider">${esc(m.text)}</span></div>`;
+      row.append(replyElement("span", "system-divider", m.text));
+      return row;
     }
     const isSup = m.side === "supervisor";
     const role = m.roleLabel || (isSup ? (activeMeta?.isSubagent ? "父 Codex" : "Antigravity") : (activeMeta?.isSubagent ? (activeMeta.agentNickname || "子代理") : "Codex"));
@@ -810,28 +720,45 @@ function chatRenderer(selectThread, refresh) {
       isSup ? "bubble-supervisor" : "bubble-codex",
       m.tier && m.tier !== "core" ? "bubble-process" : "",
     ].join(" ");
-    const openAttr = state.openDetails.has(`${threadId}:${m.id}`) ? " open" : "";
-    const detailHtml = m.detail
-      ? `<details class="cmd-details" data-msg-id="${esc(m.id)}"${openAttr}><summary>查看输出详情</summary><pre>${esc(m.detail)}</pre></details>`
-      : "";
-    const bodyId = `bubble-body-${esc(m.id)}`;
-    const bodyHtml = isCollapsible
-      ? `<div id="${bodyId}" class="bubble-body-wrap"><div class="bubble-body">${renderMarkdown(m.text)}</div><div class="bubble-fade" aria-hidden="true"></div></div>
-          <button type="button" class="bubble-expand-btn hidden" data-expand-id="${esc(m.id)}" aria-controls="${bodyId}" aria-expanded="false"><span class="expand-label">显示更多</span>${CHEVRON_SVG}</button>`
-      : `<div class="bubble-body">${renderMarkdown(m.text)}</div>`;
-    return `
-      <div class="msg-row side-${m.side}" data-row-id="${esc(m.id)}">
-        <div class="${cls}" data-bubble-id="${esc(m.id)}"${isCollapsible ? ' data-collapsible="1"' : ""}>
-          <div class="bubble-head">
-            <span class="role-name">${esc(role)}</span>
-            ${m.badge ? `<span class="badge tone-${esc(m.tone || "muted")}">${esc(m.badge)}</span>` : ""}
-            ${m.sub ? `<span class="meta-sub">${esc(m.sub)}</span>` : ""}
-            <span class="msg-time">${esc(fmtTime(m.ts))}</span>
-          </div>
-          ${bodyHtml}
-          ${detailHtml}
-        </div>
-      </div>`;
+    const bubble = replyElement("div", cls);
+    bubble.dataset.bubbleId = m.id;
+    const head = replyElement("div", "bubble-head");
+    head.append(replyElement("span", "role-name", role));
+    if (m.badge) head.append(replyElement("span", "badge tone-" + (m.tone || "muted"), m.badge));
+    if (m.sub) head.append(replyElement("span", "meta-sub", m.sub));
+    head.append(replyElement("span", "msg-time", fmtTime(m.ts)));
+    bubble.append(head);
+
+    const body = replyElement("div", "bubble-body");
+    body.append(renderReply(m.text, replyActions));
+    if (isCollapsible) {
+      bubble.dataset.collapsible = "1";
+      const wrap = replyElement("div", "bubble-body-wrap");
+      wrap.id = "bubble-body-" + m.id;
+      const fade = replyElement("div", "bubble-fade");
+      fade.setAttribute("aria-hidden", "true");
+      wrap.append(body, fade);
+      const expand = replyElement("button", "bubble-expand-btn hidden");
+      expand.type = "button";
+      expand.dataset.expandId = m.id;
+      expand.setAttribute("aria-controls", wrap.id);
+      expand.setAttribute("aria-expanded", "false");
+      const chevron = replyElement("span", "expand-chevron");
+      chevron.setAttribute("aria-hidden", "true");
+      expand.append(replyElement("span", "expand-label", "显示更多"), chevron);
+      bubble.append(wrap, expand);
+    } else {
+      bubble.append(body);
+    }
+    if (m.detail) {
+      const details = replyElement("details", "cmd-details");
+      details.dataset.msgId = m.id;
+      details.open = state.openDetails.has(`${threadId}:${m.id}`);
+      details.append(replyElement("summary", "", "查看输出详情"), replyElement("pre", "", m.detail));
+      bubble.append(details);
+    }
+    row.append(bubble);
+    return row;
   }
 
   function applyBubbleCollapse(scopeEl, threadId) {
@@ -940,7 +867,7 @@ function chatRenderer(selectThread, refresh) {
       cancelAutoScroll();
       dot.className = "dot dot-idle";
       chips.innerHTML = "";
-      list.innerHTML = "";
+      list.replaceChildren();
       empty.classList.remove("hidden");
       liveBox.classList.add("hidden");
       liveRole.textContent = "Codex";
@@ -1009,9 +936,7 @@ function chatRenderer(selectThread, refresh) {
         // Hidden tool/meta log writes changed file version without altering visible bubbles; skip DOM rebuild
       } else if (canAppend) {
         const added = filtered.slice(state.renderedMsgs.length);
-        const tpl = document.createElement("template");
-        tpl.innerHTML = added.map((m) => buildMessageHtml(m, meta.threadId, meta)).join("");
-        const addedRows = Array.from(tpl.content.children);
+        const addedRows = added.map(m => buildMessage(m, meta.threadId, meta));
         const animateStart = addedRows.length > 4 ? addedRows.length - 3 : 0;
         const addedBubbles = [];
         const hasUntrackedDraft =
@@ -1040,7 +965,7 @@ function chatRenderer(selectThread, refresh) {
           const b = row.querySelector('.bubble[data-collapsible="1"]');
           if (b) addedBubbles.push(b);
         }
-        list.appendChild(tpl.content);
+        list.append(...addedRows);
         if (addedBubbles.length) applyBubbleCollapse(addedBubbles, meta.threadId);
         state.renderedMsgs = filtered;
         appendedNew = true;
@@ -1065,9 +990,12 @@ function chatRenderer(selectThread, refresh) {
           if (cancelAnim) cancelAnim();
         }
         if (!filtered.length) {
-          list.innerHTML = `<div class="empty-state"><div class="empty-desc">当前档位暂无可显示的对话消息${meta.processCount ? "（可切换右上角「默认 / 详细」查看过程说明与工具调用）" : ""}。</div></div>`;
+          const message = replyElement("div", "empty-state");
+          message.append(replyElement("div", "empty-desc", "当前档位暂无可显示的对话消息" +
+            (meta.processCount ? "（可切换右上角「默认 / 详细」查看过程说明与工具调用）" : "") + "。"));
+          list.replaceChildren(message);
         } else {
-          list.innerHTML = filtered.map((m) => buildMessageHtml(m, meta.threadId, meta)).join("");
+          list.replaceChildren(...filtered.map(m => buildMessage(m, meta.threadId, meta)));
           applyBubbleCollapse(list, meta.threadId);
           if (focusedExpandId) {
             for (const btn of list.querySelectorAll(".bubble-expand-btn")) {
@@ -1107,9 +1035,11 @@ function chatRenderer(selectThread, refresh) {
       if (!wasHidden && wasSameThread && nextDraft && nextDraft !== prevLiveDraft) {
         liveDraftUpdated = true;
       }
-      liveDraft.innerHTML = nextDraft
-        ? renderMarkdown(nextDraft)
-        : `<p style="color:var(--cs-fg-muted)">${meta.isSubagent ? "子代理正在执行任务…" : "Codex 正在执行任务…"}</p>`;
+      if (wasHidden || !wasSameThread || nextDraft !== prevLiveDraft) {
+        liveDraft.replaceChildren(nextDraft
+          ? renderReply(nextDraft, replyActions, true)
+          : replyElement("p", "live-placeholder", meta.isSubagent ? "子代理正在执行任务…" : "Codex 正在执行任务…"));
+      }
       state.liveVisible = true;
       state.lastLiveDraft = nextDraft;
       state.lastLiveDraftItemIds = Array.isArray(active.inFlightDraftItemIds) ? active.inFlightDraftItemIds : [];
@@ -1546,6 +1476,13 @@ function chatRenderer(selectThread, refresh) {
     fallbackTimer = setTimeout(() => cleanup(true), dur + 80);
     bubbleAnimCleanups.set(wrap, () => cleanup(false));
   }
+
+  chatList.addEventListener("focusin", event => {
+    const wrap = event.target.closest(".bubble-body-wrap.is-collapsed");
+    if (wrap && event.target.getBoundingClientRect().bottom > wrap.getBoundingClientRect().top + COLLAPSE_MAX_PX) {
+      wrap.nextElementSibling.click();
+    }
+  });
 
   chatList.addEventListener("click", (e) => {
     const btn = e.target.closest(".bubble-expand-btn");

@@ -48,8 +48,11 @@ const tools = [
 
 function html() {
   const read = file => fs.readFileSync(path.join(directory, file), "utf8");
-  const sdk = gunzipSync(fs.readFileSync(path.join(directory, "vendor/ext-apps-2.0.4.js.gz"))).toString("utf8");
-  const scripts = [sdk, read("panel/app.js"), read("panel/controls.js"), read("panel/view.js"), read("transport.js")].join("\n");
+  const bundle = file => gunzipSync(fs.readFileSync(path.join(directory, "vendor", file))).toString("utf8");
+  const scripts = [
+    bundle("ext-apps-2.0.4.js.gz"), bundle("markdown-it-15.0.3.js.gz"),
+    ...["panel/reply.js", "panel/app.js", "panel/controls.js", "panel/view.js", "transport.js"].map(read),
+  ].join("\n");
   return read("panel/index.html")
     .replace("<!-- STYLES -->", () => read("panel/styles.css"))
     .replace("<!-- VERSION -->", () => "v" + pluginVersion)

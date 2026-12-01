@@ -1,5 +1,5 @@
 
-function startPanel(call, openLink) {
+function startPanel(call, openLink, openFile) {
   const $ = id => document.getElementById(id);
   const notice = $("panel-notice");
   const pages = ["home", "thread", "prefs", "usage"];
@@ -8,7 +8,7 @@ function startPanel(call, openLink) {
   let launchTicket, ticket, threadId, etag, timer, request, scope, page, opening, lastBinding;
   let usageRequest;
   const invoke = (name, args = {}) => call(name, { ...args, ticket }, scope.signal);
-  const render = chatRenderer(selectThread, refresh);
+  const render = chatRenderer(selectThread, refresh, { openLink, openFile });
   const controls = panelControls(invoke, selectThread, refresh);
   const updateButton = $("update-button");
   const updateStatus = $("update-status");

@@ -15,7 +15,22 @@ async function callPanelTool(name, args, signal) {
     }
   }
 }
-const panel = startPanel(callPanelTool, url => app.getHostCapabilities()?.openLinks && app.openLink({ url }));
+const fileViewResult = {
+  "~standard": { version: 1, vendor: "codex-supervisor", validate: result => ({ value: result?.isError === true }) },
+};
+async function openPanelFile(uri) {
+  try {
+    const failed = await app.request({
+      method: "com.google.antigravity/toggle-aux-pane",
+      params: { tabType: "fileView", uri },
+    }, fileViewResult);
+    return !failed;
+  } catch (error) {
+    if (error.code === -32601) return false;
+    throw error;
+  }
+}
+const panel = startPanel(callPanelTool, url => app.getHostCapabilities()?.openLinks && app.openLink({ url }), openPanelFile);
 
 let context, ready, ticket;
 function applyContext(change) {
