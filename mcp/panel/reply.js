@@ -52,7 +52,13 @@ function replyLinkTarget(href) {
 }
 
 function isReplyDiff(text) {
-  const lines = text.replace(/^\n+|\n+$/g, "").split("\n");
+  let start = 0;
+  let end = text.length;
+  while (start < end && text.charCodeAt(start) === 10) start++;
+  while (end > start && text.charCodeAt(end - 1) === 10) end--;
+  if (start === end) return false;
+  if (!text.startsWith("diff --git ", start) && !text.startsWith("--- ", start)) return false;
+  const lines = text.slice(start, end).split("\n");
   let index = 0;
   while (index < lines.length) {
     if (lines[index].startsWith("diff --git ")) {

@@ -11,7 +11,7 @@ export const stateDir = process.env.CODEX_BRIDGE_STATE_DIR || path.join(os.homed
 const ctl = fileURLToPath(new URL("../skills/codex-supervisor/scripts/codex-ctl.mjs", import.meta.url));
 const run = promisify(execFile);
 
-export async function connectPanel(owner, ticket) {
+export async function connectPanel(owner, ticket, { passive = false } = {}) {
   let scope;
   if (ticket && (!owner || matchesPanelOwner(ticket, owner))) {
     try {
@@ -23,7 +23,11 @@ export async function connectPanel(owner, ticket) {
   }
   if (!scope) {
     if (!owner) return { ticket: null, threadId: null };
-    const { stdout } = await run(process.execPath, [ctl, "panel"], {
+    if (passive && !fs.existsSync(path.join(stateDir, "daemon.json"))) {
+      throw Object.assign(new Error("监管 Bridge 未启动，请在当前对话打开面板或发起任务后自动连接。"), { code: "ENOENT" });
+    }
+    const ctlArgs = passive ? [ctl, "panel", "--no-spawn"] : [ctl, "panel"];
+    const { stdout } = await run(process.execPath, ctlArgs, {
       env: { ...process.env, ANTIGRAVITY_CONVERSATION_ID: owner }, windowsHide: true, timeout: 20000,
     });
     ticket = JSON.parse(stdout).ticket;

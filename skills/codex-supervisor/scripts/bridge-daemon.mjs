@@ -5027,8 +5027,10 @@ function resolveNextModelAndEffort(st, body) {
 function withPreferredModel(body, selection, defaults = {}, inheritedModel) {
   const preferredModel = selection.model || defaults.model;
   const model = body.model || preferredModel;
-  const effort = body.effort || (body.model && (preferredModel || inheritedModel) && body.model !== (preferredModel || inheritedModel)
-    ? undefined : selection.effort || defaults.effort);
+  const bodySwitched = Boolean(body.model && (preferredModel || inheritedModel) && body.model !== (preferredModel || inheritedModel));
+  const selectionSwitched = Boolean(selection.model && selection.model !== defaults.model);
+  const preferredEffort = selection.effort || (selectionSwitched ? undefined : defaults.effort);
+  const effort = body.effort || (bodySwitched ? undefined : preferredEffort);
   return { ...body, model, effort };
 }
 

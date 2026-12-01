@@ -22,11 +22,11 @@ const OWNER_CONV_ID =
     ? process.env.ANTIGRAVITY_CONVERSATION_ID.trim()
     : null;
 
-const BOOL_FLAGS = new Set(["ephemeral", "stdin", "fallback-send", "force", "help", "claim", "no-ack"]);
+const BOOL_FLAGS = new Set(["ephemeral", "stdin", "fallback-send", "force", "help", "claim", "no-ack", "no-spawn"]);
 
 const ALLOWED_FLAGS = {
   health: new Set([]),
-  panel: new Set([]),
+  panel: new Set(["no-spawn"]),
   models: new Set(["limit"]),
   threads: new Set(["limit", "cwd"]),
   start: new Set(["cwd", "model", "sandbox", "approval", "effort", "mode", "name", "ephemeral", "prompt", "prompt-file", "stdin"]),
@@ -571,6 +571,17 @@ async function main() {
     if (!flags["no-ack"] && data.batchId) {
       await sendBestEffortAck(state, data.batchId, OWNER_CONV_ID);
     }
+    return;
+  }
+
+  if (cmd === "panel" && flags["no-spawn"]) {
+    const state = readState();
+    const health = await fetchHealth(state);
+    if (!health) {
+      throw new Error("Bridge daemon is not running");
+    }
+    const result = await api(state, "POST", "/panel/grant", { threadId: positional[1], ownerConversationId: OWNER_CONV_ID });
+    console.log(JSON.stringify(result));
     return;
   }
 

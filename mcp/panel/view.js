@@ -5,7 +5,7 @@ function startPanel(call, openLink, openFile) {
   const pages = ["home", "thread", "prefs", "usage"];
   const nav = $("panel-nav");
   const empty = { sessions: [], active: null, activeThreadId: null };
-  let launchTicket, ticket, threadId, etag, timer, request, scope, page, opening, lastBinding;
+  let launchTicket, ticket, threadId, etag, timer, request, scope, page, opening, lastBinding, passiveReconnect;
   let usageRequest;
   const invoke = (name, args = {}) => call(name, { ...args, ticket }, scope.signal);
   const render = chatRenderer(selectThread, refresh, { openLink, openFile });
@@ -107,7 +107,9 @@ function startPanel(call, openLink, openFile) {
     request = pending;
     try {
       if (!ticket) {
-        const grant = await call("connect_panel", launchTicket ? { ticket: launchTicket } : {}, pending.signal);
+        const connectArgs = launchTicket ? { ticket: launchTicket } : {};
+        if (passiveReconnect) connectArgs.passive = true;
+        const grant = await call("connect_panel", connectArgs, pending.signal);
         if (request !== pending) return;
         if (!grant.ticket) {
           controls.draft();
@@ -117,6 +119,7 @@ function startPanel(call, openLink, openFile) {
         }
         ticket = grant.ticket;
         threadId = grant.threadId ?? undefined;
+        passiveReconnect = false;
       }
       const state = await call("read_panel", { ticket, threadId, etag }, pending.signal);
       if (request !== pending) return;
@@ -152,6 +155,7 @@ function startPanel(call, openLink, openFile) {
         notice.textContent = err.message;
         return;
       }
+      passiveReconnect = true;
       clear();
       notice.textContent = err.message;
       timer = setTimeout(refresh, 5000);
@@ -185,6 +189,7 @@ function startPanel(call, openLink, openFile) {
   }
 
   function reset(nextTicket) {
+    passiveReconnect = false;
     clear();
     launchTicket = nextTicket;
     refresh();

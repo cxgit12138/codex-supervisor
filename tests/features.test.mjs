@@ -853,3 +853,51 @@ test("MCP ignores only the selected version and exposes no install tool", () => 
   const { tools } = await handle("tools/list");
   assert.ok(!tools.some(({ name }) => /install|replace/.test(name)));
 }));
+
+test("cross-model session selection drops incompatible global default effort on start", () => withBridge(async cli => {
+  const { ticket } = cli("a", "panel");
+  await result("save_settings", { ticket, patch: { model: "gpt-6.2-sol", effort: "max" } });
+  await result("save_session", { ticket, threadId: null, patch: { model: "gpt-6.2-astra" } });
+  cli("a", "start", "--prompt", "cross model start");
+  const started = rpcCalls("thread/start").at(-1);
+  assert.equal(started.model, "gpt-6.2-astra");
+  assert.equal(started.config, undefined);
+}));
+
+test("saveSettings propagates non-ENOENT read errors instead of overwriting preferences", async () => {
+  const dir = fs.mkdtempSync(path.join(temp, "settings-eacces-"));
+  const cfgDir = path.join(dir, "codex-supervisor");
+  fs.mkdirSync(cfgDir, { recursive: true });
+  const target = path.join(cfgDir, "settings.json");
+  const original = { model: "gpt-6.2-sol", effort: "high", openDesktop: false, ignoredUpdateVersion: "" };
+  fs.writeFileSync(target, JSON.stringify(original));
+  const { createPreferences } = await import("../lib/preferences.mjs");
+  const prevRead = fs.readFileSync;
+  fs.readFileSync = (file, ...rest) => {
+    if (path.resolve(String(file)) === path.resolve(settingsFile)) {
+      throw Object.assign(new Error("permission denied"), { code: "EACCES" });
+    }
+    return prevRead.call(fs, file, ...rest);
+  };
+  fs.mkdirSync(path.dirname(settingsFile), { recursive: true });
+  fs.writeFileSync(settingsFile, JSON.stringify(original));
+  try {
+    const prefs = createPreferences(dir, d => fs.mkdirSync(d, { recursive: true }), (f, v) => fs.writeFileSync(f, JSON.stringify(v)), () => {});
+    await assert.rejects(() => prefs.saveSettings({ openDesktop: true }, () => {}), { code: "EACCES" });
+  } finally {
+    fs.readFileSync = prevRead;
+  }
+  assert.deepEqual(JSON.parse(fs.readFileSync(settingsFile, "utf8")), original);
+});
+
+test("passive connect_panel does not respawn a stopped bridge daemon", async () => {
+  const daemonJson = path.join(stateDir, "daemon.json");
+  fs.rmSync(daemonJson, { force: true });
+  const res = await handle("tools/call", {
+    name: "connect_panel",
+    arguments: { passive: true },
+    _meta: { "antigravity.google/conversation_id": "conv-passive-stopped" },
+  });
+  assert.equal(res.isError, true);
+  assert.equal(fs.existsSync(daemonJson), false);
+});

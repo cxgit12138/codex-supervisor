@@ -139,3 +139,12 @@ test("single-file MCP resource inlines the vendor and the reply renderer ahead o
   assert.doesNotMatch(text, /<script\b[^>]*\bsrc\s*=/i);
   assert.ok(Buffer.byteLength(text) < 10 * 1024 * 1024);
 });
+
+test("long replies with thousands of internal newlines do not stall diff detection", () => {
+  const text = "start" + "\n".repeat(60000) + "end";
+  const startedAt = performance.now();
+  const formatted = context.replyFormat(text, false);
+  const elapsedMs = performance.now() - startedAt;
+  assert.equal(formatted.kind, "plain");
+  assert.ok(elapsedMs < 200, `expected linear diff check under 200ms, got ${elapsedMs.toFixed(1)}ms`);
+});

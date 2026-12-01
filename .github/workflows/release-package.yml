@@ -39,11 +39,16 @@ jobs:
         run: |
           files=(codex-supervisor.zip codex-supervisor.zip.sha256)
           if assets=$(gh release view "$RELEASE_TAG" --json assets --jq '.assets[].name'); then
-            for file in "${files[@]}"; do
-              if ! grep -Fxq "$file" <<< "$assets"; then
-                gh release upload "$RELEASE_TAG" "$file"
-              fi
-            done
+            has_zip=$(grep -Fxq "codex-supervisor.zip" <<< "$assets" && echo 1 || echo 0)
+            has_sha=$(grep -Fxq "codex-supervisor.zip.sha256" <<< "$assets" && echo 1 || echo 0)
+            if [ "$has_zip" -eq 1 ] && [ "$has_sha" -eq 1 ]; then
+              echo "Release assets already uploaded."
+            elif [ "$has_zip" -eq 0 ] && [ "$has_sha" -eq 0 ]; then
+              gh release upload "$RELEASE_TAG" "${files[@]}"
+            else
+              echo "Release $RELEASE_TAG already has partial package assets; refusing to upload a mismatched zip or checksum." >&2
+              exit 1
+            fi
           else
             gh release create "$RELEASE_TAG" "${files[@]}" --verify-tag --title "$RELEASE_TAG" --generate-notes
           fi

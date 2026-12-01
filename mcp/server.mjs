@@ -30,7 +30,7 @@ const tools = [
   },
   {
     name: "connect_panel", description: "连接侧栏所属的监管会话。",
-    inputSchema: patchField({ ticket: textField }),
+    inputSchema: patchField({ ticket: textField, passive: { type: "boolean" } }),
     _meta: { ui: { visibility: ["app"] } },
   },
   appTool("read_panel", "读取已授权的监管会话。", { threadId: textField, etag: textField }),
@@ -99,7 +99,7 @@ export async function handle(method, params = {}) {
         const hostId = params._meta?.["antigravity.google/conversation_id"];
         const owner = typeof hostId === "string" ? hostId.trim() : undefined;
         if (tool.name === "connect_panel") {
-          return { content: [], structuredContent: await connectPanel(owner, args.ticket) };
+          return { content: [], structuredContent: await connectPanel(owner, args.ticket, { passive: args.passive === true }) };
         }
         if (owner && args.ticket && !matchesPanelOwner(args.ticket, owner)) throw new Error("面板票据属于其他对话。");
         if (tool.name === "open_thread") {
