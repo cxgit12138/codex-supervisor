@@ -1,6 +1,7 @@
 // Native local Sidecar backend for Codex Supervisor.
 // Serves the panel directly from 127.0.0.1 with zero remote sandbox latency,
 // instant offline first-paint from local logs/preferences, and automatic live Bridge upgrade.
+import { execFile } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
@@ -18,10 +19,14 @@ import { matchesPanelOwner } from "../../skills/codex-supervisor/scripts/panel-a
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const vendorDir = path.join(__dirname, "vendor");
+const bridgeCli = fileURLToPath(new URL("../../skills/codex-supervisor/scripts/codex-ctl.mjs", import.meta.url));
 const checkUpdate = createUpdateChecker();
 
 const NO_STORE = { "Cache-Control": "no-store" };
 const CONVERSATION_ID_RE = /^[A-Za-z0-9_.:-]{1,128}$/;
+const CATALOG_RETRY_MS = 30_000;
+let catalogBootstrap;
+let catalogRetryAt = 0;
 
 export const ALLOWED_SIDECAR_TOOLS = Object.freeze([
   "connect_panel",
@@ -180,6 +185,32 @@ function saveCachedModelCatalog(catalog) {
       updatedAt: new Date().toISOString(),
     });
   } catch {}
+}
+
+function offlineModelCatalog(owner) {
+  const cached = readCachedModelCatalog();
+  if (cached) return { ...cached, fromCache: true };
+  if (owner && !catalogBootstrap && Date.now() >= catalogRetryAt) {
+    // Defer even the spawn until after returning the cold catalog response.
+    catalogBootstrap = new Promise(resolve => setImmediate(resolve)).then(async () => {
+      // `health` uses the same guarded auto-start as `panel`. Use the usual
+      // conversation-scoped authorization for the catalog once Bridge is ready.
+      await new Promise((resolve, reject) => {
+        execFile(process.execPath, [bridgeCli, "health"], { windowsHide: true, timeout: 20_000 }, err => {
+          if (err) reject(err);
+          else resolve();
+        });
+      });
+      const live = await callLivePanel(owner, "models", {}, { allowOffline: false, timeoutMs: 8000 });
+      saveCachedModelCatalog(live.data);
+    }).catch(err => {
+      catalogRetryAt = Date.now() + CATALOG_RETRY_MS;
+      console.warn("[codex-supervisor sidecar] model catalog startup failed:", err.message);
+    }).finally(() => {
+      catalogBootstrap = undefined;
+    });
+  }
+  return { configuredModel: "", configuredEffort: "", models: [], offline: true, fromCache: true, loading: Boolean(owner && catalogBootstrap) };
 }
 
 function validateEffortAgainstCatalog(catalog, { model, effort }) {
@@ -475,6 +506,7 @@ export function resetSidecarStateForTest() {
   cachedInstanceKey = "";
   cachedPrefsDir = "";
   cachedPrefs = null;
+  catalogRetryAt = 0;
 }
 
 export async function handleSidecarTool({ name, args = {}, conversationId = "" } = {}) {
@@ -621,15 +653,16 @@ export async function handleSidecarTool({ name, args = {}, conversationId = "" }
   }
 
   if (name === "model_catalog") {
+    const bootstrapOwner = explicitTicket === undefined || isManagedHandle(explicitTicket) ? owner : null;
+    if (bootstrapOwner && (catalogBootstrap || !isDaemonAlive(readDaemonInfo()))) {
+      return offlineModelCatalog(bootstrapOwner);
+    }
     const live = await callLivePanel(owner, "models", {}, { allowOffline: true, timeoutMs: 8000, explicitTicket });
     if (!live.offline) {
       saveCachedModelCatalog(live.data);
       return { ...live.data, fromCache: false };
     }
-    const cached = readCachedModelCatalog();
-    if (cached) return { ...cached, fromCache: true };
-    // Never spawn bridge-daemon during offline cold first-paint; UI refreshes once Bridge is online
-    return { configuredModel: "", configuredEffort: "", models: [], offline: true, fromCache: true };
+    return offlineModelCatalog(bootstrapOwner);
   }
 
   if (name === "read_settings" || name === "save_settings") {

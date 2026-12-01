@@ -4,10 +4,13 @@ All notable changes to **Codex Supervisor** are documented in this file.
 
 ## [1.5.0]
 
-- **Native Local Sidecar Panel (`sidecars/codex_panel`)**: Restores instant `127.0.0.1` local Sidecar rendering (eliminating remote MCP App sandbox white-screen delays) with offline-first startup from local logs/settings and automatic live Bridge upgrade. Keeps the three-level session tree (with paged navigation & full-index search), read-only subagent timelines, Markdown/Diff/JSON reply formatting with native `fileView` file links, and the v1.4.2 color palette.
-- **Dual-Boundary Isolation & Model/Effort Controls**: Conversation binding, next-turn model/effort selection, and notification routing stay strictly isolated per Antigravity conversation (with cached local model catalog for instant offline controls), while the Home recent list, Session Tree drawer, and yearly usage heatmap show all locally supervised sessions (including pre-1.5.0 legacy logs). Opening Codex Desktop is opt-in.
+- **Native Local Sidecar Panel (`sidecars/codex_panel`)**. The previous MCP App loaded through Antigravity's remote `*.scf.usercontent.goog` sandbox, where the panel was reported to stay blank for over 20 seconds during startup. The native Sidecar renders on `127.0.0.1` from local logs and settings and connects to the live Bridge when available. It keeps the three-level session tree with paged navigation and full-index search, read-only subagent timelines, formatted Markdown, diff and JSON replies with native `fileView` links, and the v1.4.2 color palette.
+- **Conversation Isolation and Model Controls**. Conversation binding, next-turn model and reasoning effort selection, and notification routing stay isolated per Antigravity conversation. The Home recent list, Session Tree drawer, and yearly usage heatmap show all locally supervised sessions, including pre-1.5.0 logs. Opening Codex Desktop is opt-in.
+- **Model Selection on Cold Start**. Home and Settings can use a saved model catalog while Bridge is offline. With an empty cache, the panel opens immediately and loads the catalog in the background, then enables the model and reasoning effort controls automatically.
 - **Yearly Usage Heatmap**: Summarizes supervised token totals across all recorded local supervised logs, weighted cache hit rates, and a 365-day daily heatmap.
 - **Release Checks & Packaging**: The panel links to stable releases and lets users ignore a version. Stable Git tags produce a plugin ZIP and SHA-256 checksum.
+
+Thanks to [MaLinYu](https://github.com/MaLinYu) for the unified panel and session tree, Home and Settings with model sync, the usage heatmap, update checks, conversation reconnect, and reply formatting. [#2](https://github.com/cxgit12138/codex-supervisor/pull/2), [#3](https://github.com/cxgit12138/codex-supervisor/pull/3), [#4](https://github.com/cxgit12138/codex-supervisor/pull/4), [#5](https://github.com/cxgit12138/codex-supervisor/pull/5), [#7](https://github.com/cxgit12138/codex-supervisor/pull/7), [#8](https://github.com/cxgit12138/codex-supervisor/pull/8).
 
 ## [1.4.2] - 2026-11-28
 

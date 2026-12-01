@@ -157,6 +157,13 @@ function startPanel(call, openLink, openFile) {
       const state = await call("read_panel", readArgs, pending.signal);
       if (request !== pending) return;
       if (state.pageToken) treePageToken = state.pageToken;
+      const nowDaemonOnline = state.unchanged ? wasDaemonOnline : Boolean(state.daemonOnline);
+      if (!opening && (nowDaemonOnline
+        ? !wasDaemonOnline || controls.needsOnlineRefresh?.()
+        : controls.needsOfflineRefresh?.())) {
+        controls.loadModels(true);
+      }
+      wasDaemonOnline = nowDaemonOnline;
       if (!state.unchanged) {
         etag = state.etag;
         if (state.pageReset || (!state.hasPrevRoots && treeOffset > 0)) {
@@ -167,11 +174,6 @@ function startPanel(call, openLink, openFile) {
         notice.hidden = true;
         nav.hidden = false;
         controls.update(state.home);
-        const nowDaemonOnline = Boolean(state.daemonOnline);
-        if (!opening && nowDaemonOnline && (!wasDaemonOnline || controls.needsOnlineRefresh?.())) {
-          controls.loadModels(true);
-        }
-        wasDaemonOnline = nowDaemonOnline;
         ignoredVersion = state.home.defaults?.ignoredUpdateVersion;
         if (availableUpdate && availableUpdate.version === ignoredVersion) {
           availableUpdate = null;
@@ -206,8 +208,6 @@ function startPanel(call, openLink, openFile) {
         }
         lastBinding = bound;
         render(state);
-      } else if (!opening && wasDaemonOnline && controls.needsOnlineRefresh?.()) {
-        controls.loadModels(true);
       }
     } catch (err) {
       if (request !== pending) return;

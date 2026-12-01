@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
-import { execFileSync, spawn } from "node:child_process";
+import childProcess, { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
 import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -33,6 +34,37 @@ const {
   resetSidecarStateForTest,
 } = await import("../sidecars/codex_panel/main.mjs");
 const { resetCachesForTest } = await import("../sidecars/codex_panel/panel-state.mjs");
+const catalogFile = path.join(stateDir, "model-catalog-cache.json");
+const discoveryFile = path.join(stateDir, "daemon.json");
+
+function mockCli(owner, ...args) {
+  return JSON.parse(execFileSync(process.execPath, [path.join(scriptsDir, "codex-ctl.mjs"), ...args], {
+    env: { ...process.env, ANTIGRAVITY_CONVERSATION_ID: owner },
+    encoding: "utf8",
+    windowsHide: true,
+    timeout: 15000,
+  }));
+}
+
+function trackCatalogBootstrap(t, options) {
+  const execFile = childProcess.execFile;
+  const tracked = t.mock.method(childProcess, "execFile", (file, args, launchOptions, callback) =>
+    execFile(file, args, { ...launchOptions, ...options }, callback));
+  syncBuiltinESMExports();
+  t.after(() => {
+    tracked.mock.restore();
+    syncBuiltinESMExports();
+  });
+  return tracked.mock;
+}
+
+async function waitUntil(predicate, message) {
+  const deadline = performance.now() + 15000;
+  while (!await predicate()) {
+    assert.ok(performance.now() < deadline, message);
+    await new Promise(resolve => setTimeout(resolve, 50));
+  }
+}
 
 async function withMockBridge(run) {
   const env = {
@@ -57,18 +89,9 @@ async function withMockBridge(run) {
       done.then(() => { throw new Error("Mock bridge exited before ready"); }),
     ]);
   }
-  function cli(owner, ...args) {
-    return JSON.parse(execFileSync(process.execPath, [path.join(scriptsDir, "codex-ctl.mjs"), ...args], {
-      env: { ...env, ANTIGRAVITY_CONVERSATION_ID: owner },
-      encoding: "utf8",
-      windowsHide: true,
-      timeout: 15000,
-    }));
-  }
   async function stop() {
-    const discovery = path.join(stateDir, "daemon.json");
-    if (child && child.exitCode === null && fs.existsSync(discovery)) {
-      cli("", "stop");
+    if (child && child.exitCode === null && fs.existsSync(discoveryFile)) {
+      mockCli("", "stop");
     } else if (child && child.exitCode === null) {
       child.kill();
     }
@@ -82,7 +105,7 @@ async function withMockBridge(run) {
   }
   await start();
   try {
-    return await run(cli, restart, stop);
+    return await run(mockCli, restart, stop);
   } finally {
     await stop();
   }
@@ -149,13 +172,12 @@ test("API tool handler enforces trusted conversationId, strict args validation, 
   assert.match(renderSidecarHtml({ convToken: tokA }), /<meta name="cs-conv-token" content="/);
 });
 
-test("offline cold-start renders Home, history logs, usage, and empty-cache catalog instantly without spawning bridge-daemon", async () => {
+test("offline Home, history, usage and settings work with a cached catalog without starting Bridge", async () => {
   resetSidecarStateForTest();
   resetCachesForTest();
   const logsDir = path.join(stateDir, "logs");
   const todayIso = new Date().toISOString();
 
-  fs.rmSync(path.join(stateDir, "model-catalog-cache.json"), { force: true });
   fs.writeFileSync(
     path.join(logsDir, "legacy-offline-1.jsonl"),
     [
@@ -174,26 +196,21 @@ test("offline cold-start renders Home, history logs, usage, and empty-cache cata
     JSON.stringify({ "excluded-offline-1": { kind: "ignored", ts: todayIso } })
   );
 
-  // Empty cache + offline daemon must NOT spawn bridge-daemon
   const t0 = performance.now();
   const conn = await handleSidecarTool({ name: "connect_panel", args: {}, conversationId: "conv-offline" });
   const panel = await handleSidecarTool({ name: "read_panel", args: { ticket: conn.ticket, threadId: null }, conversationId: "conv-offline" });
-  const emptyCatalog = await handleSidecarTool({ name: "model_catalog", args: { ticket: conn.ticket }, conversationId: "conv-offline" });
   const elapsedMs = performance.now() - t0;
 
   assert.equal(conn.offline, true);
   assert.equal(conn.ticket, "sidecar:conv-offline");
-  assert.equal(fs.existsSync(path.join(stateDir, "daemon.json")), false, "empty-cache cold open must NOT spawn bridge-daemon");
   assert.ok(elapsedMs < 1500, `cold offline open took too long: ${Math.round(elapsedMs)}ms`);
-  assert.equal(emptyCatalog.offline, true);
-  assert.deepEqual(emptyCatalog.models, []);
   assert.equal(panel.activeThreadId, null);
   assert.ok(panel.sessions.some(s => s.threadId === "legacy-offline-1"));
   assert.equal(panel.sessions.some(s => s.threadId === "excluded-offline-1"), false);
 
   // Seed cache and verify offline validation & usage
   fs.writeFileSync(
-    path.join(stateDir, "model-catalog-cache.json"),
+    catalogFile,
     JSON.stringify({
       configuredModel: "gpt-5.4",
       configuredEffort: "medium",
@@ -203,6 +220,7 @@ test("offline cold-start renders Home, history logs, usage, and empty-cache cata
   const cachedCatalog = await handleSidecarTool({ name: "model_catalog", args: { ticket: conn.ticket }, conversationId: "conv-offline" });
   assert.equal(cachedCatalog.fromCache, true);
   assert.equal(cachedCatalog.models[0].id, "gpt-5.4");
+  assert.equal(fs.existsSync(discoveryFile), false);
 
   const usage = await handleSidecarTool({ name: "read_usage", args: { ticket: conn.ticket }, conversationId: "conv-offline" });
   const totalTokens = Object.values(usage.days || {}).reduce((acc, d) => acc + (d.totalTokens || 0), 0);
@@ -265,6 +283,82 @@ test("offline cold-start renders Home, history logs, usage, and empty-cache cata
     fs.rmSync(daemonFile, { force: true });
     resetSidecarStateForTest();
   }
+});
+
+test("empty-cache catalog returns loading immediately and concurrent reads bootstrap one mock Bridge", async t => {
+  resetSidecarStateForTest();
+  fs.rmSync(catalogFile, { force: true });
+  const rpcLog = path.join(temp, "catalog-rpc.jsonl");
+  const launches = trackCatalogBootstrap(t, {
+    cwd: fixturesDir,
+    env: { ...process.env, CODEX_BIN: process.execPath, MOCK_PANEL_RPC_LOG: rpcLog },
+  });
+  const request = (owner = "conv-cold") => handleSidecarTool({
+    name: "model_catalog", args: { ticket: `sidecar:${owner}` }, conversationId: owner,
+  });
+  try {
+    const t0 = performance.now();
+    const results = await Promise.all([request(), request(), request("conv-cold-other")]);
+    const elapsedMs = performance.now() - t0;
+    for (const catalog of results) {
+      assert.equal(catalog.loading, true);
+      assert.equal(catalog.offline, true);
+      assert.deepEqual(catalog.models, []);
+    }
+    assert.ok(elapsedMs < 1500, `empty catalog took too long: ${Math.round(elapsedMs)}ms`);
+    assert.equal(launches.callCount(), 0, "cold responses must precede the background launch");
+    assert.equal(fs.existsSync(discoveryFile), false);
+
+    await waitUntil(() => launches.callCount() > 0, "Sidecar did not start the bootstrap process");
+    await Promise.all([request(), request("conv-cold-other")]);
+    await waitUntil(() => fs.existsSync(catalogFile), "background bootstrap did not write the model cache");
+    assert.equal(launches.callCount(), 1);
+    const cached = JSON.parse(fs.readFileSync(catalogFile, "utf8"));
+    assert.equal(cached.models[0].id, "mock-model");
+    assert.deepEqual(cached.models[0].supportedReasoningEfforts, ["low", "medium", "high"]);
+    assert.equal(cached.configuredEffort, "medium");
+    const rpcMethods = fs.readFileSync(rpcLog, "utf8").trim().split("\n").map(line => JSON.parse(line).method);
+    assert.equal(rpcMethods.filter(method => method === "initialize").length, 1);
+
+    const panel = await handleSidecarTool({ name: "read_panel", args: { threadId: null }, conversationId: "conv-cold" });
+    assert.equal(panel.daemonOnline, true);
+    const catalog = await request();
+    assert.equal(catalog.fromCache, false);
+    assert.deepEqual(catalog.models, cached.models);
+  } finally {
+    await new Promise(setImmediate);
+    const child = launches.calls[0]?.result;
+    if (child && child.exitCode === null && child.signalCode === null) await once(child, "close");
+    if (fs.existsSync(discoveryFile)) {
+      mockCli("", "stop");
+      await waitUntil(() => !fs.existsSync(path.join(stateDir, "daemon.lock")), "mock Bridge did not stop");
+    }
+  }
+});
+
+test("catalog bootstrap throttles failed spawns and allows a retry after the cooldown", async t => {
+  resetSidecarStateForTest();
+  fs.rmSync(catalogFile, { force: true });
+  const launches = trackCatalogBootstrap(t, { cwd: path.join(temp, "missing-cwd") });
+  const warn = t.mock.method(console, "warn", () => {}).mock;
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const request = () => handleSidecarTool({ name: "model_catalog", args: {}, conversationId: "conv-retry" });
+
+  assert.equal((await request()).loading, true);
+  await waitUntil(async () => !(await request()).loading, "failed spawn did not end loading");
+  const results = await Promise.all([request(), request(), request()]);
+  assert.ok(results.every(catalog => catalog.offline && !catalog.loading));
+  assert.equal(launches.callCount(), 1);
+  assert.equal(warn.callCount(), 1);
+  assert.equal(fs.existsSync(catalogFile), false);
+  assert.equal(fs.existsSync(discoveryFile), false);
+
+  now += 30_000;
+  assert.equal((await request()).loading, true);
+  await waitUntil(async () => !(await request()).loading, "retried spawn did not end loading");
+  assert.equal(launches.callCount(), 2);
+  assert.equal(warn.callCount(), 2);
 });
 
 test("sidecar seamlessly upgrades across mock Bridge start, restart (reusing same handle), and stop", async () => {
@@ -331,7 +425,60 @@ test("sidecar seamlessly upgrades across mock Bridge start, restart (reusing sam
   });
 });
 
-test("view.js omits pageToken on page 1, auto-follows new bindings, refreshes models on daemonOnline, and schedules reconnect after fatal clear", async () => {
+test("model controls show loading, enable cached choices and apply a forced refresh queued during loading", async () => {
+  const els = new Map();
+  const ctx = vm.createContext({
+    document: {
+      getElementById(id) {
+        if (!els.has(id)) els.set(id, {
+          dataset: {},
+          replaceChildren(...options) { this.options = options; },
+        });
+        return els.get(id);
+      },
+    },
+    Option: class {
+      constructor(text, value) { Object.assign(this, { text, value }); }
+    },
+  });
+  vm.runInContext(fs.readFileSync(path.join(root, "sidecars/codex_panel/controls.js"), "utf8"), ctx);
+  let requests = 0;
+  let receiveCatalog;
+  const controls = ctx.panelControls(() => {
+    requests++;
+    return new Promise(resolve => { receiveCatalog = resolve; });
+  });
+  controls.update({ defaults: { model: "", effort: "" }, selection: {}, recent: [] });
+
+  const loading = controls.loadModels();
+  const selects = ["session-model", "session-effort", "model-select", "effort-select"].map(id => els.get(id));
+  assert.ok(selects.every(select => select.disabled && select.options[0].text === "正在加载模型列表…"));
+  receiveCatalog({ models: [], fromCache: true, offline: true, loading: true });
+  await loading;
+  assert.equal(controls.needsOfflineRefresh(), true);
+  assert.ok(selects.every(select => select.disabled && select.options[0].text === "正在加载模型列表…"));
+
+  const pending = controls.loadModels(true);
+  await controls.loadModels(true);
+  assert.equal(requests, 2);
+  const definition = { id: "cached-model", displayName: "Cached", supportedReasoningEfforts: ["medium"], isDefault: true };
+  receiveCatalog({ models: [definition], fromCache: true });
+  await pending;
+  assert.equal(requests, 3);
+  assert.equal(controls.needsOfflineRefresh(), false);
+  assert.equal(controls.needsOnlineRefresh(), true);
+  assert.ok(selects.every(select => !select.disabled));
+  assert.equal(els.get("session-model").options[1].value, "cached-model");
+  assert.equal(els.get("effort-select").options[1].value, "medium");
+
+  receiveCatalog({ models: [{ ...definition, id: "live-model", supportedReasoningEfforts: ["high"] }], fromCache: false });
+  await new Promise(setImmediate);
+  assert.equal(controls.needsOnlineRefresh(), false);
+  assert.equal(els.get("model-select").options[1].value, "live-model");
+  assert.equal(els.get("session-effort").options[1].value, "high");
+});
+
+test("view.js polls the loading catalog offline, refreshes when Bridge comes online, follows bindings and reconnects", async () => {
   const els = new Map();
   const doc = {
     hidden: false,
@@ -357,6 +504,7 @@ test("view.js omits pageToken on page 1, auto-follows new bindings, refreshes mo
     panelControls: () => ({
       update() {},
       loadModels(force) { loadModelArgs.push(Boolean(force)); },
+      needsOfflineRefresh() { return true; },
       reset() {},
       draft() {},
     }),
@@ -376,6 +524,9 @@ test("view.js omits pageToken on page 1, auto-follows new bindings, refreshes mo
         };
       }
       if (phase === 2) {
+        return { unchanged: true, etag: "e1" };
+      }
+      if (phase === 3) {
         // Daemon comes online, old th-1 becomes invisible (activeThreadId:null), AND new th-2 is bound!
         // Auto-follow MUST jump straight to th-2 instead of dropping back to Home!
         return {
@@ -384,14 +535,14 @@ test("view.js omits pageToken on page 1, auto-follows new bindings, refreshes mo
           home: { currentThreadId: "th-2", defaults: {}, selection: {}, recent: [] },
         };
       }
-      if (phase === 3) {
+      if (phase === 4) {
         return {
           daemonOnline: true, activeThreadId: "th-2", pageToken: "snap-p1-v2", nextOffset: 40, etag: "e3",
           sessions: [{ threadId: "th-2" }],
           home: { currentThreadId: "th-2", defaults: {}, selection: {}, recent: [] },
         };
       }
-      if (phase === 4) {
+      if (phase === 5) {
         // Unchanged poll after snapshot TTL carries fresh pageToken -> clicking next page uses refreshed token!
         return { unchanged: true, etag: "e3", pageToken: "snap-p1-refreshed" };
       }
@@ -405,14 +556,18 @@ test("view.js omits pageToken on page 1, auto-follows new bindings, refreshes mo
   await new Promise(setImmediate);
   assert.equal(readCalls[0].pageToken, undefined);
 
-  // Poll 2 (still Page 1): MUST NOT send stale pageToken="snap-p1", refreshes models on daemonOnline false->true, AND auto-follows th-2!
+  // An unchanged offline snapshot still polls the loading catalog.
+  await scheduled.at(-1).fn();
+  assert.deepEqual(loadModelArgs, [false, true]);
+
+  // Page 1 omits its snapshot token. The Bridge transition refreshes models and follows th-2.
   await scheduled.at(-1).fn();
   await new Promise(setImmediate);
-  assert.equal(readCalls[1].pageToken, undefined, "page 1 poll must not send frozen pageToken");
-  assert.ok(loadModelArgs.includes(true), "transition to daemonOnline must force-refresh model catalog");
-  assert.equal(readCalls[2].threadId, "th-2", "watching bound thread th-1 must auto-follow newly dispatched th-2");
+  assert.equal(readCalls[2].pageToken, undefined, "page 1 poll must not send frozen pageToken");
+  assert.deepEqual(loadModelArgs, [false, true, true]);
+  assert.equal(readCalls[3].threadId, "th-2", "watching bound thread th-1 must auto-follow newly dispatched th-2");
 
-  // Poll 4 (unchanged with refreshed pageToken) then Poll 5 (fatal error -> clear() -> single 5000ms reconnect timer)
+  // An unchanged snapshot refreshes the page token, then a fatal error schedules a single reconnect.
   await scheduled.at(-1).fn();
   const beforeErrCount = scheduled.length;
   await scheduled.at(-1).fn();

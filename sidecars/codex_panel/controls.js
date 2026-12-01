@@ -6,6 +6,7 @@ function panelControls(invoke, selectThread, refresh) {
   const sessionEffort = $("session-effort");
   const modelSelect = $("model-select");
   const effortSelect = $("effort-select");
+  const modelControls = [sessionModel, sessionEffort, modelSelect, effortSelect];
   const desktop = $("open-desktop");
   const card = $("current-card");
   const recent = $("recent");
@@ -39,8 +40,8 @@ function panelControls(invoke, selectThread, refresh) {
   }
 
   function draw() {
-    const available = Boolean(home && catalog && Array.isArray(catalog.models) && catalog.models.length > 0 && !saving);
-    for (const select of [sessionModel, sessionEffort, modelSelect, effortSelect]) select.disabled = !available;
+    const hasModels = Array.isArray(catalog?.models) && catalog.models.length > 0;
+    for (const select of modelControls) select.disabled = !home || !hasModels || saving;
     desktop.disabled = !home || saving;
     if (!home) return;
     const { current, currentThreadId, currentModel, currentEffort, defaults, selection } = home;
@@ -50,7 +51,12 @@ function panelControls(invoke, selectThread, refresh) {
     desktop.checked = defaults.openDesktop;
     const pending = Boolean(selection.model || selection.effort);
     $("sync-badge").textContent = pending ? "已切换同步" : currentThreadId ? "同步自 Codex" : "跟随默认";
-    if (!available) return;
+    if (!hasModels) {
+      const message = (catalog ? catalog.loading : loading) ? "正在加载模型列表…" : "模型列表暂不可用";
+      for (const select of modelControls) options(select, [], "", message);
+      return;
+    }
+    if (saving) return;
     const models = catalog.models.map(item => [item.id, item.displayName]);
     const fallbackModel = defaults.model || catalog.configuredModel;
     const fallbackEffort = defaults.effort || catalog.configuredEffort;
@@ -61,7 +67,7 @@ function panelControls(invoke, selectThread, refresh) {
     const missingBoundModel = Boolean(currentThreadId && !boundModel && !selection.model);
     options(sessionModel, models, model, follow(boundModel || fallbackModel));
     options(sessionEffort, levels(model || fallbackModel), effort, follow(boundEffort || fallbackEffort));
-    sessionEffort.disabled = !available || missingBoundModel;
+    sessionEffort.disabled = missingBoundModel;
     options(modelSelect, models, defaults.model, "跟随 Codex");
     options(effortSelect, levels(fallbackModel), defaults.effort, "跟随 Codex");
   }
@@ -74,6 +80,7 @@ function panelControls(invoke, selectThread, refresh) {
     if (catalog && !(force && (catalog.fromCache || catalog.offline))) return;
     const since = generation;
     loading = true;
+    draw();
     try {
       const next = await invoke("model_catalog", {});
       if (since === generation) catalog = next;
@@ -92,6 +99,9 @@ function panelControls(invoke, selectThread, refresh) {
   }
   function needsOnlineRefresh() {
     return !catalog || Boolean(catalog.fromCache || catalog.offline);
+  }
+  function needsOfflineRefresh() {
+    return !catalog || Boolean(catalog.offline && !catalog.models?.length);
   }
 
   function update(next) {
@@ -188,7 +198,7 @@ function panelControls(invoke, selectThread, refresh) {
     card.hidden = true;
     recent.replaceChildren();
     for (const id of ["current-name", "current-meta"]) $(id).textContent = "";
-    for (const select of [sessionModel, sessionEffort, modelSelect, effortSelect]) {
+    for (const select of modelControls) {
       select.replaceChildren();
       delete select.dataset.options;
     }
@@ -196,7 +206,7 @@ function panelControls(invoke, selectThread, refresh) {
     for (const id of ["session-feedback", "settings-feedback"]) $(id).textContent = "";
     draw();
   }
-  return { update, loadModels, needsOnlineRefresh, reset, draft };
+  return { update, loadModels, needsOnlineRefresh, needsOfflineRefresh, reset, draft };
 }
 
 function renderUsage(data) {
