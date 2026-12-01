@@ -688,6 +688,183 @@ for (const record of threadOwners.values()) {
 }
 const threadRoutingGen = new Map(); // threadId -> monotonic routing generation bumped on revocation
 const threadIdentities = new Map(); // threadId -> lightweight identity preserved across eviction
+const EXCLUSIONS_FILE = path.join(STATE_DIR, "excluded-threads.json");
+const MAX_PERSISTED_EXCLUSIONS = 2000;
+let catalogRevision = 0;
+
+let sqliteMod = null;
+try {
+  sqliteMod = await import("node:sqlite");
+} catch {}
+
+function getCodexStateDbPath() {
+  const codexHome = process.env.CODEX_HOME || path.join(os.homedir(), ".codex");
+  return process.env.CODEX_STATE_DB || path.join(codexHome, "state_5.sqlite");
+}
+
+function collectReferencedAncestors() {
+  const referenced = new Set();
+  const frontierSeeds = new Set();
+  let scanIncomplete = false;
+  try {
+    if (fs.existsSync(LOGS_DIR)) {
+      for (const entry of fs.readdirSync(LOGS_DIR, { withFileTypes: true })) {
+        if (!entry.isFile() || !entry.name.endsWith(".jsonl")) continue;
+        try {
+          const full = path.join(LOGS_DIR, entry.name);
+          const st = fs.lstatSync(full);
+          if (!st.isFile() || st.size === 0) continue;
+          const fileTid = entry.name.slice(0, -6);
+          if (threadIdPattern.test(fileTid)) frontierSeeds.add(fileTid);
+          const text = fs.readFileSync(full, "utf8");
+          if (!text.includes("parentThreadId") && !text.includes("rootParentThreadId")) continue;
+          for (const line of text.split("\n")) {
+            if (!line.includes("parentThreadId") && !line.includes("rootParentThreadId")) continue;
+            try {
+              const rec = JSON.parse(line);
+              if (typeof rec?.parentThreadId === "string" && threadIdPattern.test(rec.parentThreadId)) {
+                referenced.add(rec.parentThreadId);
+                frontierSeeds.add(rec.parentThreadId);
+              }
+              if (typeof rec?.rootParentThreadId === "string" && threadIdPattern.test(rec.rootParentThreadId)) {
+                referenced.add(rec.rootParentThreadId);
+                frontierSeeds.add(rec.rootParentThreadId);
+              }
+            } catch {
+              scanIncomplete = true;
+            }
+          }
+        } catch (err) {
+          if (err?.code !== "ENOENT") scanIncomplete = true;
+        }
+      }
+    }
+  } catch (err) {
+    if (err?.code !== "ENOENT") scanIncomplete = true;
+  }
+
+  let dbFailed = false;
+  const dbPath = getCodexStateDbPath();
+  if (frontierSeeds.size > 0 && fs.existsSync(dbPath)) {
+    if (!sqliteMod?.DatabaseSync) {
+      dbFailed = true;
+    } else {
+      let db = null;
+      try {
+        db = new sqliteMod.DatabaseSync(dbPath, { readOnly: true, timeout: 150 });
+        const cols = new Set(db.prepare("PRAGMA table_info(threads)").all().map((r) => String(r.name || "").toLowerCase()));
+        if (cols.has("id") && cols.has("source")) {
+          const visited = new Set();
+          let frontier = Array.from(frontierSeeds);
+          const MAX_HOPS = 8;
+          const BATCH = 100;
+          for (let hop = 0; hop < MAX_HOPS && frontier.length > 0; hop += 1) {
+            const nextFrontier = [];
+            for (let i = 0; i < frontier.length; i += BATCH) {
+              const chunk = frontier.slice(i, i + BATCH).filter((id) => !visited.has(id));
+              if (chunk.length === 0) continue;
+              for (const id of chunk) visited.add(id);
+              const placeholders = chunk.map(() => "?").join(",");
+              const rows = db.prepare(`SELECT id, source FROM threads WHERE id IN (${placeholders})`).all(...chunk);
+              for (const row of rows) {
+                const src = parseSessionSource(row.source);
+                if (src.kind === "subagent_spawn" && src.parentThreadId && threadIdPattern.test(src.parentThreadId)) {
+                  referenced.add(src.parentThreadId);
+                  if (!visited.has(src.parentThreadId)) nextFrontier.push(src.parentThreadId);
+                }
+              }
+            }
+            frontier = nextFrontier;
+          }
+        }
+      } catch {
+        dbFailed = true;
+      } finally {
+        try {
+          db?.close();
+        } catch {}
+      }
+    }
+  }
+  return { referenced, incomplete: scanIncomplete || dbFailed };
+}
+
+function prunePersistedExclusions(map) {
+  if (map.size <= MAX_PERSISTED_EXCLUSIONS) return;
+  const { referenced, incomplete } = collectReferencedAncestors();
+  if (incomplete) return;
+  let nonProtectedCount = 0;
+  for (const tid of map.keys()) {
+    if (!referenced.has(tid)) nonProtectedCount += 1;
+  }
+  if (nonProtectedCount <= MAX_PERSISTED_EXCLUSIONS) return;
+  for (const tid of Array.from(map.keys())) {
+    if (nonProtectedCount <= MAX_PERSISTED_EXCLUSIONS) break;
+    if (referenced.has(tid)) continue;
+    map.delete(tid);
+    nonProtectedCount -= 1;
+  }
+}
+
+function loadPersistedExclusions() {
+  const map = new Map();
+  try {
+    const entry = fs.lstatSync(EXCLUSIONS_FILE, { throwIfNoEntry: false });
+    if (!entry || !entry.isFile()) return map;
+    const raw = JSON.parse(fs.readFileSync(EXCLUSIONS_FILE, "utf8").replace(/^\uFEFF/, ""));
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return map;
+    for (const [tid, rec] of Object.entries(raw)) {
+      if (!threadIdPattern.test(tid)) continue;
+      if (rec?.kind !== "ignored" && rec?.kind !== "unattached_subagent") continue;
+      map.set(tid, { kind: rec.kind, ts: typeof rec.ts === "string" ? rec.ts : new Date().toISOString() });
+    }
+    prunePersistedExclusions(map);
+  } catch {}
+  return map;
+}
+
+const persistedExclusions = loadPersistedExclusions(); // panel-only exclusion persistence; NEVER pre-populated into threadIdentities
+
+function savePersistedExclusions() {
+  try {
+    const obj = {};
+    for (const [tid, rec] of persistedExclusions.entries()) obj[tid] = rec;
+    writeJsonAtomic(EXCLUSIONS_FILE, obj);
+  } catch (err) {
+    logDaemon(`保存排除会话表失败：${err.message}`);
+  }
+}
+
+function recordPersistedExclusion(threadId, kind, { writeRevokeLog = true } = {}) {
+  if (!threadIdPattern.test(String(threadId || ""))) return;
+  if (kind !== "ignored" && kind !== "unattached_subagent") return;
+  const prev = persistedExclusions.get(threadId);
+  if (prev?.kind !== kind) {
+    persistedExclusions.set(threadId, { kind, ts: new Date().toISOString() });
+    prunePersistedExclusions(persistedExclusions);
+    catalogRevision += 1;
+    savePersistedExclusions();
+  }
+  if (writeRevokeLog) {
+    appendRevocationLogIfExists(threadId, {
+      classification: kind,
+      isSubagent: kind === "unattached_subagent",
+      sourceVerified: true,
+    }, { onlyExistingFile: true });
+  }
+}
+
+function clearPersistedExclusion(threadId) {
+  if (!persistedExclusions.delete(threadId)) return;
+  catalogRevision += 1;
+  savePersistedExclusions();
+}
+
+function markIgnoredIdentity(threadId, sourceKind, opts = {}) {
+  threadIdentities.set(threadId, { kind: "ignored", sourceKind });
+  catalogRevision += 1;
+  recordPersistedExclusion(threadId, "ignored", opts);
+}
 // Older logs did not record ownership. Keep their IDs distinct from threads seen for the first time.
 const unverifiedHistory = new Set(fs.readdirSync(LOGS_DIR, { withFileTypes: true })
   .filter(entry => entry.isFile() && entry.name.endsWith(".jsonl"))
@@ -2518,6 +2695,52 @@ function listBlockingPendingRequestsForTurn(threadId, turnId = null) {
   return listPendingRequestsForTurn(threadId, turnId).filter((r) => r.isBlocking !== false);
 }
 
+function buildPanelLiveSummary(st) {
+  const nowMono = performance.now();
+  const diag = buildWatchdogDiagnostics(st, nowMono);
+  return {
+    threadId: st.threadId,
+    isSubagent: Boolean(st.isSubagent),
+    ...(threadIdentities.get(st.threadId)?.sourceVerified === false ? { sourceVerified: false } : {}),
+    ...(st.isSubagent
+      ? {
+          parentThreadId: st.parentThreadId || null,
+          rootParentThreadId: st.rootParentThreadId || st.parentThreadId || null,
+          depth: st.depth || 1,
+          agentPath: st.agentPath || null,
+          agentNickname: st.agentNickname || null,
+          agentRole: st.agentRole || null,
+          subagentKind: st.subagentKind || "thread_spawn",
+        }
+      : {}),
+    ...(st.observationIncomplete ? { observationIncomplete: true } : {}),
+    ...(st.hasUnobservedActiveTurn ? { hasUnobservedActiveTurn: true } : {}),
+    name: st.name,
+    cwd: st.cwd,
+    model: st.model,
+    effort: st.effort,
+    ...(st.activeTurnId
+      ? { activeTurnModel: st.activeTurnModel, activeTurnEffort: st.activeTurnEffort }
+      : {}),
+    sandbox: st.sandbox,
+    approvalPolicy: st.approvalPolicy,
+    status: st.status,
+    activeTurnId: st.activeTurnId,
+    lastTurnId: st.lastTurnId,
+    lastActivityAt: diag.lastActivityAt,
+    ...(diag.activeItems ? { activeItems: diag.activeItems } : {}),
+    ...(diag.activeItemsTotal !== undefined ? { activeItemsTotal: diag.activeItemsTotal } : {}),
+    lastError: st.lastError,
+    inFlightDraft: st.deltaBuffers.size > 0
+      ? truncateText(Array.from(st.deltaBuffers.values()).join("\n"), 500)
+      : "",
+    inFlightDraftItemIds: st.deltaBuffers.size > 0
+      ? Array.from(st.deltaBuffers.keys())
+      : [],
+    updatedAt: st.updatedAtIso || new Date(st.updatedAt || Date.now()).toISOString(),
+  };
+}
+
 function buildCompactSummary(st) {
   const nowMono = performance.now();
   const diag = buildWatchdogDiagnostics(st, nowMono);
@@ -3109,7 +3332,7 @@ function isSubagentOrIgnoredKind(kind) {
   return kind === "managed_subagent" || kind === "unattached_subagent" || kind === "ignored";
 }
 
-function recordUnattachedSubagentIdentity(threadId, parentThreadId = null) {
+function recordUnattachedSubagentIdentity(threadId, parentThreadId = null, opts = {}) {
   const existing = threadIdentities.get(threadId);
   if (existing?.kind === "managed_root" || existing?.kind === "managed_subagent") return;
   removeThreadOwnerRecord(threadId);
@@ -3124,6 +3347,8 @@ function recordUnattachedSubagentIdentity(threadId, parentThreadId = null) {
     parentThreadId: safeParent,
     sourceKind: "subagent:thread_spawn",
   });
+  catalogRevision += 1;
+  recordPersistedExclusion(threadId, "unattached_subagent", opts);
 }
 
 function getThreadRoutingGen(threadId) {
@@ -3136,10 +3361,17 @@ function bumpThreadRoutingGen(threadId) {
   return next;
 }
 
-function appendRevocationLogIfExists(threadId, meta = {}) {
+function appendRevocationLogIfExists(threadId, meta = {}, { onlyExistingFile = false } = {}) {
   try {
     const logPath = path.join(LOGS_DIR, `${threadId.replace(/[^a-zA-Z0-9_-]/g, "_")}.jsonl`);
-    if (!fs.existsSync(logPath) && !threads.has(threadId)) return;
+    const entry = fs.lstatSync(logPath, { throwIfNoEntry: false });
+    if (onlyExistingFile) {
+      if (!entry || !entry.isFile()) return;
+    } else if (!entry && !threads.has(threadId)) {
+      return;
+    } else if (entry && !entry.isFile()) {
+      return;
+    }
     fs.mkdirSync(LOGS_DIR, { recursive: true, mode: 0o700 });
     fs.appendFileSync(
       logPath,
@@ -3215,11 +3447,11 @@ function reevaluateDescendantsOf(ancestorThreadId, reason = "Ancestor thread rec
       sourceVerified: true,
     });
     if (res.status === "ignored") {
-      threadIdentities.set(descTid, { kind: "ignored", sourceKind: "subagent:ancestor_revoked" });
+      markIgnoredIdentity(descTid, "subagent:ancestor_revoked", { writeRevokeLog: false });
       discardPendingBuffer(descTid, "ancestor_revoked");
     } else {
       threadIdentities.delete(descTid);
-      recordUnattachedSubagentIdentity(descTid, descIdent.parentThreadId);
+      recordUnattachedSubagentIdentity(descTid, descIdent.parentThreadId, { writeRevokeLog: false });
     }
   }
 }
@@ -3289,6 +3521,8 @@ function commitManagedRootIdentity(threadId, meta = {}) {
     observationIncomplete: Boolean(meta.observationIncomplete ?? prev.observationIncomplete),
     updatedAtIso: nowIso,
   });
+  catalogRevision += 1;
+  if (sourceVerified !== false) clearPersistedExclusion(threadId);
 }
 
 function commitManagedSubagent(threadId, meta) {
@@ -3340,6 +3574,8 @@ function commitManagedSubagent(threadId, meta) {
     observationIncomplete: Boolean(buf?.droppedTurnLifecycle || existing?.observationIncomplete),
     updatedAtIso: nowIso,
   });
+  catalogRevision += 1;
+  clearPersistedExclusion(threadId);
 
   const st = getThreadState(threadId);
   st.isSubagent = true;
@@ -3416,7 +3652,7 @@ function tryResolvePendingSubagents() {
         });
         progressed = true;
       } else if (res.status === "ignored") {
-        threadIdentities.set(tid, { kind: "ignored", sourceKind: "subagent:unmanaged_or_cycle" });
+        markIgnoredIdentity(tid, "subagent:unmanaged_or_cycle");
         discardPendingBuffer(tid, "subagent_unmanaged_or_cycle");
         progressed = true;
       }
@@ -3445,7 +3681,7 @@ function tryResolvePendingSubagents() {
         });
         progressed = true;
       } else if (res.status === "ignored") {
-        threadIdentities.set(tid, { kind: "ignored", sourceKind: "subagent:unmanaged_or_cycle" });
+        markIgnoredIdentity(tid, "subagent:unmanaged_or_cycle");
         discardPendingBuffer(tid, "subagent_unmanaged_or_cycle");
         progressed = true;
       }
@@ -3726,7 +3962,7 @@ function handleServerNotification(msg) {
         } else {
           removeThreadOwnerRecord(tid);
         }
-        threadIdentities.set(tid, { kind: "ignored", sourceKind: parsedSource.rawKind });
+        markIgnoredIdentity(tid, parsedSource.rawKind, { writeRevokeLog: !wasProv });
         discardPendingBuffer(tid, "internal_ignored");
         if (wasProv) {
           reevaluateDescendantsOf(tid, "Ancestor reclassified as internal_ignored");
@@ -3780,7 +4016,7 @@ function handleServerNotification(msg) {
         } else {
           removeThreadOwnerRecord(tid);
         }
-        threadIdentities.set(tid, { kind: "ignored", sourceKind: "subagent:unmanaged_or_cycle" });
+        markIgnoredIdentity(tid, "subagent:unmanaged_or_cycle", { writeRevokeLog: !revokingProvisionalRoot });
         discardPendingBuffer(tid, "subagent_unmanaged_or_cycle");
         if (revokingProvisionalRoot) {
           reevaluateDescendantsOf(tid, "Ancestor reclassified as unmanaged subagent");
@@ -3799,7 +4035,7 @@ function handleServerNotification(msg) {
           threadIdentities.delete(tid);
         }
         // Store minimal exclusion record independently; keep optional metadata strictly inside bounded pendingThreadBuffers
-        recordUnattachedSubagentIdentity(tid, parsedSource.parentThreadId);
+        recordUnattachedSubagentIdentity(tid, parsedSource.parentThreadId, { writeRevokeLog: !revokingProvisionalRoot });
         const buf = getOrCreatePendingBuffer(tid);
         if (buf) setPendingBufferMetadata(buf, parsedSource, th);
         if (revokingProvisionalRoot) {
@@ -3814,6 +4050,8 @@ function handleServerNotification(msg) {
     if (parsedSource.kind === "top_level" && existingIdent?.kind === "managed_root" && existingIdent.sourceVerified === false) {
       existingIdent.sourceVerified = true;
       existingIdent.sourceKind = parsedSource.rawKind || "top_level";
+      catalogRevision += 1;
+      clearPersistedExclusion(tid);
       appendVerifyRootLogIfExists(tid, existingIdent.sourceKind);
       tryResolvePendingSubagents();
       return;
@@ -5869,35 +6107,108 @@ async function handleApi(req, res) {
         panelAccess.scope(auth.slice(6));
         return jsonResponse(res, 200, { models, configuredModel: config.model, configuredEffort: config.model_reasoning_effort });
       }
+      async function resolveBoundSelection(tid) {
+        if (!tid) return { model: null, effort: null };
+        const st = threads.get(tid);
+        if (st) return { model: st.model || null, effort: st.effort || null };
+        const ident = threadIdentities.get(tid);
+        if (ident && (ident.model || ident.effort)) {
+          return { model: ident.model || null, effort: ident.effort || null };
+        }
+        const { readLoggedThreadSelection } = await import("../../../mcp/panel/main.mjs");
+        return readLoggedThreadSelection(path.join(LOGS_DIR, tid + ".jsonl"), tid);
+      }
       if (panelRoute === "session-settings") {
         if (body.threadId !== currentThreadId) return jsonResponse(res, 403, { error: "当前会话已切换，请刷新后重试。" });
         const validateEffort = validateSelection ? await panelEffortCheck() : undefined;
-        let loggedModel;
+        const boundSel = validateEffort ? await resolveBoundSelection(currentThreadId) : { model: null, effort: null };
         if (validateEffort) {
-          if (threadOwners.get(currentThreadId)?.restored && !threadIdentities.has(currentThreadId)) {
-            const { readLoggedThreadModel } = await import("../../../mcp/panel/main.mjs");
-            loggedModel = readLoggedThreadModel(path.join(LOGS_DIR, currentThreadId + ".jsonl"), currentThreadId);
-          }
           const latest = panelAccess.scope(auth.slice(6));
           if (currentPanelThread(latest) !== currentThreadId) return jsonResponse(res, 403, { error: "当前会话已切换，请刷新后重试。" });
         }
         const selection = preferences.saveSelection(scope.owner, currentThreadId, body.patch, ({ model, effort }) => {
           if (!validateEffort || !effort) return;
-          validateEffort({ effort, model: model || threads.get(currentThreadId)?.model ||
-            threadIdentities.get(currentThreadId)?.model || loggedModel || preferences.settings().model });
+          validateEffort({ effort, model: model || boundSel.model || preferences.settings().model });
         });
         return jsonResponse(res, 200, { selection });
       }
-      const roots = new Set(scope.threadIds);
-      const inScope = st => roots.has(st.threadId) ||
-        (st.isSubagent && roots.has(st.rootParentThreadId));
+      // Resolve bound selection BEFORE synchronously snapshotting liveStatus + catalogRevision
+      // so an async dynamic import can never pair an older liveStatus with a newer catalogRevision,
+      // and verify that the resolved selection belongs to the exact finalCurrentThreadId.
+      let targetThreadId = currentThreadId;
+      let boundSel = { model: null, effort: null };
+      let finalScope = scope;
+      let finalCurrentThreadId = currentThreadId;
+      let stable = false;
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        boundSel = await resolveBoundSelection(targetThreadId);
+        finalScope = panelAccess.scope(auth.slice(6));
+        finalCurrentThreadId = currentPanelThread(finalScope);
+        if (finalCurrentThreadId === targetThreadId) {
+          stable = true;
+          break;
+        }
+        targetThreadId = finalCurrentThreadId;
+      }
+      if (!stable) {
+        return jsonResponse(res, 409, {
+          error: "面板状态正在更新，请稍候重试。",
+          code: "PANEL_RETRYABLE",
+        });
+      }
+      const snapshotCatalogRevision = catalogRevision;
+      const classifications = {};
+      for (const [tid, rec] of persistedExclusions.entries()) {
+        classifications[tid] = { kind: rec.kind, sourceVerified: true };
+      }
+      for (const [tid, ident] of threadIdentities.entries()) {
+        if (ident.kind === "managed_root" && ident.sourceVerified === false) {
+          if (!persistedExclusions.has(tid)) {
+            classifications[tid] = { kind: "managed_root", sourceVerified: false };
+          }
+        } else if (
+          ident.kind === "managed_root" ||
+          ident.kind === "managed_subagent" ||
+          ident.kind === "ignored" ||
+          ident.kind === "unattached_subagent"
+        ) {
+          classifications[tid] = {
+            kind: ident.kind,
+            sourceVerified: ident.kind === "managed_root" ? ident.sourceVerified !== false : true,
+          };
+        }
+      }
+      const pendingRequestCounts = {};
+      for (const request of listPendingRequests()) {
+        const rid = request.threadId;
+        const ident = threadIdentities.get(rid);
+        if (ident?.kind === "managed_root" && ident.sourceVerified !== false && !persistedExclusions.has(rid)) {
+          pendingRequestCounts[rid] = (pendingRequestCounts[rid] || 0) + 1;
+        }
+      }
+      const liveThreads = [];
+      for (const st of threads.values()) {
+        const ident = threadIdentities.get(st.threadId);
+        if (ident?.kind === "ignored" || ident?.kind === "unattached_subagent") continue;
+        if (ident?.kind === "managed_root" && ident.sourceVerified === false && persistedExclusions.has(st.threadId)) continue;
+        liveThreads.push(buildPanelLiveSummary(st));
+      }
       const liveStatus = {
-        threads: Array.from(threads.values()).filter(inScope).map(st => buildCompactSummary(st)),
-        pendingRequests: listPendingRequests().filter(request => roots.has(request.threadId)),
+        threads: liveThreads,
+        classifications,
+        pendingRequestCounts,
       };
       return jsonResponse(res, 200, {
-        threadId: scope.threadId, threadIds: scope.threadIds, liveStatus, currentThreadId,
-        selection: preferences.selection(scope.owner, currentThreadId), defaults: preferences.settings(),
+        globalReadSupported: true,
+        catalogRevision: snapshotCatalogRevision,
+        threadId: finalScope.threadId,
+        threadIds: finalScope.threadIds,
+        liveStatus,
+        currentThreadId: finalCurrentThreadId,
+        currentModel: boundSel.model,
+        currentEffort: boundSel.effort,
+        selection: preferences.selection(finalScope.owner, finalCurrentThreadId),
+        defaults: preferences.settings(),
       });
     } catch (err) {
       return jsonResponse(res, err.statusCode || 500, { error: err.message });
@@ -6328,7 +6639,7 @@ async function handleApi(req, res) {
             } else {
               removeThreadOwnerRecord(body.threadId);
             }
-            threadIdentities.set(body.threadId, { kind: "ignored", sourceKind: detectedSource.rawKind || "internal" });
+            markIgnoredIdentity(body.threadId, detectedSource.rawKind || "internal", { writeRevokeLog: !wasAlreadyManagedRoot });
             discardPendingBuffer(body.threadId, "resume_rejected_internal");
             if (wasAlreadyManagedRoot) {
               reevaluateDescendantsOf(body.threadId, "Ancestor reclassified as internal_ignored during resume");
@@ -6364,7 +6675,7 @@ async function handleApi(req, res) {
                 threadIdentities.delete(body.threadId);
               }
               // Persist minimal negative subagent identity (no unbounded metadata) so subsequent retries omitting source still return 409
-              recordUnattachedSubagentIdentity(body.threadId, parentId);
+              recordUnattachedSubagentIdentity(body.threadId, parentId, { writeRevokeLog: !wasAlreadyManagedRoot });
               discardPendingBuffer(body.threadId, "resume_rejected_subagent");
               if (wasAlreadyManagedRoot) {
                 reevaluateDescendantsOf(body.threadId, "Ancestor reclassified as unattached subagent during resume");

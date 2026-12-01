@@ -10,9 +10,9 @@
   --cs-muted: var(--muted, #eef0f3);
   --cs-fg: var(--foreground, #1d1f23);
   --cs-fg-2: var(--secondary-foreground, #3f4650);
-  --cs-fg-muted: var(--muted-foreground, #596573);
+  --cs-fg-muted: var(--muted-foreground, #646e7a);
   --cs-border: var(--border, rgba(0, 0, 0, 0.09));
-  --cs-primary: var(--primary, #1d4ed8);
+  --cs-primary: var(--primary, #2563eb);
 
   --cs-codex-bg: var(--card, #ffffff);
   --cs-codex-border: var(--border, rgba(0, 0, 0, 0.09));
@@ -20,12 +20,12 @@
   --cs-sup-border: color-mix(in srgb, var(--cs-primary) 26%, transparent);
   --cs-code-bg: color-mix(in srgb, var(--cs-fg) 6%, transparent);
 
-  --tone-blue: #1e40af;
-  --tone-indigo: #4338ca;
-  --tone-teal: #0f5f56;
-  --tone-green: #14532d;
-  --tone-amber: #8a430d;
-  --tone-red: #a91e22;
+  --tone-blue: #2563eb;
+  --tone-indigo: #4f46e5;
+  --tone-teal: #0d9488;
+  --tone-green: #16a34a;
+  --tone-amber: #d97706;
+  --tone-red: #dc2626;
   --tone-muted: var(--cs-fg-muted);
 
   --cs-font: var(--font-family, "Google Sans", system-ui, -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif);
@@ -39,9 +39,9 @@
   --cs-muted: var(--muted, #252930);
   --cs-fg: var(--foreground, #e8eaed);
   --cs-fg-2: var(--secondary-foreground, #c7ccd3);
-  --cs-fg-muted: var(--muted-foreground, #a0aabc);
+  --cs-fg-muted: var(--muted-foreground, #8f98a6);
   --cs-border: rgba(255, 255, 255, 0.1);
-  --cs-primary: var(--primary, #78b5ff);
+  --cs-primary: var(--primary, #60a5fa);
 
   --cs-codex-bg: var(--card, #1d2025);
   --cs-codex-border: rgba(255, 255, 255, 0.09);
@@ -49,12 +49,12 @@
   --cs-sup-border: color-mix(in srgb, var(--cs-primary) 34%, transparent);
   --cs-code-bg: rgba(255, 255, 255, 0.07);
 
-  --tone-blue: #78b5ff;
-  --tone-indigo: #a5adfc;
+  --tone-blue: #60a5fa;
+  --tone-indigo: #818cf8;
   --tone-teal: #2dd4bf;
   --tone-green: #4ade80;
   --tone-amber: #fbbf24;
-  --tone-red: #f98a8a;
+  --tone-red: #f87171;
 }
 
 * { box-sizing: border-box; }
@@ -490,7 +490,7 @@ html, body {
 }
 .tree-search-input::placeholder {
   color: var(--cs-fg-muted);
-  opacity: 1;
+  opacity: 0.75;
 }
 .tree-search-input:focus {
   outline: none;
@@ -527,6 +527,38 @@ html, body {
   display: flex;
   flex-direction: column;
   gap: 10px;
+}
+
+.tree-pager {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  border-top: 1px solid var(--cs-border);
+  background: var(--cs-surface);
+}
+.tree-page-btn {
+  padding: 3px 8px;
+  border: 1px solid var(--cs-border);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--cs-fg-2);
+  font-size: 11.5px;
+  cursor: pointer;
+}
+.tree-page-btn:hover:not(:disabled) {
+  background: var(--cs-muted);
+  color: var(--cs-fg);
+}
+.tree-page-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+.tree-page-info {
+  font-size: 11px;
+  color: var(--cs-fg-muted);
 }
 
 .tree-empty {
@@ -584,6 +616,7 @@ html, body {
 .tree-proj-count {
   flex: 0 0 auto;
   font-size: 11px;
+  opacity: 0.72;
 }
 
 .tree-chev {
@@ -697,6 +730,7 @@ html, body {
   flex: 0 0 auto;
   font-size: 11px;
   color: var(--cs-fg-muted);
+  opacity: 0.78;
 }
 
 /* L3: Subagent Branch & Single-Line Row (hairline guide + subtle ↳ icon, NO left green dot) */
@@ -764,6 +798,7 @@ html, body {
   flex: 0 0 auto;
   font-size: 11px;
   color: var(--cs-fg-muted);
+  opacity: 0.78;
 }
 .tree-sub-status.st-running {
   color: var(--tone-teal);
@@ -921,6 +956,7 @@ html, body {
 }
 .bubble-process {
   --cs-bubble-bg: color-mix(in srgb, var(--cs-muted) 65%, var(--cs-surface));
+  opacity: 0.88;
   border-style: dashed;
 }
 

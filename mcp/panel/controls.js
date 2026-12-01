@@ -43,20 +43,25 @@ function panelControls(invoke, selectThread, refresh) {
     for (const select of [sessionModel, sessionEffort, modelSelect, effortSelect]) select.disabled = !available;
     desktop.disabled = !home || saving;
     if (!home) return;
-    const { current, defaults, selection } = home;
+    const { current, currentThreadId, currentModel, currentEffort, defaults, selection } = home;
+    const hasAuthoritativeBound = currentModel !== undefined;
+    const boundModel = hasAuthoritativeBound ? (currentModel || "") : (current?.model || "");
+    const boundEffort = hasAuthoritativeBound ? (currentEffort || "") : (current?.effort || "");
     desktop.checked = defaults.openDesktop;
     const pending = Boolean(selection.model || selection.effort);
-    $("sync-badge").textContent = pending ? "已切换同步" : current ? "同步自 Codex" : "跟随默认";
+    $("sync-badge").textContent = pending ? "已切换同步" : currentThreadId ? "同步自 Codex" : "跟随默认";
     if (!available) return;
     const models = catalog.models.map(item => [item.id, item.displayName]);
     const fallbackModel = defaults.model || catalog.configuredModel;
     const fallbackEffort = defaults.effort || catalog.configuredEffort;
-    const model = selection.model || current?.model || "";
-    const effort = selection.effort || ((!selection.model || selection.model === current?.model) && current?.effort) || "";
+    const model = selection.model || boundModel || "";
+    const effort = selection.effort || ((!selection.model || selection.model === boundModel) && boundEffort) || "";
     const follow = value => value ? "跟随默认（" + value + "）" : "跟随默认";
     const levels = value => efforts(value).map(level => [level, level]);
-    options(sessionModel, models, model, follow(current?.model || fallbackModel));
-    options(sessionEffort, levels(model || fallbackModel), effort, follow(current?.effort || fallbackEffort));
+    const missingBoundModel = Boolean(currentThreadId && !boundModel && !selection.model);
+    options(sessionModel, models, model, follow(boundModel || fallbackModel));
+    options(sessionEffort, levels(model || fallbackModel), effort, follow(boundEffort || fallbackEffort));
+    sessionEffort.disabled = !available || missingBoundModel;
     options(modelSelect, models, defaults.model, "跟随 Codex");
     options(effortSelect, levels(fallbackModel), defaults.effort, "跟随 Codex");
   }
@@ -79,14 +84,15 @@ function panelControls(invoke, selectThread, refresh) {
   }
 
   function update(next) {
-    const { current } = next;
+    const { current, currentThreadId } = next;
+    const boundId = currentThreadId ?? current?.threadId ?? null;
     if (current && home?.current?.threadId === current.threadId && current.model && home.current.model !== current.model) beam(sessionBox);
     home = next;
     card.hidden = !current;
     unbound.hidden = Boolean(current);
-    unbound.textContent = unboundText;
+    unbound.textContent = boundId && !current ? "当前会话记录暂不可用" : unboundText;
     $("session-hint").hidden = false;
-    $("binding-badge").textContent = current ? "已绑定" : "待派单";
+    $("binding-badge").textContent = boundId ? "已绑定" : "待派单";
     $("current-dot").className = "dot dot-" + (current?.status || "idle");
     $("current-name").textContent = current?.name || "";
     $("current-meta").textContent = current ? [workspace(current), current.model, current.effort].filter(Boolean).join(" · ") : "";
@@ -134,10 +140,11 @@ function panelControls(invoke, selectThread, refresh) {
       changingModel ? { model: input.value } : { effort: input.value };
     if (changingModel) {
       const selection = session ? home.selection : home.defaults;
-      const fallback = session ? home.current?.model || home.defaults.model || catalog.configuredModel : catalog.configuredModel;
+      const boundModel = home.currentModel !== undefined ? (home.currentModel || "") : (home.current?.model || "");
+      const fallback = session ? boundModel || home.defaults.model || catalog.configuredModel : catalog.configuredModel;
       if (selection.effort && !efforts(input.value || fallback).includes(selection.effort)) patch.effort = "";
     }
-    const threadId = home.current?.threadId ?? null;
+    const threadId = home.currentThreadId ?? home.current?.threadId ?? null;
     const since = generation;
     saving = true;
     draw();

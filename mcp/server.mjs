@@ -33,7 +33,14 @@ const tools = [
     inputSchema: patchField({ ticket: textField, passive: { type: "boolean" } }),
     _meta: { ui: { visibility: ["app"] } },
   },
-  appTool("read_panel", "读取已授权的监管会话。", { threadId: textField, etag: textField }),
+  appTool("read_panel", "读取已授权的监管会话。", {
+    threadId: { type: ["string", "null"] },
+    etag: textField,
+    query: textField,
+    limit: { type: "number" },
+    offset: { type: "number" },
+    pageToken: textField,
+  }),
   appTool("read_usage", "统计已授权的监管会话用量。"),
   appTool("read_settings", "读取插件默认设置。"),
   appTool("model_catalog", "读取本机 Codex 模型与支持的思考强度。"),
@@ -110,17 +117,74 @@ export async function handle(method, params = {}) {
         const { ticket, threadId, etag, patch } = args;
         let state;
         if (tool.name === "read_panel" || tool.name === "read_usage") {
-          const scope = await panelRequest("scope", ticket, {});
-          const options = { rootIds: scope.threadIds, liveStatusOverride: scope.liveStatus };
-          if (tool.name === "read_usage") {
-            state = await readUsage(await buildPanelState({}, { ...options, usagePaths: true }));
-          } else {
-            state = await buildPanelState({ threadId: threadId ?? scope.threadId, etag }, { ...options, home: scope });
+          if (args.limit !== undefined && (!Number.isSafeInteger(args.limit) || args.limit < 1 || args.limit > 100)) {
+            throw new Error("面板分页参数无效。");
           }
-          if (scope.threadIds.length) {
-            // Ownership can change while the panel is reading the logs.
-            const latest = new Set((await panelRequest("scope", ticket, {})).threadIds);
-            if (scope.threadIds.some(id => !latest.has(id))) throw new Error("监管会话归属已变更，请重新连接面板。");
+          if (args.offset !== undefined && (!Number.isSafeInteger(args.offset) || args.offset < 0)) {
+            throw new Error("面板偏移参数无效。");
+          }
+          const scopeSig = sc => JSON.stringify([
+            sc.catalogRevision,
+            sc.currentThreadId ?? null,
+            sc.currentModel ?? null,
+            sc.currentEffort ?? null,
+            sc.selection ?? null,
+            sc.defaults ?? null,
+          ]);
+          let scope = await panelRequest("scope", ticket, {});
+          const globalRead = scope.globalReadSupported === true && Number.isInteger(scope.catalogRevision);
+          if (!globalRead) {
+            const options = { rootIds: scope.threadIds, liveStatusOverride: scope.liveStatus };
+            if (tool.name === "read_usage") {
+              state = await readUsage(await buildPanelState({}, { ...options, usagePaths: true }));
+            } else {
+              const reqTid = args.threadId === undefined ? scope.threadId : args.threadId;
+              state = await buildPanelState(
+                {
+                  threadId: reqTid,
+                  etag,
+                  query: args.query,
+                  limit: args.limit,
+                  offset: args.offset,
+                  pageToken: args.pageToken,
+                },
+                { ...options, home: scope }
+              );
+            }
+            if (scope.threadIds.length) {
+              // Ownership can change while the panel is reading the logs.
+              const latest = new Set((await panelRequest("scope", ticket, {})).threadIds);
+              if (scope.threadIds.some(id => !latest.has(id))) throw new Error("监管会话归属已变更，请重新连接面板。");
+            }
+          } else {
+            for (let attempt = 0; attempt < 2; attempt++) {
+              const options = { liveStatusOverride: scope.liveStatus };
+              if (tool.name === "read_usage") {
+                state = await readUsage(await buildPanelState({}, { ...options, usagePaths: true }));
+              } else {
+                const reqTid = args.threadId === undefined ? scope.threadId : args.threadId;
+                state = await buildPanelState(
+                  {
+                    threadId: reqTid,
+                    etag: attempt === 0 ? etag : undefined,
+                    query: args.query,
+                    limit: args.limit,
+                    offset: args.offset,
+                    pageToken: args.pageToken,
+                  },
+                  { ...options, home: scope }
+                );
+              }
+              const latest = await panelRequest("scope", ticket, {});
+              const changed = tool.name === "read_usage"
+                ? latest.catalogRevision !== scope.catalogRevision
+                : scopeSig(latest) !== scopeSig(scope);
+              if (!changed) break;
+              if (attempt === 1) {
+                return { ...textResult("面板状态正在更新，请稍候重试。"), isError: true, _meta: { code: "PANEL_RETRYABLE" } };
+              }
+              scope = latest;
+            }
           }
         }
         if (tool.name === "model_catalog") state = await panelRequest("models", ticket, {});
@@ -132,7 +196,11 @@ export async function handle(method, params = {}) {
         if (tool.name === "save_session") state = await panelRequest("session-settings", ticket, { threadId, patch });
         return { content: [], structuredContent: state };
       } catch (error) {
-        return { ...textResult(error.message), isError: true };
+        return {
+          ...textResult(error.message),
+          isError: true,
+          ...(error?.code === "PANEL_RETRYABLE" ? { _meta: { code: "PANEL_RETRYABLE" } } : {}),
+        };
       }
     }
   }

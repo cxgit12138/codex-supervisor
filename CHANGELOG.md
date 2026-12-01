@@ -4,9 +4,9 @@ All notable changes to **Codex Supervisor** are documented in this file.
 
 ## [1.5.0]
 
-- The MCP Apps side pane opens the delegated thread after authorization. It keeps the three-level session tree and read-only subagent timelines from 1.4.2.
-- The home page shows the current conversation and up to five other owned sessions. Users can choose the model and reasoning effort for the next turn and set global defaults. Opening Codex Desktop is opt-in.
-- The usage view shows supervised Token totals, weighted cache hits, and a daily heatmap.
+- The MCP Apps side pane opens the delegated thread after authorization. It keeps the three-level session tree (with paged navigation & full-index search), read-only subagent timelines, and v1.4.2 color palette.
+- Conversation binding, next-turn model/effort selection, and notification routing stay strictly isolated per Antigravity conversation, while the Home recent list, Session Tree drawer, and yearly usage heatmap show all locally supervised sessions (including pre-1.5.0 legacy logs). Opening Codex Desktop is opt-in.
+- The usage view shows supervised Token totals across all recorded local supervised logs, weighted cache hits, and a daily heatmap.
 - The panel links to stable releases and lets users ignore a version. Stable Git tags produce a plugin ZIP and SHA-256 checksum.
 
 ## [1.4.2] - 2026-11-28

@@ -113,7 +113,7 @@ test("an old response cannot render after a view reset", async () => {
   await new Promise(setImmediate);
   assert.equal(document.getElementById("usage-periods").textContent, "");
   assert.equal(pending[0].signal.aborted, true);
-  assert.equal(pending[1].args.threadId, undefined);
+  assert.equal(pending[1].args.threadId, null);
   assert.equal(pending[1].args.etag, undefined);
   pending[0].resolve({ activeThreadId: "old-thread", home: {} });
   pending[1].resolve({ activeThreadId: "new-thread", home: {} });
@@ -133,9 +133,10 @@ test("an old response cannot render after a view reset", async () => {
 test("a tool result can open the panel and changing conversations clears the grant", async () => {
   let app;
   const resets = [];
+  const errors = [];
   const context = vm.createContext({
     document: { documentElement: { dataset: {} } }, matchMedia: () => ({ matches: false }),
-    startPanel: () => ({ reset: ticket => resets.push(ticket) }),
+    startPanel: () => ({ reset: ticket => resets.push(ticket), showError: msg => errors.push(msg) }),
     SupervisorSDK: { App: class {
       constructor() { app = this; }
       connect() { return Promise.resolve(); }
@@ -143,21 +144,17 @@ test("a tool result can open the panel and changing conversations clears the gra
     } },
   });
   vm.runInContext(fs.readFileSync(path.join(root, "mcp/transport.js"), "utf8"), context);
-  app.ontoolinput({ arguments: {} });
-  app.ontoolresult({ content: [], _meta: { ticket: "first-ticket" } });
+  app.ontoolinput({ arguments: { ticket: "unverified-input" } });
   await Promise.resolve();
+  assert.equal(resets.at(-1), undefined);
+  app.ontoolresult({ content: [], _meta: { ticket: "first-ticket" } });
   assert.equal(resets.at(-1), "first-ticket");
   app.ontoolinput({ arguments: {} });
   app.ontoolresult({ content: [] });
   assert.equal(resets.at(-1), undefined);
-  app.ontoolresult({ isError: true, _meta: { ticket: "invalid" } });
-  assert.equal(resets.at(-1), undefined);
-  app.ontoolinput({ arguments: { ticket: "a-ticket" } });
-  const afterInput = resets.length;
+  app.ontoolresult({ isError: true, content: [{ type: "text", text: "invalid ticket" }], _meta: { ticket: "invalid" } });
+  assert.equal(errors.at(-1), "invalid ticket");
   app.ontoolresult({ content: [], _meta: { ticket: "a-ticket" } });
-  assert.equal(resets.length, afterInput);
-  app.ontoolinput({ arguments: { ticket: "a-ticket" } });
-  assert.equal(resets.length, afterInput + 1);
   assert.equal(resets.at(-1), "a-ticket");
   app.onhostcontextchanged({ theme: "dark" });
   assert.equal(resets.at(-1), "a-ticket");
@@ -270,7 +267,8 @@ test("cold panels restore owned messages and history without loading Codex threa
   assert.equal(opened.threadId, current.threadId);
   const panel = (await paneTool("a", "read_panel", opened)).structuredContent;
   assert.equal(panel.home.current.threadId, current.threadId);
-  assert.deepEqual(panel.home.recent.map(thread => thread.threadId), [old.threadId]);
+  assert.equal(panel.home.currentThreadId, current.threadId);
+  assert.deepEqual(new Set(panel.home.recent.map(thread => thread.threadId)), new Set([old.threadId, other.threadId]));
   assert.ok(panel.active.messages.some(message => message.text.includes("用量已记录")));
   assert.equal(panel.active.meta.model, "gpt-6.2-sol");
   assert.equal(panel.active.meta.effort, "high");
@@ -280,7 +278,8 @@ test("cold panels restore owned messages and history without loading Codex threa
   const child = (await paneTool("a", "read_panel", { ticket: opened.ticket, threadId: childId })).structuredContent;
   assert.ok(child.active.messages.some(message => message.text === "Child timeline for " + old.threadId));
   assert.equal((await paneTool("b", "read_panel", opened)).isError, true);
-  assert.equal((await paneTool("a", "read_panel", { ticket: opened.ticket, threadId: other.threadId })).isError, true);
+  assert.equal((await paneTool("a", "read_panel", { ticket: opened.ticket, threadId: other.threadId })).structuredContent.activeThreadId, other.threadId);
+  assert.equal((await paneTool("a", "save_session", { ticket: opened.ticket, threadId: other.threadId, patch: { effort: "low" } })).isError, true);
   const choice = await paneTool("a", "save_session", { ...opened, patch: { effort: "max" } });
   assert.equal(choice.structuredContent.selection.effort, "max");
   assert.throws(() => cli("a", "send", current.threadId, "--prompt", "read-only history"), /not managed/);
@@ -308,23 +307,29 @@ test("cold panels restore owned messages and history without loading Codex threa
     return fetchBeforeClaim(url, options);
   };
   try {
-    assert.equal((await paneTool("a", "read_panel", opened)).isError, true);
+    const rebuilt = (await paneTool("a", "read_panel", opened)).structuredContent;
+    assert.equal(rebuilt.home.current, null);
+    assert.equal(rebuilt.home.currentThreadId, null);
+    assert.deepEqual(rebuilt.home.selection, {});
   } finally {
     globalThis.fetch = fetchBeforeClaim;
   }
-  assert.equal(scopes, 2);
+  assert.equal(scopes, 3);
+  assert.equal((await paneTool("a", "read_panel", { ticket: anchored })).isError, true);
   assert.equal((await paneTool("b", "connect_panel")).structuredContent.threadId, current.threadId);
   cli("b", "resume", other.threadId);
   await restart();
   const previous = (await paneTool("a", "connect_panel")).structuredContent;
   assert.equal(previous.threadId, null);
   const previousPanel = (await paneTool("a", "read_panel", { ticket: previous.ticket })).structuredContent;
-  assert.deepEqual(previousPanel.home.recent.map(thread => thread.threadId), [old.threadId]);
-  assert.equal((await paneTool("a", "read_panel", { ticket: previous.ticket, threadId: current.threadId })).isError, true);
+  assert.equal(previousPanel.activeThreadId, null);
+  assert.equal(previousPanel.home.current, null);
+  assert.deepEqual(new Set(previousPanel.home.recent.map(thread => thread.threadId)), new Set([old.threadId, current.threadId, other.threadId]));
+  assert.equal((await paneTool("a", "read_panel", { ticket: previous.ticket, threadId: current.threadId })).structuredContent.activeThreadId, current.threadId);
   const newOwner = (await paneTool("b", "connect_panel")).structuredContent;
   const newPanel = (await paneTool("b", "read_panel", newOwner)).structuredContent;
   assert.equal(newPanel.home.current.threadId, other.threadId);
-  assert.deepEqual(newPanel.home.recent.map(thread => thread.threadId), [current.threadId]);
+  assert.deepEqual(new Set(newPanel.home.recent.map(thread => thread.threadId)), new Set([current.threadId, old.threadId]));
 }));
 
 test("a resume without source cannot hide previously verified history", () => withBridge(async (cli, restart) => {
@@ -361,10 +366,14 @@ test("legacy logs need confirmed ownership and empty logs leave other history re
   const opened = (await paneTool("handoff", "connect_panel")).structuredContent;
   assert.equal(opened.threadId, null);
   const panel = (await paneTool("handoff", "read_panel", { ticket: opened.ticket })).structuredContent;
-  assert.deepEqual(panel.home.recent.map(thread => thread.threadId), [older.threadId]);
+  assert.equal(panel.activeThreadId, null);
+  assert.equal(panel.home.current, null);
+  assert.ok(panel.home.recent.some(thread => thread.threadId === older.threadId));
+  assert.ok(panel.home.recent.some(thread => thread.threadId === legacy.threadId));
+  assert.ok(!panel.home.recent.some(thread => thread.threadId === current.threadId));
 }));
 
-test("the MCP panel and scoped Bridge endpoint reject cross-conversation access", () => withBridge(async cli => {
+test("the MCP panel enforces strict ticket and write isolation while allowing local read-only browsing", () => withBridge(async cli => {
   const first = cli("a", "start", "--name", "Conversation A");
   const second = cli("b", "start", "--name", "Conversation B");
   const ownFork = cli("a", "fork", first.threadId);
@@ -372,13 +381,15 @@ test("the MCP panel and scoped Bridge endpoint reject cross-conversation access"
   const other = cli("b", "panel", second.threadId).ticket;
   const manual = (await paneTool("a", "connect_panel")).structuredContent;
   assert.equal(manual.threadId, ownFork.threadId);
+  // Explicit connect_panel({ ticket }) strictly rejects forged or foreign tickets (never silently re-issues)
   const oldBridgeTicket = other.split(".")[0] + "." + "A".repeat(43);
-  const restored = (await paneTool("b", "connect_panel", { ticket: oldBridgeTicket })).structuredContent;
-  assert.equal(restored.threadId, second.threadId);
+  assert.equal((await paneTool("b", "connect_panel", { ticket: oldBridgeTicket })).isError, true);
   assert.equal((await paneTool("b", "read_panel", { ticket: manual.ticket })).isError, true);
-  const switched = (await paneTool("b", "connect_panel", { ticket })).structuredContent;
+  assert.equal((await paneTool("b", "connect_panel", { ticket })).isError, true);
+  const switched = (await paneTool("b", "connect_panel")).structuredContent;
   assert.equal(switched.threadId, second.threadId);
-  assert.equal((await paneTool("b", "read_panel", { ticket: switched.ticket, threadId: first.threadId })).isError, true);
+  assert.equal((await paneTool("b", "read_panel", { ticket: switched.ticket, threadId: first.threadId })).structuredContent.activeThreadId, first.threadId);
+  assert.equal((await paneTool("b", "save_session", { ticket: switched.ticket, threadId: first.threadId, patch: { model: "denied" } })).isError, true);
   const targeted = (await paneTool("a", "connect_panel", { ticket })).structuredContent;
   assert.deepEqual(targeted, { ticket, threadId: first.threadId });
   assert.equal((await paneTool("b", "open_thread", { ticket })).isError, true);
@@ -392,16 +403,31 @@ test("the MCP panel and scoped Bridge endpoint reject cross-conversation access"
   assert.equal(rejected._meta, undefined);
   const scope = (await tool("read_panel", { ticket })).structuredContent;
   assert.equal(scope.activeThreadId, first.threadId);
-  assert.deepEqual(new Set(scope.sessions.map(thread => thread.threadId)), new Set([first.threadId, ownFork.threadId]));
+  assert.deepEqual(new Set(scope.sessions.map(thread => thread.threadId)), new Set([first.threadId, ownFork.threadId, second.threadId]));
   assert.equal((await tool("read_panel", { ticket, threadId: ownFork.threadId })).structuredContent.activeThreadId, ownFork.threadId);
-  assert.equal((await tool("read_panel", { ticket, threadId: second.threadId })).isError, true);
-  assert.equal((await tool("read_panel", { ticket: other, threadId: first.threadId })).isError, true);
+  assert.equal((await tool("read_panel", { ticket, threadId: second.threadId })).structuredContent.activeThreadId, second.threadId);
+  assert.equal((await tool("read_panel", { ticket: other, threadId: first.threadId })).structuredContent.activeThreadId, first.threadId);
   const { port } = JSON.parse(fs.readFileSync(path.join(stateDir, "daemon.json")));
   const response = await fetch("http://127.0.0.1:" + port + "/panel/scope", {
     method: "POST", headers: { Authorization: "Panel " + ticket, "Content-Type": "application/json" },
     body: JSON.stringify({ threadId: second.threadId }),
   });
   assert.equal(response.status, 403);
+  // Whitelist summary check: /panel/scope must NOT leak ownerConversationId, ownerGen, unackedNotificationsCount, logPath, or raw pendingRequests
+  const scopeRaw = await fetch("http://127.0.0.1:" + port + "/panel/scope", {
+    method: "POST", headers: { Authorization: "Panel " + ticket, "Content-Type": "application/json" },
+    body: JSON.stringify({}),
+  }).then(r => r.json());
+  assert.equal(scopeRaw.globalReadSupported, true);
+  assert.equal(Number.isInteger(scopeRaw.catalogRevision), true);
+  assert.equal(scopeRaw.liveStatus.pendingRequests, undefined);
+  assert.equal(typeof scopeRaw.liveStatus.pendingRequestCounts, "object");
+  for (const t of scopeRaw.liveStatus.threads) {
+    assert.equal(Object.hasOwn(t, "ownerConversationId"), false);
+    assert.equal(Object.hasOwn(t, "ownerGen"), false);
+    assert.equal(Object.hasOwn(t, "unackedNotificationsCount"), false);
+    assert.equal(Object.hasOwn(t, "logPath"), false);
+  }
   const unrestricted = await fetch("http://127.0.0.1:" + port + "/status", {
     headers: { Authorization: "Panel " + ticket },
   });
@@ -414,14 +440,14 @@ test("the MCP panel and scoped Bridge endpoint reject cross-conversation access"
   assert.equal(readChild.active.meta.rootParentThreadId, ownFork.threadId);
   assert.ok(readChild.active.messages.some(message => message.text === "Child timeline for " + ownFork.threadId));
   assert.equal((await tool("save_session", { ticket, threadId: ownChild, patch: { model: "denied" } })).isError, true);
-  assert.equal((await tool("read_panel", { ticket, threadId: second.threadId + "-child" })).isError, true);
+  assert.equal((await tool("read_panel", { ticket, threadId: second.threadId + "-child" })).structuredContent.activeThreadId, second.threadId + "-child");
   const historicalId = "historical-child";
   fs.writeFileSync(path.join(stateDir, "logs", historicalId + ".jsonl"), JSON.stringify({
     kind: "thread_meta", classification: "subagent", isSubagent: true,
     parentThreadId: first.threadId, rootParentThreadId: first.threadId,
   }) + "\n");
   assert.equal((await tool("read_panel", { ticket, threadId: historicalId })).structuredContent.activeThreadId, historicalId);
-  assert.equal((await tool("read_panel", { ticket: other, threadId: historicalId })).isError, true);
+  // Live Bridge verified root beats stale SQLite subagent_spawn conflict
   const { DatabaseSync } = await import("node:sqlite");
   fs.mkdirSync(process.env.CODEX_HOME, { recursive: true });
   const db = new DatabaseSync(path.join(process.env.CODEX_HOME, "state_5.sqlite"));
@@ -430,7 +456,9 @@ test("the MCP panel and scoped Bridge endpoint reject cross-conversation access"
     subAgent: { thread_spawn: { parent_thread_id: first.threadId } },
   }));
   db.close();
-  assert.equal((await tool("read_panel", { ticket, threadId: second.threadId })).isError, true);
+  const afterConflict = (await tool("read_panel", { ticket, threadId: second.threadId })).structuredContent;
+  assert.equal(afterConflict.activeThreadId, second.threadId);
+  assert.equal(afterConflict.active.meta.isSubagent, false);
   const { token } = JSON.parse(fs.readFileSync(path.join(stateDir, "daemon.json")));
   const childControl = await fetch("http://127.0.0.1:" + port + "/send", {
     method: "POST", headers: { Authorization: "Bearer " + token, "Content-Type": "application/json" },
@@ -518,11 +546,11 @@ test("pending session choices and global defaults apply to a new thread, and hom
   assert.deepEqual(started.home.selection, {});
   assert.equal((await tool("save_session", { ticket, threadId: null, patch: { effort: "low" } })).isError, true);
 
-  const history = Array.from({ length: 6 }, () => cli("a", "fork", first.threadId).threadId);
+  const history = Array.from({ length: 9 }, () => cli("a", "fork", first.threadId).threadId);
   const latest = await result("read_panel", { ticket, threadId: first.threadId });
   assert.equal(latest.activeThreadId, first.threadId);
   assert.equal(latest.home.current.threadId, history.at(-1));
-  assert.equal(latest.home.recent.length, 5);
+  assert.equal(latest.home.recent.length, 8);
   assert.ok(!latest.home.recent.some(thread => thread.threadId === latest.home.current.threadId));
   const third = cli("b", "start");
   cli("a", "resume", third.threadId, "--claim");
@@ -761,9 +789,9 @@ test("the MCP usage tool includes live and completed snapshots once and only for
     }) + "\n");
   }
   const stats = await result("read_usage", { ticket });
-  assert.equal(stats.periods[0].totalTokens, 2_750_120);
+  assert.equal(stats.periods[0].totalTokens, 5_500_240);
   assert.equal(stats.periods[0].hitRate, 0.65);
-  assert.equal(stats.periods[0].reasoningOutputTokens, 150_005);
+  assert.equal(stats.periods[0].reasoningOutputTokens, 300_010);
   const types = fs.readFileSync(record.logPath, "utf8").split("\n").filter(Boolean).map(line => JSON.parse(line).kind);
   assert.equal(types.filter(type => type === "token_usage").length, 2);
   assert.ok(types.includes("event:turn_completed"));
@@ -900,4 +928,666 @@ test("passive connect_panel does not respawn a stopped bridge daemon", async () 
   });
   assert.equal(res.isError, true);
   assert.equal(fs.existsSync(daemonJson), false);
+});
+
+test("V7: persisted exclusions block log-less negative ancestors, offline unattached_subagent, and provisional roots from usage/tree", async () => {
+  const { buildPanelState, resetCachesForTest } = await import("../mcp/panel/main.mjs");
+  const isoDir = fs.mkdtempSync(path.join(temp, "v7-excl-"));
+  const logsDir = path.join(isoDir, "logs");
+  fs.mkdirSync(logsDir, { recursive: true });
+  const prevStateDir = process.env.CODEX_BRIDGE_STATE_DIR;
+  const prevCodexHome = process.env.CODEX_HOME;
+  process.env.CODEX_BRIDGE_STATE_DIR = isoDir;
+  process.env.CODEX_HOME = path.join(isoDir, "codex-home");
+  fs.mkdirSync(process.env.CODEX_HOME, { recursive: true });
+  resetCachesForTest();
+  try {
+    const todayIso = new Date().toISOString();
+    // 1. Valid v1.4.2 legacy root with event:turn_completed usage snapshot (no thread-owners)
+    fs.writeFileSync(path.join(logsDir, "legacy-v142-ok.jsonl"), [
+      { ts: todayIso, kind: "thread_meta", action: "start", name: "Legacy 1.4.2 Root", model: "gpt-6.2-sol", cwd: root },
+      { ts: todayIso, kind: "event:turn_completed", turnId: "t1", data: { lastMessage: "done", tokenUsage: { tokenUsage: { total: { inputTokens: 100, cachedInputTokens: 50, outputTokens: 20, reasoningOutputTokens: 5, totalTokens: 120 }, last: { inputTokens: 100, cachedInputTokens: 50, outputTokens: 20, reasoningOutputTokens: 5, totalTokens: 120 } } } } },
+    ].map(r => JSON.stringify(r)).join("\n") + "\n");
+    // 2. v1.4.2 failed-turn legacy log without tokenUsage snapshot
+    fs.writeFileSync(path.join(logsDir, "legacy-v142-fail.jsonl"), [
+      { ts: todayIso, kind: "thread_meta", action: "start", name: "Legacy Failed Turn", model: "gpt-6.2-sol", cwd: root },
+      { ts: todayIso, kind: "event:turn_error", turnId: "t-err", data: { error: "upstream failed" } },
+    ].map(r => JSON.stringify(r)).join("\n") + "\n");
+    // 3. Log-less excluded parent ("ghost-ignored-parent") persisted in excluded-threads.json, with a descendant log carrying stale rootParentThreadId
+    fs.writeFileSync(path.join(isoDir, "excluded-threads.json"), JSON.stringify({
+      "ghost-ignored-parent": { kind: "ignored", ts: todayIso },
+    }));
+    fs.writeFileSync(path.join(logsDir, "descendant-of-ghost.jsonl"), [
+      { ts: todayIso, kind: "thread_meta", action: "subagent_spawn", classification: "subagent", isSubagent: true, parentThreadId: "ghost-ignored-parent", rootParentThreadId: "legacy-v142-ok", name: "Descendant of ghost" },
+      { ts: todayIso, kind: "token_usage", turnId: "t-ghost", tokenUsage: { total: { inputTokens: 500, outputTokens: 100, totalTokens: 600 }, last: { inputTokens: 500, outputTokens: 100, totalTokens: 600 } } },
+    ].map(r => JSON.stringify(r)).join("\n") + "\n");
+    // 4. Offline unattached_subagent revocation log must NOT resurrect via stale parentThreadId
+    fs.writeFileSync(path.join(logsDir, "revoked-unattached.jsonl"), [
+      { ts: todayIso, kind: "thread_meta", action: "subagent_spawn", classification: "subagent", isSubagent: true, parentThreadId: "legacy-v142-ok", rootParentThreadId: "legacy-v142-ok", name: "Revoked sub" },
+      { ts: todayIso, kind: "thread_meta", action: "revoke_provisional_root", classification: "unattached_subagent", isSubagent: true, parentThreadId: "legacy-v142-ok" },
+    ].map(r => JSON.stringify(r)).join("\n") + "\n");
+    // 5. Offline provisional_root log must NOT be upgraded by stale SQLite top_level
+    fs.writeFileSync(path.join(logsDir, "offline-provisional.jsonl"), [
+      { ts: todayIso, kind: "thread_meta", action: "resume", classification: "provisional_root", sourceVerified: false, name: "Offline Prov" },
+    ].map(r => JSON.stringify(r)).join("\n") + "\n");
+    // 6. Live provisional root (sourceVerified: false) can display standalone, MUST NOT enter usagePaths
+    fs.writeFileSync(path.join(logsDir, "live-provisional.jsonl"), [
+      { ts: todayIso, kind: "thread_meta", action: "resume", classification: "provisional_root", sourceVerified: false, name: "Live Prov" },
+      { ts: todayIso, kind: "token_usage", turnId: "t-prov", tokenUsage: { total: { inputTokens: 900, outputTokens: 100, totalTokens: 1000 }, last: { inputTokens: 900, outputTokens: 100, totalTokens: 1000 } } },
+    ].map(r => JSON.stringify(r)).join("\n") + "\n");
+
+    const { DatabaseSync } = await import("node:sqlite");
+    const db = new DatabaseSync(path.join(process.env.CODEX_HOME, "state_5.sqlite"));
+    db.exec("CREATE TABLE threads (id TEXT PRIMARY KEY, source TEXT);");
+    db.prepare("INSERT INTO threads VALUES (?, ?)").run("offline-provisional", JSON.stringify("cli"));
+    db.close();
+
+    const liveStatus = {
+      threads: [{ threadId: "live-provisional", isSubagent: false, sourceVerified: false, status: "idle", updatedAt: todayIso }],
+      classifications: {
+        "ghost-ignored-parent": { kind: "ignored", sourceVerified: true },
+        "live-provisional": { kind: "managed_root", sourceVerified: false },
+      },
+      pendingRequestCounts: {},
+    };
+    const st = await buildPanelState({ threadId: null }, { liveStatusOverride: liveStatus, home: { currentThreadId: null, selection: {}, defaults: {} } });
+    const ids = new Set(st.sessions.map(s => s.threadId));
+    assert.equal(st.activeThreadId, null);
+    assert.ok(ids.has("legacy-v142-ok"));
+    assert.ok(ids.has("legacy-v142-fail"));
+    assert.ok(ids.has("live-provisional"));
+    assert.equal(ids.has("descendant-of-ghost"), false);
+    assert.equal(ids.has("revoked-unattached"), false);
+    assert.equal(ids.has("offline-provisional"), false);
+
+    // Offline cold read (no liveStatusOverride) still respects excluded-threads.json
+    const cold = await buildPanelState({ threadId: null }, { home: { currentThreadId: null, selection: {}, defaults: {} } });
+    const coldIds = new Set(cold.sessions.map(s => s.threadId));
+    assert.equal(coldIds.has("descendant-of-ghost"), false);
+    assert.equal(coldIds.has("revoked-unattached"), false);
+    assert.equal(coldIds.has("offline-provisional"), false);
+
+    // Usage excludes live provisional root, ghost descendant, and revoked subagent; recovers v1.4.2 completed snapshot cleanly
+    const usageFiles = await buildPanelState({}, { liveStatusOverride: liveStatus, usagePaths: true });
+    assert.ok(usageFiles.some(f => f.endsWith("legacy-v142-ok.jsonl")));
+    assert.ok(!usageFiles.some(f => f.endsWith("live-provisional.jsonl")));
+    assert.ok(!usageFiles.some(f => f.endsWith("descendant-of-ghost.jsonl")));
+    assert.ok(!usageFiles.some(f => f.endsWith("revoked-unattached.jsonl")));
+    const usage = await readUsage(usageFiles);
+    assert.equal(usage.periods[0].totalTokens, 120);
+  } finally {
+    process.env.CODEX_BRIDGE_STATE_DIR = prevStateDir;
+    process.env.CODEX_HOME = prevCodexHome;
+    resetCachesForTest();
+  }
+});
+
+test("V7: snapshot offset pagination reaches root #2001, survives deletion/reordering, and resets on expired token", async () => {
+  const { buildPanelState, resetCachesForTest } = await import("../mcp/panel/main.mjs");
+  const isoDir = fs.mkdtempSync(path.join(temp, "v7-page-"));
+  const logsDir = path.join(isoDir, "logs");
+  fs.mkdirSync(logsDir, { recursive: true });
+  const prevStateDir = process.env.CODEX_BRIDGE_STATE_DIR;
+  const prevCodexHome = process.env.CODEX_HOME;
+  process.env.CODEX_BRIDGE_STATE_DIR = isoDir;
+  process.env.CODEX_HOME = path.join(isoDir, "codex-home");
+  resetCachesForTest();
+  try {
+    // Use liveStatusOverride with 2,005 synthetic roots + 1 subagent on root-2001 (fast in-memory!)
+    const baseMs = Date.parse("2026-12-01T00:00:00.000Z");
+    const threads = [];
+    for (let i = 1; i <= 2005; i++) {
+      const id = "r-" + String(i).padStart(4, "0");
+      threads.push({
+        threadId: id, isSubagent: false, status: "idle", name: "Session " + id,
+        updatedAt: new Date(baseMs - i * 1000).toISOString(),
+      });
+    }
+    threads.push({
+      threadId: "sub-2001", isSubagent: true, parentThreadId: "r-2001", rootParentThreadId: "r-2001",
+      agentPath: "/root/audit_2001", status: "idle", updatedAt: new Date(baseMs - 2001 * 1000).toISOString(),
+    });
+    const liveStatus = { threads, classifications: {}, pendingRequestCounts: {} };
+    const homeOpt = { currentThreadId: null, selection: {}, defaults: {} };
+
+    // Page 1 (limit 100)
+    const p1 = await buildPanelState({ threadId: null, limit: 100, offset: 0 }, { liveStatusOverride: liveStatus, home: homeOpt });
+    assert.equal(p1.totalRoots, 2005);
+    assert.equal(p1.hasPrevRoots, false);
+    assert.equal(p1.hasMoreRoots, true);
+    assert.equal(p1.currentPage, 1);
+    assert.equal(p1.totalPages, 21);
+    assert.equal(p1.sessions.filter(s => !s.isSubagent).length, 100);
+
+    // Between page 1 and page 2: delete r-0001 (already viewed) AND make r-0101 active (would move to index 0 on live re-sort!)
+    const mutatedThreads = threads
+      .filter(t => t.threadId !== "r-0001")
+      .map(t => t.threadId === "r-0101" ? { ...t, status: "running" } : t);
+    const liveMutated = { threads: mutatedThreads, classifications: {}, pendingRequestCounts: {} };
+    const p2 = await buildPanelState({ threadId: null, limit: 100, offset: p1.nextOffset, pageToken: p1.pageToken }, { liveStatusOverride: liveMutated, home: homeOpt });
+    const p2RootIds = p2.sessions.filter(s => !s.isSubagent).map(s => s.threadId);
+    assert.equal(p2RootIds[0], "r-0101", "must not skip r-0101 even after r-0001 deletion and r-0101 activation");
+    assert.ok(!p2RootIds.includes("r-0100"), "must not duplicate page-1 row r-0100");
+    assert.equal(p2.totalRoots, 2004);
+
+    // Jump straight to offset 2000 with same valid token -> opens root #2001 and its subagent
+    const pLast = await buildPanelState({ threadId: "sub-2001", limit: 100, offset: 2000, pageToken: p1.pageToken }, { liveStatusOverride: liveStatus, home: homeOpt });
+    assert.equal(pLast.activeThreadId, "sub-2001");
+    assert.ok(pLast.sessions.some(s => s.threadId === "r-2001"));
+    assert.ok(pLast.sessions.some(s => s.threadId === "sub-2001"));
+    assert.equal(pLast.hasMoreRoots, false);
+
+    // Expired/unknown pageToken on non-first page resets cleanly to page 1
+    const resetPage = await buildPanelState({ threadId: null, limit: 100, offset: 100, pageToken: "expired-token" }, { liveStatusOverride: liveStatus, home: homeOpt });
+    assert.equal(resetPage.pageReset, true);
+    assert.equal(resetPage.offset, 0);
+    assert.equal(resetPage.currentPage, 1);
+
+    // Search by threadId finds r-2001 and sub-2001 across full index
+    const search = await buildPanelState({ threadId: null, query: "r-2001" }, { liveStatusOverride: liveStatus, home: homeOpt });
+    assert.equal(search.totalRoots, 1);
+    assert.ok(search.sessions.some(s => s.threadId === "r-2001"));
+    assert.ok(search.sessions.some(s => s.threadId === "sub-2001"));
+  } finally {
+    process.env.CODEX_BRIDGE_STATE_DIR = prevStateDir;
+    process.env.CODEX_HOME = prevCodexHome;
+    resetCachesForTest();
+  }
+});
+
+test("V7: mixed-version legacy Bridge fallback keeps single-conversation isolation, and PANEL_RETRYABLE preserves view state", async () => {
+  // 1. Verify view.js keeps current thread/page/query on PANEL_RETRYABLE instead of calling clear()
+  const elements = new Map();
+  const document = {
+    hidden: false, addEventListener() {},
+    getElementById(id) {
+      if (!elements.has(id)) elements.set(id, {});
+      return elements.get(id);
+    },
+  };
+  let retryDelay = 0;
+  let cleared = 0;
+  let readCount = 0;
+  const context = vm.createContext({
+    document, window: { addEventListener() {} }, AbortController,
+    chatRenderer: () => (state, reset) => { if (reset) cleared++; },
+    panelControls: () => ({ update() {}, loadModels() {}, reset() {} }),
+    setTimeout(fn, ms) { retryDelay = ms; return 1; }, clearTimeout() {},
+  });
+  vm.runInContext(fs.readFileSync(path.join(root, "mcp/panel/view.js"), "utf8"), context);
+  const panel = context.startPanel((name) => {
+    if (name === "connect_panel") return Promise.resolve({ ticket: "tok", threadId: "th-hist" });
+    readCount++;
+    if (readCount === 1) return Promise.resolve({ activeThreadId: "th-hist", sessions: [], home: { currentThreadId: null, defaults: {}, selection: {}, recent: [] }, etag: "e1" });
+    return Promise.reject(Object.assign(new Error("retrying"), { code: "PANEL_RETRYABLE" }));
+  });
+  panel.reset();
+  await new Promise(setImmediate);
+  await new Promise(setImmediate);
+  const clearedAfterInitial = cleared;
+  // Trigger next poll via visibilitychange -> hits PANEL_RETRYABLE
+  await panel.showError; // verify exported
+  document.hidden = false;
+  // Trigger refresh via back? No, invoke refresh via registered visibilitychange handler:
+  let visCb;
+  const doc2 = {
+    hidden: false,
+    addEventListener(ev, cb) { if (ev === "visibilitychange") visCb = cb; },
+    getElementById(id) {
+      if (!elements.has(id)) elements.set(id, {});
+      return elements.get(id);
+    },
+  };
+  let r2 = 0, cleared2 = 0, delay2 = 0;
+  const ctx2 = vm.createContext({
+    document: doc2, window: { addEventListener() {} }, AbortController,
+    chatRenderer: () => (state, reset) => { if (reset) cleared2++; },
+    panelControls: () => ({ update() {}, loadModels() {}, reset() {} }),
+    setTimeout(fn, ms) { delay2 = ms; return 1; }, clearTimeout() {},
+  });
+  vm.runInContext(fs.readFileSync(path.join(root, "mcp/panel/view.js"), "utf8"), ctx2);
+  const p2 = ctx2.startPanel((name) => {
+    if (name === "connect_panel") return Promise.resolve({ ticket: "tok", threadId: "th-hist" });
+    r2++;
+    if (r2 === 1) return Promise.resolve({ activeThreadId: "th-hist", sessions: [], home: { currentThreadId: null, defaults: {}, selection: {}, recent: [] }, etag: "e1" });
+    return Promise.reject(Object.assign(new Error("busy"), { code: "PANEL_RETRYABLE" }));
+  });
+  p2.reset();
+  await new Promise(setImmediate);
+  await new Promise(setImmediate);
+  const baseClears = cleared2;
+  visCb();
+  await new Promise(setImmediate);
+  assert.equal(cleared2, baseClears, "PANEL_RETRYABLE must not call clear()");
+  assert.equal(delay2, 1000, "PANEL_RETRYABLE schedules 1s retry");
+  assert.equal(doc2.getElementById("thread").hidden, false);
+});
+
+test("V7: defaults change mid-read triggers automatic rebuild and legacy Bridge fallback strips globalReadSupported", () => withBridge(async cli => {
+  const first = cli("a", "start", "--name", "Conv A");
+  const second = cli("b", "start", "--name", "Conv B");
+  const { ticket: tA } = (await paneTool("a", "connect_panel")).structuredContent;
+  const { ticket: tB } = (await paneTool("b", "connect_panel")).structuredContent;
+  // 1. Mid-read global defaults change forces rebuild with latest defaults
+  let scopeCalls = 0;
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (url, options) => {
+    if (String(url).endsWith("/panel/scope") && options.headers.Authorization === "Panel " + tB && ++scopeCalls === 2) {
+      await paneTool("a", "save_settings", { ticket: tA, patch: { model: "gpt-6.2-astra" } });
+    }
+    return origFetch(url, options);
+  };
+  try {
+    const res = (await paneTool("b", "read_panel", { ticket: tB, threadId: null })).structuredContent;
+    assert.equal(res.home.defaults.model, "gpt-6.2-astra");
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+  assert.equal(scopeCalls, 3);
+
+  // 2. Simulated legacy Bridge (no globalReadSupported / no catalogRevision) safely falls back to single-conversation isolation
+  globalThis.fetch = async (url, options) => {
+    const resp = await origFetch(url, options);
+    if (!String(url).endsWith("/panel/scope")) return resp;
+    const data = await resp.json();
+    delete data.globalReadSupported;
+    delete data.catalogRevision;
+    return Response.json(data, { status: resp.status });
+  };
+  try {
+    assert.equal((await paneTool("b", "read_panel", { ticket: tB, threadId: first.threadId })).isError, true);
+    assert.equal((await paneTool("b", "read_panel", { ticket: tB, threadId: second.threadId })).structuredContent.activeThreadId, second.threadId);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+}));
+
+test("V7 R2 regressions: real-Bridge exclusion->provisional->verify_root->restart, 42-root legacy fallback, pageToken ETag, usage retry, early error & controls", async () => {
+  // 1. Real-Bridge E2E: exclusion -> provisional observation stays hidden -> late thread/started verify_root clears exclusion -> survives restart
+  await withBridge(async (cli, restart) => {
+    const targetId = "cold-excl-verify";
+    // Step A: Resume fails with 409 when upstream reports internal_ignored -> daemon persists excluded-threads.json (log-less thread!)
+    await restart(undefined, { MOCK_PANEL_INTERNAL_RESUME: targetId });
+    assert.throws(() => cli("a", "resume", targetId), /Cannot resume subagent or internal/);
+    const exclPath = path.join(stateDir, "excluded-threads.json");
+    assert.equal(JSON.parse(fs.readFileSync(exclPath, "utf8"))[targetId]?.kind, "ignored");
+
+    // Step B: Restart with sourceless resume -> provisional root (sourceVerified: false) MUST stay hidden while in persistedExclusions
+    await restart(undefined, { MOCK_PANEL_SOURCELESS_RESUME: targetId, MOCK_PANEL_LATE_VERIFY_THREAD: targetId });
+    cli("a", "resume", targetId);
+    const { ticket: tProv } = (await paneTool("a", "connect_panel")).structuredContent;
+    const pProv = (await paneTool("a", "read_panel", { ticket: tProv, threadId: null })).structuredContent;
+    assert.equal(pProv.sessions.some(s => s.threadId === targetId), false, "provisional root must not override persistedExclusions");
+    assert.equal(JSON.parse(fs.readFileSync(exclPath, "utf8"))[targetId]?.kind, "ignored");
+
+    // Step C: Trigger deterministic late thread/started (source: "cli") -> verify_root clears persistedExclusions
+    cli("a", "models");
+    for (let attempt = 0; attempt < 40; attempt++) {
+      const excl = JSON.parse(fs.readFileSync(exclPath, "utf8"));
+      if (!excl[targetId]) break;
+      await delay(25);
+    }
+    assert.equal(JSON.parse(fs.readFileSync(exclPath, "utf8"))[targetId], undefined, "late verify_root must clear persisted exclusion");
+
+    // Step D: Restart again with zero new events -> thread stays visible and verified
+    await restart();
+    const { ticket: tFinal } = (await paneTool("a", "connect_panel")).structuredContent;
+    const pFinal = (await paneTool("a", "read_panel", { ticket: tFinal, threadId: targetId })).structuredContent;
+    assert.equal(pFinal.activeThreadId, targetId);
+  });
+
+  // 2. Legacy allowedRoots fallback with 42 roots: requesting #41 while #42 is bound must NOT evict #41
+  const { buildPanelState, resetCachesForTest } = await import("../mcp/panel/main.mjs");
+  const isoDir = fs.mkdtempSync(path.join(temp, "v7-r2-"));
+  fs.mkdirSync(path.join(isoDir, "logs"), { recursive: true });
+  const prevState = process.env.CODEX_BRIDGE_STATE_DIR;
+  const prevHome = process.env.CODEX_HOME;
+  process.env.CODEX_BRIDGE_STATE_DIR = isoDir;
+  process.env.CODEX_HOME = path.join(isoDir, "codex-home");
+  resetCachesForTest();
+  try {
+    const baseMs = Date.parse("2026-12-01T00:00:00.000Z");
+    const threads = [];
+    const rootIds = [];
+    for (let i = 1; i <= 42; i++) {
+      const id = "leg-" + String(i).padStart(2, "0");
+      rootIds.push(id);
+      threads.push({
+        threadId: id, isSubagent: false, status: "idle",
+        name: i === 1 ? "Blue" : ("Session " + id),
+        cwd: i === 1 ? path.join(isoDir, "Red") : isoDir,
+        updatedAt: new Date(baseMs - i * 1000).toISOString(),
+      });
+    }
+    const liveStatus = { threads, classifications: {}, pendingRequestCounts: {} };
+    const legSt = await buildPanelState(
+      { threadId: "leg-41" },
+      { rootIds, liveStatusOverride: liveStatus, home: { currentThreadId: "leg-42", selection: {}, defaults: {} } }
+    );
+    assert.equal(legSt.activeThreadId, "leg-41");
+    assert.ok(legSt.sessions.some(s => s.threadId === "leg-41"));
+
+    // 3. Per-field query matching (projectName "Red" + name "Blue" must NOT match cross-field "red blue")
+    const crossField = await buildPanelState({ threadId: null, query: "red blue" }, { liveStatusOverride: liveStatus, home: { currentThreadId: null, selection: {}, defaults: {} } });
+    assert.equal(crossField.totalRoots, 0);
+
+    // 4. Expired pageToken changes ETag (never returns unchanged:true with stale token) + currentPage stays 2 after page-1 deletion
+    const p1 = await buildPanelState({ threadId: null, limit: 2, offset: 0 }, { liveStatusOverride: liveStatus, home: { currentThreadId: null, selection: {}, defaults: {} }, nowMs: 1000 });
+    const p1Expired = await buildPanelState({ threadId: null, limit: 2, offset: 0, pageToken: p1.pageToken, etag: p1.etag }, { liveStatusOverride: liveStatus, home: { currentThreadId: null, selection: {}, defaults: {} }, nowMs: 1000 + 6 * 60 * 1000 });
+    assert.notEqual(p1Expired.unchanged, true);
+    assert.notEqual(p1Expired.pageToken, p1.pageToken);
+
+    const afterDel = { threads: threads.filter(t => t.threadId !== "leg-01"), classifications: {}, pendingRequestCounts: {} };
+    const p2 = await buildPanelState({ threadId: null, limit: 2, offset: p1Expired.nextOffset, pageToken: p1Expired.pageToken }, { liveStatusOverride: afterDel, home: { currentThreadId: null, selection: {}, defaults: {} }, nowMs: 1000 + 6 * 60 * 1000 + 10 });
+    assert.equal(p2.hasPrevRoots, true);
+    assert.equal(p2.currentPage, 2);
+  } finally {
+    process.env.CODEX_BRIDGE_STATE_DIR = prevState;
+    process.env.CODEX_HOME = prevHome;
+    resetCachesForTest();
+  }
+
+  // 5. Early ontoolresult error before app.connect() resolves must surface showError once ready
+  let earlyApp, resolveConnect;
+  const earlyErrors = [], earlyResets = [];
+  const earlyCtx = vm.createContext({
+    document: { documentElement: { dataset: {} } }, matchMedia: () => ({ matches: false }),
+    startPanel: () => ({ reset: t => earlyResets.push(t), showError: m => earlyErrors.push(m) }),
+    SupervisorSDK: { App: class {
+      constructor() { earlyApp = this; }
+      connect() { return new Promise(r => { resolveConnect = r; }); }
+      getHostContext() { return { conversationId: "a" }; }
+    } },
+  });
+  vm.runInContext(fs.readFileSync(path.join(root, "mcp/transport.js"), "utf8"), earlyCtx);
+  earlyApp.ontoolresult({ isError: true, content: [{ type: "text", text: "early open_thread error" }] });
+  resolveConnect();
+  await new Promise(setImmediate);
+  assert.deepEqual(earlyErrors, ["early open_thread error"]);
+  assert.deepEqual(earlyResets, []);
+
+  // 6. Usage page retries on PANEL_RETRYABLE after 1000ms
+  const uEls = new Map();
+  const uDoc = {
+    hidden: false, addEventListener() {},
+    getElementById(id) {
+      if (!uEls.has(id)) uEls.set(id, { textContent: "", hidden: false, replaceChildren() {} });
+      return uEls.get(id);
+    },
+  };
+  let usageCalls = 0, usageRetryCb = null, usageRetryMs = 0;
+  const uCtx = vm.createContext({
+    document: uDoc, window: { addEventListener() {} }, AbortController,
+    chatRenderer: () => () => {},
+    panelControls: () => ({ update() {}, loadModels() {}, reset() {} }),
+    renderUsage: () => { uEls.get("usage-status").textContent = "rendered"; },
+    setTimeout(fn, ms) { if (ms === 1000) { usageRetryCb = fn; usageRetryMs = ms; } return 1; },
+    clearTimeout() {},
+  });
+  vm.runInContext(fs.readFileSync(path.join(root, "mcp/panel/view.js"), "utf8"), uCtx);
+  const uPanel = uCtx.startPanel((name) => {
+    if (name === "connect_panel") return Promise.resolve({ ticket: "tok", threadId: null });
+    if (name === "read_panel") return Promise.resolve({ activeThreadId: null, sessions: [], home: { currentThreadId: null, defaults: {}, selection: {}, recent: [] }, etag: "u1" });
+    if (name === "read_usage") {
+      usageCalls++;
+      if (usageCalls === 1) return Promise.reject(Object.assign(new Error("busy"), { code: "PANEL_RETRYABLE" }));
+      return Promise.resolve({ today: "2026-12-01", start: "2025-12-02", periods: [{}, {}, {}, {}], days: {} });
+    }
+    return Promise.resolve({});
+  });
+  uPanel.reset();
+  await new Promise(setImmediate);
+  await new Promise(setImmediate);
+  uDoc.getElementById("usage-nav").onclick();
+  await new Promise(setImmediate);
+  assert.equal(usageCalls, 1);
+  assert.equal(usageRetryMs, 1000);
+  await usageRetryCb();
+  assert.equal(usageCalls, 2);
+  assert.equal(uDoc.getElementById("usage-data").hidden, false);
+});
+
+test("V7 R3 regressions: exclusion cap/SQLite-indirect cold start, legacy Bridge MCP pagination & selection fallback, and PANEL_RETRYABLE 409 propagation", async () => {
+  const { DatabaseSync } = await import("node:sqlite");
+
+  // 1a & 1b. Real-Bridge cold-start tests for persistedExclusions retention (>2000 referenced ancestors + SQLite indirect parent chain)
+  await withBridge(async (cli, restart) => {
+    const logsDir = path.join(stateDir, "logs");
+    const exclPath = path.join(stateDir, "excluded-threads.json");
+    const dbPath = path.join(stateDir, "r3-state.sqlite");
+    fs.mkdirSync(logsDir, { recursive: true });
+    const prevDbEnv = process.env.CODEX_STATE_DB;
+    process.env.CODEX_STATE_DB = dbPath;
+    try {
+
+    // Create SQLite DB with intermediate subagent node pointing to log-less negative ancestor
+    const db = new DatabaseSync(dbPath);
+    db.exec("CREATE TABLE threads (id TEXT PRIMARY KEY, cwd TEXT, model TEXT, source TEXT)");
+    db.prepare("INSERT INTO threads (id, cwd, model, source) VALUES (?, ?, ?, ?)").run(
+      "mid-sqlite-node",
+      root,
+      "gpt-5.4",
+      JSON.stringify({ subagent: { thread_spawn: { parent_thread_id: "neg-sqlite-anc", depth: 1 } } })
+    );
+    db.close();
+
+    // Write valid root + descendant log referencing mid-sqlite-node (with stale rootParentThreadId pointing to good-root)
+    const todayIso = new Date().toISOString();
+    fs.writeFileSync(
+      path.join(logsDir, "good-root.jsonl"),
+      JSON.stringify({ kind: "thread_meta", action: "start", threadId: "good-root", classification: "managed_root", sourceVerified: true, cwd: root }) + "\n" +
+      JSON.stringify({ kind: "token_usage", turnId: "t1", ts: todayIso, tokenUsage: { total: { totalTokens: 100, inputTokens: 80, cachedInputTokens: 40, outputTokens: 20 }, last: { totalTokens: 100, inputTokens: 80, cachedInputTokens: 40, outputTokens: 20 } } }) + "\n"
+    );
+    fs.writeFileSync(
+      path.join(logsDir, "desc-via-sqlite.jsonl"),
+      JSON.stringify({ kind: "thread_meta", action: "start", threadId: "desc-via-sqlite", classification: "managed_subagent", isSubagent: true, parentThreadId: "mid-sqlite-node", rootParentThreadId: "good-root", cwd: root }) + "\n" +
+      JSON.stringify({ kind: "token_usage", turnId: "t1", ts: todayIso, tokenUsage: { total: { totalTokens: 999, inputTokens: 800, cachedInputTokens: 0, outputTokens: 199 }, last: { totalTokens: 999, inputTokens: 800, cachedInputTokens: 0, outputTokens: 199 } } }) + "\n"
+    );
+
+    // Case 1a: Pre-seed 2,000 log-less referenced ancestors + 1 SQLite-indirect ancestor, then record 2,002nd negative exclusion
+    const allAnc = {};
+    const lines = [];
+    for (let i = 1; i <= 2000; i++) {
+      const aid = "anc-ref-" + i;
+      allAnc[aid] = { kind: "ignored", ts: "2026-12-01T00:00:00.000Z" };
+      lines.push(JSON.stringify({ kind: "thread_meta", threadId: "bulk-refs", parentThreadId: aid }));
+    }
+    allAnc["neg-sqlite-anc"] = { kind: "ignored", ts: "2026-12-01T00:00:00.000Z" };
+    fs.writeFileSync(path.join(logsDir, "bulk-refs.jsonl"), lines.join("\n") + "\n");
+    fs.writeFileSync(exclPath, JSON.stringify(allAnc));
+
+    // Restart Bridge with CODEX_STATE_DB pointing to our test DB and trigger a new exclusion (#2002)
+    await restart(undefined, { CODEX_STATE_DB: dbPath, MOCK_PANEL_INTERNAL_RESUME: "neg-extra-2002" });
+    assert.throws(() => cli("a", "resume", "neg-extra-2002"), /Cannot resume subagent or internal/);
+    const afterWrite = JSON.parse(fs.readFileSync(exclPath, "utf8"));
+    assert.equal(afterWrite["anc-ref-1"]?.kind, "ignored", "referenced ancestor #1 must survive write");
+    assert.equal(afterWrite["neg-sqlite-anc"]?.kind, "ignored", "SQLite-indirect negative ancestor must survive write");
+    assert.equal(afterWrite["neg-extra-2002"]?.kind, "ignored", "2002nd negative exclusion must survive write");
+
+    // Cold-restart Bridge and verify loadPersistedExclusions preserves ALL 2,002 entries
+    await restart(undefined, { CODEX_STATE_DB: dbPath });
+    const { ticket } = (await paneTool("a", "connect_panel")).structuredContent;
+    const panelRes = (await paneTool("a", "read_panel", { ticket, threadId: null })).structuredContent;
+    assert.equal(panelRes.sessions.some(s => s.threadId === "desc-via-sqlite"), false, "descendant via SQLite-indirect negative ancestor must stay hidden");
+
+    // Trigger one more unreferenced exclusion after cold restart to confirm loadPersistedExclusions did not truncate at 2000
+    await restart(undefined, { CODEX_STATE_DB: dbPath, MOCK_PANEL_INTERNAL_RESUME: "neg-extra-2003" });
+    assert.throws(() => cli("a", "resume", "neg-extra-2003"), /Cannot resume subagent or internal/);
+    const afterReload = JSON.parse(fs.readFileSync(exclPath, "utf8"));
+    assert.equal(afterReload["neg-extra-2002"]?.kind, "ignored", "2002nd entry must survive cold restart load");
+    assert.equal(afterReload["neg-sqlite-anc"]?.kind, "ignored", "SQLite-indirect ancestor must survive cold restart load");
+
+    // Case 1b: 2,000 unreferenced exclusions + neg-sqlite-anc at oldest slot -> adding 2,001st unreferenced evicts oldest unreferenced, NEVER neg-sqlite-anc
+    fs.unlinkSync(path.join(logsDir, "bulk-refs.jsonl"));
+    const unref = { "neg-sqlite-anc": { kind: "ignored", ts: "2026-12-01T00:00:00.000Z" } };
+    for (let i = 1; i <= 2000; i++) unref["unref-old-" + i] = { kind: "ignored", ts: "2026-12-01T00:00:00.000Z" };
+    fs.writeFileSync(exclPath, JSON.stringify(unref));
+    await restart(undefined, { CODEX_STATE_DB: dbPath, MOCK_PANEL_INTERNAL_RESUME: "unref-new-2001" });
+    assert.throws(() => cli("a", "resume", "unref-new-2001"), /Cannot resume subagent or internal/);
+    const afterEvict = JSON.parse(fs.readFileSync(exclPath, "utf8"));
+    assert.equal(afterEvict["neg-sqlite-anc"]?.kind, "ignored", "SQLite-indirect ancestor must never be evicted");
+    assert.equal(afterEvict["unref-old-1"], undefined, "oldest unreferenced exclusion should be evicted");
+    assert.equal(afterEvict["unref-new-2001"]?.kind, "ignored");
+
+    // Confirm usage excludes desc-via-sqlite (only 100 tokens from good-root, not 999 from desc-via-sqlite)
+    const { ticket: tUsage } = (await paneTool("a", "connect_panel")).structuredContent;
+    const usage = (await paneTool("a", "read_usage", { ticket: tUsage })).structuredContent;
+    const allDayTokens = Object.values(usage.days || {}).reduce((acc, d) => acc + (d.totalTokens || 0), 0);
+    assert.equal(allDayTokens, 100, "descendant of SQLite-indirect negative ancestor must not leak into usage");
+
+    // Case 1c: Transient EBUSY while reading a descendant log must fail closed and skip eviction
+    const ebusyLog = path.join(logsDir, "desc-ebusy.jsonl");
+    fs.writeFileSync(
+      ebusyLog,
+      JSON.stringify({ kind: "thread_meta", threadId: "desc-ebusy", parentThreadId: "ebusy-neg-anc", rootParentThreadId: "good-root" }) + "\n"
+    );
+    const preloadPath = path.join(stateDir, "ebusy-preload.mjs");
+    fs.writeFileSync(
+      preloadPath,
+      'import fs from "node:fs"; const orig = fs.readFileSync; fs.readFileSync = function(p, ...a) { if (String(p).endsWith("desc-ebusy.jsonl")) throw Object.assign(new Error("EBUSY"), { code: "EBUSY" }); return orig.call(this, p, ...a); };\n'
+    );
+    const ebusyExcl = { "ebusy-neg-anc": { kind: "ignored", ts: "2026-12-01T00:00:00.000Z" } };
+    for (let i = 1; i <= 2000; i++) ebusyExcl["ebusy-fill-" + i] = { kind: "ignored", ts: "2026-12-01T00:00:00.000Z" };
+    fs.writeFileSync(exclPath, JSON.stringify(ebusyExcl));
+    const preloadUrl = new URL("file:///" + preloadPath.replace(/\\/g, "/")).href;
+    await restart(undefined, {
+      CODEX_STATE_DB: dbPath,
+      NODE_OPTIONS: "--import=" + preloadUrl,
+      MOCK_PANEL_INTERNAL_RESUME: "ebusy-new-2001",
+    });
+    assert.throws(() => cli("a", "resume", "ebusy-new-2001"), /Cannot resume subagent or internal/);
+    const afterEbusy = JSON.parse(fs.readFileSync(exclPath, "utf8"));
+    assert.equal(afterEbusy["ebusy-neg-anc"]?.kind, "ignored", "EBUSY during log scan must skip eviction and preserve earliest negative ancestor");
+    assert.equal(afterEbusy["ebusy-new-2001"]?.kind, "ignored");
+    } finally {
+      if (prevDbEnv === undefined) delete process.env.CODEX_STATE_DB;
+      else process.env.CODEX_STATE_DB = prevDbEnv;
+    }
+  });
+
+  // 2. Legacy Bridge selection fallback (controls.js + buildPanelState) vs new Bridge explicit null
+  const { buildPanelState, resetCachesForTest } = await import("../mcp/panel/main.mjs");
+  const isoDir = fs.mkdtempSync(path.join(temp, "v7-r3-"));
+  fs.mkdirSync(path.join(isoDir, "logs"), { recursive: true });
+  const prevState = process.env.CODEX_BRIDGE_STATE_DIR;
+  const prevHome = process.env.CODEX_HOME;
+  process.env.CODEX_BRIDGE_STATE_DIR = isoDir;
+  process.env.CODEX_HOME = path.join(isoDir, "codex-home");
+  resetCachesForTest();
+  try {
+    const liveBound = {
+      threads: [{ threadId: "t-leg-sel", isSubagent: false, status: "idle", model: "gpt-5.4", effort: "high", name: "Bound", cwd: isoDir, updatedAt: "2026-12-01T00:00:00.000Z" }],
+      classifications: {},
+      pendingRequestCounts: {},
+    };
+    const legacyState = await buildPanelState(
+      { threadId: null },
+      { rootIds: ["t-leg-sel"], liveStatusOverride: liveBound, home: { currentThreadId: "t-leg-sel", selection: {}, defaults: { openDesktop: false } } }
+    );
+    assert.equal(Object.prototype.hasOwnProperty.call(legacyState.home, "currentModel"), false, "legacy Bridge home must omit currentModel");
+    const newNullState = await buildPanelState(
+      { threadId: null },
+      { liveStatusOverride: liveBound, home: { currentThreadId: "t-leg-sel", currentModel: null, currentEffort: null, selection: {}, defaults: { openDesktop: false } } }
+    );
+    assert.equal(newNullState.home.currentModel, null, "new Bridge explicit null currentModel must be preserved");
+
+    const makeCtrlDoc = () => {
+      const els = new Map();
+      const mk = () => ({ value: "", disabled: false, checked: false, hidden: false, textContent: "", dataset: {}, className: "", classList: { add() {}, remove() {}, toggle() {} }, options: [], add(o) { this.options.push(o); }, replaceChildren(...kids) { this.options = kids; } });
+      return {
+        getElementById(id) { if (!els.has(id)) els.set(id, mk()); return els.get(id); },
+        createElement() { return mk(); },
+      };
+    };
+    const runControls = async (homePayload) => {
+      const doc = makeCtrlDoc();
+      const ctx = vm.createContext({
+        document: doc,
+        Option: class { constructor(text, value) { this.text = text; this.value = value; } },
+        setTimeout, clearTimeout,
+      });
+      vm.runInContext(fs.readFileSync(path.join(root, "mcp/panel/controls.js"), "utf8"), ctx);
+      const ctrl = ctx.panelControls(() => Promise.resolve({
+        configuredModel: "gpt-5.4", configuredEffort: "medium",
+        models: [{ id: "gpt-5.4", displayName: "GPT-5.4", isDefault: true, supportedReasoningEfforts: ["low", "medium", "high"] }],
+      }));
+      ctrl.update(homePayload);
+      await ctrl.loadModels();
+      return doc;
+    };
+    const legacyDoc = await runControls(legacyState.home);
+    assert.equal(legacyDoc.getElementById("session-effort").disabled, false, "legacy Bridge fallback must keep sessionEffort enabled using current.model");
+    const newNullDoc = await runControls(newNullState.home);
+    assert.equal(newNullDoc.getElementById("session-effort").disabled, true, "new Bridge explicit currentModel:null must keep sessionEffort disabled");
+  } finally {
+    process.env.CODEX_BRIDGE_STATE_DIR = prevState;
+    process.env.CODEX_HOME = prevHome;
+    resetCachesForTest();
+  }
+
+  // 3. Legacy Bridge 42-root pagination/search AND HTTP 409 PANEL_RETRYABLE through actual MCP server.mjs path
+  const origFetch = globalThis.fetch;
+  const legacyTok = createPanelAccess(new Map(), new Map()).issue("a");
+  fs.mkdirSync(stateDir, { recursive: true });
+  fs.writeFileSync(path.join(stateDir, "daemon.json"), JSON.stringify({ port: 43210 }));
+  const baseMs = Date.parse("2026-12-01T00:00:00.000Z");
+  const legacy42Threads = [];
+  const legacy42Ids = [];
+  for (let i = 1; i <= 42; i++) {
+    const id = "mcp-leg-" + String(i).padStart(2, "0");
+    legacy42Ids.push(id);
+    legacy42Threads.push({
+      threadId: id, isSubagent: false, status: "idle",
+      name: i === 42 ? "NeedleTarget" : ("Legacy " + id),
+      cwd: root,
+      updatedAt: new Date(baseMs - i * 1000).toISOString(),
+    });
+  }
+  let returnRetryable409 = false;
+  globalThis.fetch = async (url) => {
+    if (String(url).endsWith("/panel/scope")) {
+      if (returnRetryable409) {
+        return { ok: false, status: 409, json: async () => ({ error: "面板状态正在更新，请稍候重试。", code: "PANEL_RETRYABLE" }) };
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          threadId: "mcp-leg-42",
+          threadIds: legacy42Ids,
+          currentThreadId: "mcp-leg-42",
+          selection: {},
+          defaults: { openDesktop: false },
+          liveStatus: { threads: legacy42Threads, pendingRequests: [] },
+        }),
+      };
+    }
+    throw new Error("unexpected fetch " + url);
+  };
+  try {
+    const p1 = (await paneTool("a", "read_panel", { ticket: legacyTok, threadId: null })).structuredContent;
+    assert.equal(p1.totalRoots, 42);
+    assert.equal(p1.hasMoreRoots, true);
+    assert.equal(p1.offset, 0);
+    assert.equal(p1.nextOffset, 40);
+    assert.ok(p1.sessions.some(s => s.threadId === "mcp-leg-40"), "pinned bound root must NOT evict page-1 item #40");
+    assert.ok(p1.sessions.some(s => s.threadId === "mcp-leg-42"), "pinned bound root #42 must still be present");
+
+    const p2 = (await paneTool("a", "read_panel", { ticket: legacyTok, threadId: null, offset: p1.nextOffset, pageToken: p1.pageToken })).structuredContent;
+    assert.equal(p2.offset, 40);
+    assert.deepEqual(p2.sessions.map(s => s.threadId), ["mcp-leg-41", "mcp-leg-42"]);
+    const seenAcrossPages = new Set([...p1.sessions, ...p2.sessions].map(s => s.threadId));
+    assert.equal(seenAcrossPages.size, 42, "all 42 roots must be reachable across page 1 + page 2");
+
+    const qRes = (await paneTool("a", "read_panel", { ticket: legacyTok, threadId: null, query: "needletarget" })).structuredContent;
+    assert.equal(qRes.totalRoots, 1);
+    assert.deepEqual(qRes.sessions.map(s => s.threadId), ["mcp-leg-42"]);
+
+    returnRetryable409 = true;
+    const retryRes = await paneTool("a", "read_panel", { ticket: legacyTok, threadId: null });
+    assert.equal(retryRes.isError, true);
+    assert.equal(retryRes._meta?.code, "PANEL_RETRYABLE");
+  } finally {
+    globalThis.fetch = origFetch;
+  }
 });

@@ -5,10 +5,35 @@ function startPanel(call, openLink, openFile) {
   const pages = ["home", "thread", "prefs", "usage"];
   const nav = $("panel-nav");
   const empty = { sessions: [], active: null, activeThreadId: null };
-  let launchTicket, ticket, threadId, etag, timer, request, scope, page, opening, lastBinding, passiveReconnect;
-  let usageRequest;
+  let launchTicket, ticket, selectedThreadId = null, initialTarget = null, etag, timer, request, scope, page, opening, lastBinding, passiveReconnect;
+  let treeQuery = "", treeOffset = 0, treePageToken, offsetHistory = [], lastNextOffset = 0;
+  let usageRequest, usageTimer;
   const invoke = (name, args = {}) => call(name, { ...args, ticket }, scope.signal);
-  const render = chatRenderer(selectThread, refresh, { openLink, openFile });
+  const render = chatRenderer(selectThread, refresh, { openLink, openFile }, {
+    onQueryChange(nextQuery) {
+      const normalized = String(nextQuery || "").trim();
+      if (normalized === treeQuery) return;
+      treeQuery = normalized;
+      treeOffset = 0;
+      treePageToken = undefined;
+      offsetHistory = [];
+      etag = undefined;
+      refresh();
+    },
+    onPrevPage() {
+      if (offsetHistory.length === 0 && treeOffset === 0) return;
+      treeOffset = offsetHistory.length > 0 ? offsetHistory.pop() : 0;
+      if (treeOffset === 0 && offsetHistory.length === 0) treePageToken = undefined;
+      etag = undefined;
+      refresh();
+    },
+    onNextPage() {
+      offsetHistory.push(treeOffset);
+      treeOffset = lastNextOffset;
+      etag = undefined;
+      refresh();
+    },
+  });
   const controls = panelControls(invoke, selectThread, refresh);
   const updateButton = $("update-button");
   const updateStatus = $("update-status");
@@ -82,13 +107,14 @@ function startPanel(call, openLink, openFile) {
   };
 
   function show(next) {
+    if (next !== "usage") clearTimeout(usageTimer);
     page = next;
     for (const id of pages) $(id).hidden = id !== next;
     $("back").hidden = next === undefined || next === "home";
   }
 
   function selectThread(id) {
-    threadId = id;
+    selectedThreadId = id;
     etag = undefined;
     show("thread");
     refresh();
@@ -105,6 +131,7 @@ function startPanel(call, openLink, openFile) {
     if (!scope || document.hidden) return;
     const pending = new AbortController();
     request = pending;
+    let retryDelay;
     try {
       if (!ticket) {
         const connectArgs = launchTicket ? { ticket: launchTicket } : {};
@@ -118,14 +145,25 @@ function startPanel(call, openLink, openFile) {
           return;
         }
         ticket = grant.ticket;
-        threadId = grant.threadId ?? undefined;
+        initialTarget = grant.threadId ?? null;
+        if (opening && initialTarget) selectedThreadId = initialTarget;
         passiveReconnect = false;
       }
-      const state = await call("read_panel", { ticket, threadId, etag }, pending.signal);
+      const wantThread = page === "thread" || (opening && selectedThreadId !== null);
+      const readArgs = { ticket, threadId: wantThread ? selectedThreadId : null, etag };
+      if (treeQuery) readArgs.query = treeQuery;
+      if (treeOffset > 0) readArgs.offset = treeOffset;
+      if (treePageToken) readArgs.pageToken = treePageToken;
+      const state = await call("read_panel", readArgs, pending.signal);
       if (request !== pending) return;
       if (!state.unchanged) {
         etag = state.etag;
-        threadId = state.activeThreadId ?? undefined;
+        if (state.pageToken) treePageToken = state.pageToken;
+        if (state.pageReset || (!state.hasPrevRoots && treeOffset > 0)) {
+          treeOffset = 0;
+          offsetHistory = [];
+        }
+        lastNextOffset = state.nextOffset ?? 0;
         notice.hidden = true;
         nav.hidden = false;
         controls.update(state.home);
@@ -136,13 +174,24 @@ function startPanel(call, openLink, openFile) {
           updateStatus.textContent = "已忽略 v" + ignoredVersion;
           if (dialog.open) dialog.close();
         }
-        const bound = state.home.current?.threadId;
+        const bound = state.home.currentThreadId ?? state.home.current?.threadId ?? null;
         if (opening) {
-          show(threadId ? "thread" : "home");
+          const resolvedId = state.activeThreadId ?? null;
+          selectedThreadId = resolvedId;
+          initialTarget = null;
+          show(resolvedId ? "thread" : "home");
           opening = false;
           controls.loadModels();
           checkUpdates();
-        } else if (!lastBinding && bound && page === "home" && !threadId) {
+        } else if (page === "thread" && !state.activeThreadId) {
+          selectedThreadId = null;
+          etag = undefined;
+          lastBinding = bound;
+          show("home");
+          render(state, false, { closeDrawerOnHome: true });
+          return;
+        } else if (!lastBinding && bound && page === "home" && !selectedThreadId) {
+          lastBinding = bound;
           selectThread(bound);
           return;
         }
@@ -155,12 +204,17 @@ function startPanel(call, openLink, openFile) {
         notice.textContent = err.message;
         return;
       }
+      if (err.code === "PANEL_RETRYABLE") {
+        retryDelay = 1000;
+        return;
+      }
       passiveReconnect = true;
+      launchTicket = undefined;
       clear();
       notice.textContent = err.message;
       timer = setTimeout(refresh, 5000);
     } finally {
-      if (request === pending) timer = setTimeout(refresh, ticket ? 1400 : 3000);
+      if (request === pending) timer = setTimeout(refresh, retryDelay ?? (ticket ? 1400 : 3000));
     }
   }
 
@@ -169,6 +223,7 @@ function startPanel(call, openLink, openFile) {
     scope?.abort();
     scope = new AbortController();
     usageRequest = undefined;
+    clearTimeout(usageTimer);
     $("usage-data").hidden = true;
     for (const id of ["usage-status", "usage-periods", "usage-coverage", "heatmap", "day-detail"]) $(id).textContent = "";
     availableUpdate = null;
@@ -178,7 +233,13 @@ function startPanel(call, openLink, openFile) {
     checkButton.disabled = ignoreButton.disabled = false;
     if (dialog.open) dialog.close();
     ticket = undefined;
-    threadId = etag = lastBinding = undefined;
+    selectedThreadId = initialTarget = null;
+    etag = lastBinding = undefined;
+    treeQuery = "";
+    treeOffset = 0;
+    treePageToken = undefined;
+    offsetHistory = [];
+    lastNextOffset = 0;
     opening = true;
     render(empty, true);
     controls.reset();
@@ -195,32 +256,54 @@ function startPanel(call, openLink, openFile) {
     refresh();
   }
 
-  $("back").onclick = () => show("home");
+  function showError(message) {
+    passiveReconnect = true;
+    launchTicket = undefined;
+    clear();
+    notice.textContent = message;
+  }
+
+  $("back").onclick = () => {
+    selectedThreadId = null;
+    etag = undefined;
+    show("home");
+    refresh();
+  };
   $("prefs-nav").onclick = () => {
     show("prefs");
     controls.loadModels();
   };
-  $("usage-nav").onclick = async () => {
-    show("usage");
-    const parent = scope;
-    const request = usageRequest = Symbol();
+  async function loadUsage(parent, reqToken) {
+    clearTimeout(usageTimer);
     const status = $("usage-status");
-    $("usage-data").hidden = true;
-    status.textContent = "正在读取用量…";
     try {
       const data = await invoke("read_usage");
-      if (scope !== parent || parent.signal.aborted || page !== "usage" || usageRequest !== request) return;
+      if (scope !== parent || parent.signal.aborted || page !== "usage" || usageRequest !== reqToken) return;
       renderUsage(data);
       $("usage-data").hidden = false;
       status.textContent = "";
     } catch (err) {
-      if (scope === parent && page === "usage" && usageRequest === request) status.textContent = err.message;
+      if (scope !== parent || parent.signal.aborted || page !== "usage" || usageRequest !== reqToken) return;
+      if (err.code === "PANEL_RETRYABLE") {
+        usageTimer = setTimeout(() => loadUsage(parent, reqToken), 1000);
+        return;
+      }
+      status.textContent = err.message;
     }
+  }
+  $("usage-nav").onclick = () => {
+    show("usage");
+    const parent = scope;
+    const reqToken = usageRequest = Symbol();
+    $("usage-data").hidden = true;
+    $("usage-status").textContent = "正在读取用量…";
+    loadUsage(parent, reqToken);
   };
   document.addEventListener("visibilitychange", refresh);
   window.addEventListener("pagehide", () => {
     cancelRequest();
+    clearTimeout(usageTimer);
     scope?.abort();
   });
-  return { reset };
+  return { reset, showError };
 }

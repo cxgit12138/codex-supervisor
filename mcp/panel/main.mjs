@@ -11,17 +11,93 @@ import {
 } from "../../skills/codex-supervisor/scripts/session-source.mjs";
 
 const MAX_ROOT_SESSIONS = 40;
+const MAX_PAGE_SIZE = 100;
+const MAX_PAGE_SNAPSHOTS = 8;
+const PAGE_SNAPSHOT_TTL_MS = 5 * 60 * 1000;
 const SQLITE_BATCH_SIZE = 100;
 const MAX_SUBAGENT_DEPTH = 8;
+const THREAD_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
+const pageSnapshots = new Map(); // token -> { query, orderedIds, createdAt }
 
 function getRuntimePaths() {
   const stateDir = process.env.CODEX_BRIDGE_STATE_DIR || path.join(os.homedir(), ".gemini", "cache", "codex-supervisor");
   const codexHome = process.env.CODEX_HOME || path.join(os.homedir(), ".codex");
   return {
     logsDir: path.join(stateDir, "logs"),
+    exclusionsFile: path.join(stateDir, "excluded-threads.json"),
     sessionIndex: path.join(codexHome, "session_index.jsonl"),
     stateDb: process.env.CODEX_STATE_DB || path.join(codexHome, "state_5.sqlite"),
   };
+}
+
+function loadDiskExclusions(exclusionsFile) {
+  const map = new Map();
+  try {
+    const entry = fs.lstatSync(exclusionsFile, { throwIfNoEntry: false });
+    if (!entry || !entry.isFile()) return map;
+    const raw = JSON.parse(fs.readFileSync(exclusionsFile, "utf8").replace(/^\uFEFF/, ""));
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return map;
+    for (const [tid, rec] of Object.entries(raw)) {
+      if (!THREAD_ID_RE.test(tid)) continue;
+      if (rec?.kind !== "ignored" && rec?.kind !== "unattached_subagent") continue;
+      map.set(tid, { kind: rec.kind, sourceVerified: true });
+    }
+  } catch {}
+  return map;
+}
+
+function pruneExpiredPageSnapshots(nowMs) {
+  for (const [tok, snap] of pageSnapshots.entries()) {
+    if (nowMs - snap.createdAt > PAGE_SNAPSHOT_TTL_MS) pageSnapshots.delete(tok);
+  }
+}
+
+function getValidPageSnapshot(token, query, nowMs) {
+  pruneExpiredPageSnapshots(nowMs);
+  if (!token || !pageSnapshots.has(token)) return null;
+  const snap = pageSnapshots.get(token);
+  if (snap.query !== query) return null;
+  // Refresh LRU order
+  pageSnapshots.delete(token);
+  pageSnapshots.set(token, snap);
+  return snap;
+}
+
+function createPageSnapshot(query, orderedIds, nowMs) {
+  pruneExpiredPageSnapshots(nowMs);
+  while (pageSnapshots.size >= MAX_PAGE_SNAPSHOTS) {
+    const oldest = pageSnapshots.keys().next().value;
+    if (oldest) pageSnapshots.delete(oldest);
+    else break;
+  }
+  const token = crypto.randomBytes(8).toString("hex");
+  const snap = { query, orderedIds, createdAt: nowMs };
+  pageSnapshots.set(token, snap);
+  return { token, snap };
+}
+
+function fieldMatchesQuery(value, q) {
+  return Boolean(value) && String(value).toLowerCase().includes(q);
+}
+
+function entryMatchesQuery(entry, q) {
+  if (!q) return true;
+  const { root, subs } = entry;
+  if (
+    fieldMatchesQuery(root.projectName, q) ||
+    fieldMatchesQuery(root.name, q) ||
+    fieldMatchesQuery(root.shortName, q) ||
+    fieldMatchesQuery(root.threadId, q)
+  ) {
+    return true;
+  }
+  return subs.some((c) =>
+    fieldMatchesQuery(c.shortName, q) ||
+    fieldMatchesQuery(c.name, q) ||
+    fieldMatchesQuery(c.agentNickname, q) ||
+    fieldMatchesQuery(c.agentPath, q) ||
+    fieldMatchesQuery(c.threadId, q)
+  );
 }
 
 let sqliteMod = null;
@@ -337,6 +413,7 @@ function scanLogLightCached(filePath, st, threadId) {
   let hasThreadMeta = false;
   let hasSupervisorPrompt = false;
   let logClassification = null; // "root" | "provisional_root" | "subagent" | "unattached_subagent" | "ignored" | null
+  let explicitRootVerified = false;
   let isSubagent = null;
   let parentThreadId = null;
   let rootParentThreadId = null;
@@ -376,17 +453,25 @@ function scanLogLightCached(filePath, st, threadId) {
       const prevModel = model;
       if (rec.classification === "ignored") {
         logClassification = "ignored";
+        explicitRootVerified = false;
         isSubagent = false;
       } else if (rec.classification === "unattached_subagent") {
         logClassification = "unattached_subagent";
+        explicitRootVerified = false;
         isSubagent = true;
       } else if (rec.classification === "subagent" || rec.isSubagent === true) {
         logClassification = "subagent";
+        explicitRootVerified = false;
         isSubagent = true;
       } else if (rec.classification === "provisional_root" || rec.sourceVerified === false) {
         logClassification = "provisional_root";
+        explicitRootVerified = false;
         isSubagent = false;
-      } else if (rec.classification === "root" || rec.isSubagent === false || !("isSubagent" in rec)) {
+      } else if (rec.classification === "root" || rec.action === "verify_root") {
+        logClassification = "root";
+        explicitRootVerified = true;
+        isSubagent = false;
+      } else if (rec.isSubagent === false || !("isSubagent" in rec)) {
         logClassification = "root";
         isSubagent = false;
       }
@@ -534,6 +619,7 @@ function scanLogLightCached(filePath, st, threadId) {
     hasThreadMeta,
     hasSupervisorPrompt,
     logClassification,
+    explicitRootVerified,
     isSubagent,
     parentThreadId,
     rootParentThreadId,
@@ -1126,9 +1212,15 @@ function parseActiveMessagesCached(filePath, threadId, titleHint, dbFallback) {
   return base.parsed;
 }
 
-export function readLoggedThreadModel(filePath, threadId) {
+export function readLoggedThreadSelection(filePath, threadId) {
   const stat = fs.lstatSync(filePath, { throwIfNoEntry: false });
-  if (stat?.isFile() && stat.size) return scanLogLightCached(filePath, stat, threadId).model;
+  if (!stat?.isFile() || !stat.size) return { model: null, effort: null };
+  const light = scanLogLightCached(filePath, stat, threadId);
+  return { model: light.model || null, effort: light.effort || null };
+}
+
+export function readLoggedThreadModel(filePath, threadId) {
+  return readLoggedThreadSelection(filePath, threadId).model || undefined;
 }
 
 function listLogFiles(logsDir = getRuntimePaths().logsDir) {
@@ -1151,6 +1243,7 @@ export function resetCachesForTest() {
   logIndexCache.clear();
   parsedLogCache.clear();
   liveFirstSeenCache.clear();
+  pageSnapshots.clear();
   dbTrustedMap = new Map();
   dbMissingMap = new Map();
   dbBackoffUntil = 0;
@@ -1169,18 +1262,42 @@ export function resetCachesForTest() {
  */
 export async function buildPanelState(data = {}, opts = {}) {
   const paths = getRuntimePaths();
+  const explicitNullThread = data.threadId === null;
   const requestedThread = typeof data.threadId === "string" ? data.threadId.trim() : "";
+  const normalizedQuery = typeof data.query === "string" ? data.query.trim().toLowerCase() : "";
+  const effectiveLimit = Number.isSafeInteger(data.limit)
+    ? Math.min(MAX_PAGE_SIZE, Math.max(1, data.limit))
+    : MAX_ROOT_SESSIONS;
+  const rawOffset = Number.isSafeInteger(data.offset) && data.offset >= 0 ? data.offset : 0;
+  const nowMs = Number.isFinite(opts.nowMs) ? opts.nowMs : Date.now();
   const liveStatus = opts.liveStatusOverride;
   const allowedRoots = opts.rootIds && new Set(opts.rootIds);
 
   const liveMap = new Map();
   if (liveStatus && Array.isArray(liveStatus.threads)) {
     const pendingByThread = new Map();
-    for (const r of liveStatus.pendingRequests || []) {
-      pendingByThread.set(r.threadId, (pendingByThread.get(r.threadId) || 0) + 1);
+    if (liveStatus.pendingRequestCounts && typeof liveStatus.pendingRequestCounts === "object") {
+      for (const [tid, cnt] of Object.entries(liveStatus.pendingRequestCounts)) {
+        if (Number.isInteger(cnt) && cnt > 0) pendingByThread.set(tid, cnt);
+      }
+    } else {
+      for (const r of liveStatus.pendingRequests || []) {
+        pendingByThread.set(r.threadId, (pendingByThread.get(r.threadId) || 0) + 1);
+      }
     }
     for (const t of liveStatus.threads) {
       liveMap.set(t.threadId, { ...t, pendingRequestsCount: pendingByThread.get(t.threadId) || 0 });
+    }
+  }
+
+  const effectiveClassMap = new Map();
+  if (liveStatus?.classifications && typeof liveStatus.classifications === "object") {
+    for (const [tid, rec] of Object.entries(liveStatus.classifications)) {
+      if (rec && typeof rec.kind === "string") effectiveClassMap.set(tid, rec);
+    }
+  } else {
+    for (const [tid, rec] of loadDiskExclusions(paths.exclusionsFile).entries()) {
+      effectiveClassMap.set(tid, rec);
     }
   }
 
@@ -1213,55 +1330,70 @@ export async function buildPanelState(data = {}, opts = {}) {
   // Step 1: Build unified candidate metadata for every known thread
   const candidates = new Map();
   const rejectedAncestors = new Set();
+  // Seed negative classifications (including log-less excluded ancestors) before candidate & ancestor resolution
+  for (const [tid, rec] of effectiveClassMap.entries()) {
+    if (rec.kind === "ignored" || rec.kind === "unattached_subagent") {
+      rejectedAncestors.add(tid);
+    }
+  }
   for (const tid of allIds) {
     const light = lightById.get(tid) || null;
     const live = liveMap.get(tid) || null;
+    const liveClass = effectiveClassMap.get(tid) || null;
     const dbRow = dbMetaMap.get(tid) || null;
     const dbSrc = dbRow?.sourceInfo || { kind: "unknown" };
 
-    // Determine classification (honor latest log classification & revocation; require verified root evidence for descendant attachment)
+    // Strict 4-tier classification: Live Bridge -> Explicit Log -> SQLite -> Legacy Fallback
     let classification = "holdback"; // "root" | "subagent" | "ignored" | "holdback"
     let rootVerified = false;
-    const hasVerifiedRootEvidence = Boolean(
+    const isLiveVerifiedRoot = Boolean(
       (live && live.isSubagent !== true && live.sourceVerified !== false) ||
-      light?.logClassification === "root" ||
-      (light?.hasThreadMeta && !light?.logClassification && light.isSubagent !== true) ||
-      (light?.hasSupervisorPrompt &&
-        light?.logClassification !== "ignored" &&
-        light?.logClassification !== "unattached_subagent" &&
-        light?.logClassification !== "provisional_root") ||
-      dbSrc.kind === "top_level"
+      (liveClass?.kind === "managed_root" && liveClass.sourceVerified !== false)
     );
-    const isLiveProvisionalRoot = Boolean(live && live.isSubagent !== true && live.sourceVerified === false);
+    const isLiveProvisionalRoot = Boolean(
+      (live && live.isSubagent !== true && live.sourceVerified === false) ||
+      (liveClass?.kind === "managed_root" && liveClass.sourceVerified === false)
+    );
 
-    if (live?.isSubagent === true) {
-      classification = "subagent";
-    } else if (light?.logClassification === "ignored") {
+    if (liveClass?.kind === "ignored" || liveClass?.kind === "unattached_subagent") {
       classification = "ignored";
-    } else if (allowedRoots && light?.logClassification === "root") {
-      // A stale SQLite source cannot give a logged root another session's ownership.
+    } else if (live?.isSubagent === true || liveClass?.kind === "managed_subagent") {
+      classification = "subagent";
+    } else if (isLiveVerifiedRoot) {
       classification = "root";
       rootVerified = true;
-    } else if (
-      light?.logClassification === "subagent" ||
-      light?.logClassification === "unattached_subagent" ||
-      light?.isSubagent === true
-    ) {
+    } else if (isLiveProvisionalRoot) {
+      // Live/known provisional root stays standalone observation-only (never demoted by stale SQLite, never enters usagePaths, never attaches descendants)
+      classification = "root";
+      rootVerified = false;
+    } else if (light?.logClassification === "ignored" || light?.logClassification === "unattached_subagent") {
+      classification = "ignored";
+    } else if (allowedRoots && light?.logClassification === "root") {
+      // Legacy Bridge fallback preserves cold-started authorized root compatibility against stale SQLite
+      classification = "root";
+      rootVerified = true;
+    } else if (light?.logClassification === "subagent" || light?.isSubagent === true) {
       classification = "subagent";
+    } else if (light?.explicitRootVerified === true) {
+      classification = "root";
+      rootVerified = true;
+    } else if (light?.logClassification === "provisional_root") {
+      classification = "holdback";
     } else if (dbSrc.kind === "internal_ignored") {
       classification = "ignored";
     } else if (dbSrc.kind === "subagent_spawn") {
       classification = "subagent";
-    } else if (isLiveProvisionalRoot) {
-      // R7 P1: Live daemon's explicit sourceVerified: false is authoritative over stale SQLite/log evidence;
-      // preserve as standalone observation row, but do NOT attach descendants until verified!
+    } else if (dbSrc.kind === "top_level") {
       classification = "root";
-      rootVerified = false;
-    } else if (hasVerifiedRootEvidence) {
+      rootVerified = true;
+    } else if (
+      (light?.hasThreadMeta && light.isSubagent !== true) ||
+      light?.hasSupervisorPrompt
+    ) {
       classification = "root";
       rootVerified = true;
     } else {
-      // No positive root evidence (e.g., DB locked, missing `source` column, provisional offline log, or unverified raw log) -> hold back
+      // No positive root evidence (e.g., DB locked, missing `source` column, or unverified raw log) -> hold back
       classification = "holdback";
     }
 
@@ -1488,9 +1620,11 @@ export async function buildPanelState(data = {}, opts = {}) {
   }
 
   if (opts.usagePaths) {
-    const scopedIds = Array.from(descendantsByRoot, ([rootId, children]) =>
-      [rootId, ...children.map(child => child.threadId)]
-    ).flat();
+    const scopedIds = [];
+    for (const [rootId, children] of descendantsByRoot.entries()) {
+      if (!rootsMap.get(rootId)?.rootVerified) continue;
+      scopedIds.push(rootId, ...children.map(child => child.threadId));
+    }
     return scopedIds.map(id => logById.get(id)?.filePath).filter(Boolean);
   }
 
@@ -1523,7 +1657,7 @@ export async function buildPanelState(data = {}, opts = {}) {
     return a.root.threadId.localeCompare(b.root.threadId);
   });
 
-  // Step 3: Select up to 40 roots, always preserving explicitly requested valid root (or parent root of requested subagent)
+  // Step 3: Filter + stable pageToken snapshot cursor pagination + independent pinned root merging
   let requestedRootId = null;
   if (requestedThread) {
     if (rootsMap.has(requestedThread)) {
@@ -1536,16 +1670,70 @@ export async function buildPanelState(data = {}, opts = {}) {
     }
   }
 
-  let selectedRoots = rootEntries.slice(0, MAX_ROOT_SESSIONS);
-  if (requestedRootId && !selectedRoots.some((e) => e.root.threadId === requestedRootId)) {
-    const foundEntry = rootEntries.find((e) => e.root.threadId === requestedRootId);
-    if (foundEntry) {
-      if (selectedRoots.length >= MAX_ROOT_SESSIONS) {
-        selectedRoots = [...selectedRoots.slice(0, MAX_ROOT_SESSIONS - 1), foundEntry];
-      } else {
-        selectedRoots = [...selectedRoots, foundEntry];
-      }
+  const rootEntryById = new Map(rootEntries.map((e) => [e.root.threadId, e]));
+  const matchedRoots = normalizedQuery
+    ? rootEntries.filter((e) => entryMatchesQuery(e, normalizedQuery))
+    : rootEntries;
+  const matchedById = new Map(matchedRoots.map((e) => [e.root.threadId, e]));
+
+  let pageToken;
+  let orderedIds;
+  let effectiveOffset = rawOffset;
+  let pageReset = false;
+  if (typeof data.pageToken === "string" && data.pageToken) {
+    const existingSnap = getValidPageSnapshot(data.pageToken, normalizedQuery, nowMs);
+    if (existingSnap) {
+      pageToken = data.pageToken;
+      orderedIds = existingSnap.orderedIds;
+    } else {
+      const created = createPageSnapshot(normalizedQuery, matchedRoots.map((e) => e.root.threadId), nowMs);
+      pageToken = created.token;
+      orderedIds = created.snap.orderedIds;
+      if (rawOffset > 0) pageReset = true;
+      effectiveOffset = 0;
     }
+  } else {
+    const created = createPageSnapshot(normalizedQuery, matchedRoots.map((e) => e.root.threadId), nowMs);
+    pageToken = created.token;
+    orderedIds = created.snap.orderedIds;
+  }
+
+  // Scan original snapshot indices so deleting earlier rows never shifts or drops unseen rows
+  let prevAliveCount = 0;
+  const clampedStart = Math.min(effectiveOffset, orderedIds.length);
+  for (let i = 0; i < clampedStart; i++) {
+    if (matchedById.has(orderedIds[i])) prevAliveCount += 1;
+  }
+  const shownMatched = [];
+  let scan = clampedStart;
+  while (scan < orderedIds.length && shownMatched.length < effectiveLimit) {
+    const entry = matchedById.get(orderedIds[scan]);
+    scan += 1;
+    if (entry) shownMatched.push(entry);
+  }
+  const nextOffset = scan;
+  let afterAliveCount = 0;
+  for (let i = nextOffset; i < orderedIds.length; i++) {
+    if (matchedById.has(orderedIds[i])) afterAliveCount += 1;
+  }
+  const totalRoots = prevAliveCount + shownMatched.length + afterAliveCount;
+  const hasPrevRoots = prevAliveCount > 0;
+  const hasMoreRoots = afterAliveCount > 0;
+  const currentPage = prevAliveCount > 0 ? Math.ceil(prevAliveCount / effectiveLimit) + 1 : 1;
+  const totalPages = Math.max(currentPage, Math.ceil(totalRoots / effectiveLimit));
+
+  const selectedRoots = [...shownMatched];
+  const selectedIds = new Set(selectedRoots.map((e) => e.root.threadId));
+  // Merge pinned roots (requested root + bound root when not searching) independently so page rows are never evicted
+  const pinnedIds = [];
+  if (requestedRootId) pinnedIds.push(requestedRootId);
+  if (!normalizedQuery && opts.home?.currentThreadId) pinnedIds.push(opts.home.currentThreadId);
+  for (const pinId of pinnedIds) {
+    if (selectedIds.has(pinId)) continue;
+    const foundEntry = rootEntryById.get(pinId);
+    if (!foundEntry) continue;
+    selectedRoots.push(foundEntry);
+    selectedIds.add(pinId);
   }
 
   const sessions = [];
@@ -1563,11 +1751,13 @@ export async function buildPanelState(data = {}, opts = {}) {
     throw Object.assign(new Error("没有这个会话的面板授权。"), { statusCode: 403 });
   }
 
-  // Step 4: Choose activeThreadId (never auto-hijack focus to a subagent unless explicitly requested!)
+  // Step 4: Choose activeThreadId (explicit null or MCP home mode stays on Home unless a valid thread was requested)
   let activeId = null;
-  if (requestedThread && emittedById.has(requestedThread)) {
+  if (explicitNullThread) {
+    activeId = null;
+  } else if (requestedThread && emittedById.has(requestedThread)) {
     activeId = requestedThread;
-  } else if (!allowedRoots) {
+  } else if (!allowedRoots && !opts.home) {
     const topRoots = selectedRoots.map((e) => e.root);
     topRoots.sort((a, b) => {
       const aAct = isStatusActive(a.status) ? 1 : 0;
@@ -1660,9 +1850,20 @@ export async function buildPanelState(data = {}, opts = {}) {
     };
   }
 
+  const hasAuthoritativeBound =
+    opts.home &&
+    (Object.prototype.hasOwnProperty.call(opts.home, "currentModel") ||
+      Object.prototype.hasOwnProperty.call(opts.home, "currentEffort"));
   const home = opts.home && {
+    currentThreadId: opts.home.currentThreadId ?? null,
+    ...(hasAuthoritativeBound
+      ? {
+          currentModel: opts.home.currentModel ?? null,
+          currentEffort: opts.home.currentEffort ?? null,
+        }
+      : {}),
     current: rootsMap.get(opts.home.currentThreadId) || null,
-    recent: rootEntries.filter(({ root }) => root.threadId !== opts.home.currentThreadId).slice(0, 5).map(entry => entry.root),
+    recent: rootEntries.filter(({ root }) => root.threadId !== opts.home.currentThreadId).slice(0, 8).map(entry => entry.root),
     selection: opts.home.selection,
     defaults: opts.home.defaults,
   };
@@ -1710,6 +1911,17 @@ export async function buildPanelState(data = {}, opts = {}) {
     active?.meta?.pendingRequestsCount || 0,
     draftIdsSig,
     draftSig,
+    normalizedQuery,
+    effectiveOffset,
+    nextOffset,
+    effectiveLimit,
+    totalRoots,
+    hasPrevRoots ? 1 : 0,
+    hasMoreRoots ? 1 : 0,
+    currentPage,
+    totalPages,
+    pageReset ? 1 : 0,
+    data.pageToken ? (pageToken || "") : "",
     home && JSON.stringify(home),
   ].join("|");
 
@@ -1723,6 +1935,16 @@ export async function buildPanelState(data = {}, opts = {}) {
     sessions,
     activeThreadId: activeId,
     active,
+    totalRoots,
+    offset: effectiveOffset,
+    nextOffset,
+    limit: effectiveLimit,
+    hasPrevRoots,
+    hasMoreRoots,
+    currentPage,
+    totalPages,
+    pageToken,
+    pageReset,
     ...(home ? { home } : {}),
   };
 }

@@ -12,28 +12,23 @@ const ctl = fileURLToPath(new URL("../skills/codex-supervisor/scripts/codex-ctl.
 const run = promisify(execFile);
 
 export async function connectPanel(owner, ticket, { passive = false } = {}) {
-  let scope;
-  if (ticket && (!owner || matchesPanelOwner(ticket, owner))) {
-    try {
-      scope = await panelRequest("scope", ticket, {});
-    } catch (error) {
-      const stopped = error.code === "ENOENT" || error.cause?.code === "ECONNREFUSED";
-      if (!owner || (error.statusCode !== 403 && !stopped)) throw error;
-    }
+  if (ticket !== undefined) {
+    if (typeof ticket !== "string" || !ticket) throw Object.assign(new Error("面板票据无效。"), { statusCode: 403 });
+    if (owner && !matchesPanelOwner(ticket, owner)) throw Object.assign(new Error("面板票据属于其他对话。"), { statusCode: 403 });
+    const scope = await panelRequest("scope", ticket, {});
+    return { ticket, threadId: scope.threadId ?? scope.currentThreadId };
   }
-  if (!scope) {
-    if (!owner) return { ticket: null, threadId: null };
-    if (passive && !fs.existsSync(path.join(stateDir, "daemon.json"))) {
-      throw Object.assign(new Error("监管 Bridge 未启动，请在当前对话打开面板或发起任务后自动连接。"), { code: "ENOENT" });
-    }
-    const ctlArgs = passive ? [ctl, "panel", "--no-spawn"] : [ctl, "panel"];
-    const { stdout } = await run(process.execPath, ctlArgs, {
-      env: { ...process.env, ANTIGRAVITY_CONVERSATION_ID: owner }, windowsHide: true, timeout: 20000,
-    });
-    ticket = JSON.parse(stdout).ticket;
-    scope = await panelRequest("scope", ticket, {});
+  if (!owner) return { ticket: null, threadId: null };
+  if (passive && !fs.existsSync(path.join(stateDir, "daemon.json"))) {
+    throw Object.assign(new Error("监管 Bridge 未启动，请在当前对话打开面板或发起任务后自动连接。"), { code: "ENOENT" });
   }
-  return { ticket, threadId: scope.threadId ?? scope.currentThreadId };
+  const ctlArgs = passive ? [ctl, "panel", "--no-spawn"] : [ctl, "panel"];
+  const { stdout } = await run(process.execPath, ctlArgs, {
+    env: { ...process.env, ANTIGRAVITY_CONVERSATION_ID: owner }, windowsHide: true, timeout: 20000,
+  });
+  const issued = JSON.parse(stdout).ticket;
+  const scope = await panelRequest("scope", issued, {});
+  return { ticket: issued, threadId: scope.threadId ?? scope.currentThreadId };
 }
 
 export async function panelRequest(route, ticket, body) {
@@ -54,7 +49,12 @@ export async function panelRequest(route, ticket, body) {
     signal: AbortSignal.timeout(5000),
   });
   const result = await response.json();
-  if (!response.ok) throw Object.assign(new Error(result.error || "Bridge 请求失败。"), { statusCode: response.status });
+  if (!response.ok) {
+    throw Object.assign(new Error(result.error || "Bridge 请求失败。"), {
+      statusCode: response.status,
+      ...(typeof result.code === "string" && result.code ? { code: result.code } : {}),
+    });
+  }
   if (route === "scope" && !Array.isArray(result?.threadIds)) throw new Error("面板授权响应无效。");
   return result;
 }

@@ -4,7 +4,11 @@ async function callPanelTool(name, args, signal) {
   for (let attempt = 1; attempt <= 2; attempt++) {
     try {
       const result = await app.callServerTool({ name, arguments: args }, { signal });
-      if (result.isError) throw new Error(result.content[0].text);
+      if (result.isError) {
+        const err = new Error(result.content[0].text);
+        if (result._meta?.code) err.code = result._meta.code;
+        throw err;
+      }
       return result.structuredContent;
     } catch (error) {
       // 重载时宿主会短暂移除服务，这次请求还没有交给插件。
@@ -32,11 +36,12 @@ async function openPanelFile(uri) {
 }
 const panel = startPanel(callPanelTool, url => app.getHostCapabilities()?.openLinks && app.openLink({ url }), openPanelFile);
 
-let context, ready, ticket;
+let context, ready, ticket, pendingError;
 function applyContext(change) {
   const next = { ...context, ...change };
   if (context && (next.conversationId !== context.conversationId || next.toolInfo?.id !== context.toolInfo?.id)) {
     ticket = undefined;
+    pendingError = undefined;
     if (ready) panel.reset();
   }
   context = next;
@@ -46,19 +51,27 @@ function applyContext(change) {
 app.onhostcontextchanged = applyContext;
 function setTicket(value) {
   ticket = typeof value === "string" ? value : undefined;
+  pendingError = undefined;
   if (ready) panel.reset(ticket);
 }
 
-app.ontoolinput = ({ arguments: args }) => setTicket((args?.Arguments || args)?.ticket);
+app.ontoolinput = () => {};
 app.ontoolresult = result => {
+  if (result.isError) {
+    ticket = undefined;
+    pendingError = result.content?.[0]?.text || "无法打开监管会话。";
+    if (ready) panel.showError(pendingError);
+    return;
+  }
   const grant = result._meta?.ticket;
-  if (!result.isError && typeof grant === "string" && grant !== ticket) setTicket(grant);
+  setTicket(typeof grant === "string" ? grant : undefined);
 };
 
 app.connect().then(() => {
   applyContext(app.getHostContext());
   ready = true;
-  panel.reset(ticket);
+  if (pendingError) panel.showError(pendingError);
+  else panel.reset(ticket);
 }).catch(err => {
   document.getElementById("panel-notice").textContent = err.message;
 });

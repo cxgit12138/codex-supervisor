@@ -1,5 +1,5 @@
 // Render the chat and its right-side session tree.
-function chatRenderer(selectThread, refresh, replyActions) {
+function chatRenderer(selectThread, refresh, replyActions, treeActions = {}) {
   const WIDE_BREAKPOINT_PX = 720;
   const COLLAPSE_MAX_PX = 260;
   const COLLAPSE_TRIGGER_PX = COLLAPSE_MAX_PX + 56; // Avoid folding bubbles that only overflow by 1-2 lines
@@ -346,13 +346,20 @@ function chatRenderer(selectThread, refresh, replyActions) {
       const subs = subsByRoot.get(root.threadId) || [];
       const projName = root.projectName || (root.cwd ? basename(root.cwd) : "未分组会话");
       const projKey = root.projectKey || "__ungrouped__";
-      const projHit = !q || projName.toLowerCase().includes(q);
-      const rootHit = !q || String(root.name || "").toLowerCase().includes(q);
+      const fieldHit = (val) => Boolean(val) && String(val).toLowerCase().includes(q);
+      const projHit = !q || fieldHit(projName);
+      const rootHit = !q ||
+        fieldHit(root.name) ||
+        fieldHit(root.shortName) ||
+        fieldHit(root.threadId);
       const matchingSubs = q
-        ? subs.filter((c) => {
-            const hay = `${c.shortName || ""} ${c.name || ""} ${c.agentNickname || ""} ${c.agentPath || ""}`.toLowerCase();
-            return hay.includes(q);
-          })
+        ? subs.filter((c) =>
+            fieldHit(c.shortName) ||
+            fieldHit(c.name) ||
+            fieldHit(c.agentNickname) ||
+            fieldHit(c.agentPath) ||
+            fieldHit(c.threadId)
+          )
         : subs;
       if (q && !projHit && !rootHit && matchingSubs.length === 0) continue;
 
@@ -1126,12 +1133,24 @@ function chatRenderer(selectThread, refresh, replyActions) {
     syncDrawerChrome();
   });
 
+  let searchDebounce = 0;
+  function notifyQuery(query, immediate = false) {
+    if (typeof treeActions.onQueryChange !== "function") return;
+    clearTimeout(searchDebounce);
+    if (immediate) {
+      treeActions.onQueryChange(query);
+    } else {
+      searchDebounce = setTimeout(() => treeActions.onQueryChange(query), 200);
+    }
+  }
+
   $("drawer-search-btn").addEventListener("click", () => {
     state.searchOpen = !state.searchOpen;
     if (!state.searchOpen && state.searchQuery) {
       state.searchQuery = "";
       $("tree-search").value = "";
       renderSessions(state.sessions, state.data?.activeThreadId || "");
+      notifyQuery("", true);
     }
     syncDrawerChrome();
     if (state.searchOpen) $("tree-search").focus();
@@ -1141,6 +1160,7 @@ function chatRenderer(selectThread, refresh, replyActions) {
     state.searchQuery = e.target.value;
     $("tree-search-clear").classList.toggle("hidden", !state.searchQuery);
     renderSessions(state.sessions, state.data?.activeThreadId || "");
+    notifyQuery(state.searchQuery, false);
   });
 
   $("tree-search-clear").addEventListener("click", () => {
@@ -1148,8 +1168,12 @@ function chatRenderer(selectThread, refresh, replyActions) {
     $("tree-search").value = "";
     $("tree-search-clear").classList.add("hidden");
     renderSessions(state.sessions, state.data?.activeThreadId || "");
+    notifyQuery("", true);
     $("tree-search").focus();
   });
+
+  $("tree-prev-btn")?.addEventListener("click", () => treeActions.onPrevPage?.());
+  $("tree-next-btn")?.addEventListener("click", () => treeActions.onNextPage?.());
 
   function toggleProjectCollapse(projectKey) {
     if (!projectKey) return;
@@ -1271,6 +1295,7 @@ function chatRenderer(selectThread, refresh, replyActions) {
         $("tree-search").value = "";
         $("tree-search-clear").classList.add("hidden");
         renderSessions(state.sessions, state.data?.activeThreadId || "");
+        notifyQuery("", true);
         return;
       }
       if (!isDrawerPinnedActive() && state.drawerOpen) {
@@ -1541,18 +1566,38 @@ function chatRenderer(selectThread, refresh, replyActions) {
 
   syncDrawerChrome();
 
-  return (payload, reset = false) => {
+  function renderPager(payload) {
+    const pager = $("tree-pager");
+    if (!pager) return;
+    const show = Boolean(payload && (payload.hasPrevRoots || payload.hasMoreRoots));
+    pager.classList.toggle("hidden", !show);
+    if (!show) return;
+    const prevBtn = $("tree-prev-btn");
+    const nextBtn = $("tree-next-btn");
+    const info = $("tree-page-info");
+    if (prevBtn) prevBtn.disabled = !payload.hasPrevRoots;
+    if (nextBtn) nextBtn.disabled = !payload.hasMoreRoots;
+    if (info) info.textContent = `第 ${payload.currentPage || 1}/${payload.totalPages || 1} 页`;
+  }
+
+  return (payload, reset = false, { closeDrawerOnHome = false } = {}) => {
     state.data = reset ? null : payload;
     state.selectedThreadId = payload.activeThreadId || "";
     if (reset) {
+      clearTimeout(searchDebounce);
       state.drawerOpen = state.searchOpen = false;
       state.lastDrawerOpener = null;
       state.searchQuery = $("tree-search").value = "";
+      $("tree-search-clear")?.classList.add("hidden");
       for (const keys of [state.collapsedProjects, state.userExpandedProjects, state.userExpandedBranches,
         state.userCollapsedBranches, state.openDetails, state.expandedBubbles]) keys.clear();
+    } else if (closeDrawerOnHome && state.drawerOpen && !state.drawerPinned) {
+      state.drawerOpen = false;
+      state.lastDrawerOpener = null;
     }
     syncDrawerChrome();
     renderSessions(payload.sessions, payload.activeThreadId);
+    renderPager(reset ? null : payload);
     renderActive(payload);
   };
 }

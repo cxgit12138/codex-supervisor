@@ -23,7 +23,7 @@
   - 支持 **三档详略切换**（`简洁` 仅核心对话 / `默认` 含过程说明、计划与系统状态 / `详细` 展开全部读取文件、搜索代码、列出目录、执行命令、修改文件、查看图片、网页搜索、MCP 工具、协作子代理等工具调用与可折叠输出）；
   - 顶部显示工作区目录、模型名与沙箱标签，每条 Codex 气泡自动标注当前回合的模型名与思考深度（`model · effort`）；
   - 自动跟随 Antigravity 宿主亮/暗色主题，采用 ETag 增量轮询与磁盘缓存，查看面板 **零 LLM Token 消耗**。
-  - 用量页按本地日期汇总授权范围内的监管会话，显示近一年热力图和按输入 Token 加权的缓存命中率。
+  - 用量页按本地日期汇总本机全部已记录的监管会话（含旧版历史日志），显示近一年热力图和按输入 Token 加权的缓存命中率。
 - **零轮询事件唤醒（Reactive Wait）+ 工具轮次间隙自动通知（Lifecycle Hooks）**
   - 常驻本地桥接守护进程 `bridge-daemon.mjs` 维持 `codex app-server --stdio` 长连接；
   - Antigravity 挂起后台 `wait` 后仅在关键节点（主动汇报/请示、审批请求、回合完成、出错或**智能静默卡死检测**：连续 10 分钟无桥接层活动才触发 `stall`，单次等待硬上限 30 分钟防活锁，健康长任务零多余唤醒）唤醒，大幅节省 Token；
@@ -41,7 +41,7 @@
 - **开箱即用 & 安全隔离**
   - **0 外部 npm 依赖**，Node.js 内置模块和随插件打包的 MCP Apps SDK；
   - 桥接服务仅监听 `127.0.0.1` 随机端口 + 随机 Bearer Token，运行态与日志统一落在 `~/.gemini/cache/codex-supervisor/`（Windows 自动收紧 NTFS DACL，macOS/Linux 为 `0o700` / `0o600`），不污染任何项目仓库；
-  - 面板按 Bridge 签发的短期授权读取当前对话拥有的主会话及其子代理。
+  - 面板按 Bridge 签发的短期授权连接当前对话：写操作、当前对话绑定与通知路由严格按对话隔离，首页最近列表、会话树抽屉与年度用量支持跨对话只读浏览本机全部已记录的监管会话及子代理。
 
 ---
 
@@ -96,7 +96,7 @@ git clone https://github.com/cxgit12138/codex-supervisor.git "$HOME/.gemini/conf
 
 ### 快速上手
 
-草稿侧栏会在对话建立后自动连接。Bridge 重启后，侧栏会自动恢复已保存归属的当前绑定和最近会话。旧版只留下绑定与日志的线程，需要在所属对话通过 `node $CTL resume <threadId> --claim` 确认一次归属。派单前即可在已建立的对话主页选择模型和思考强度。要从对话中打开特定线程，Antigravity 可以运行 `node $CTL panel <threadId>`，把返回的 `ticket` 交给 `open_thread`。
+草稿侧栏会在对话建立后自动连接。Bridge 重启后，侧栏会自动恢复当前对话已保存归属的绑定，并可直接只读浏览本机全部历史监管会话与旧版日志；如需在当前对话接管旧版会话的控制权与自动通知路由，再运行一次 `node $CTL resume <threadId> --claim` 确认归属即可。派单前即可在已建立的对话主页选择模型和思考强度。要从对话中打开特定线程，Antigravity 可以运行 `node $CTL panel <threadId>`，把返回的 `ticket` 交给 `open_thread`。
 
 启用插件后，直接在 Antigravity 对话中用自然语言指挥即可：
 
@@ -200,7 +200,7 @@ codex-supervisor/
 - **Zero-Polling Reactive Supervision + Activity-Aware Stall Watchdog + Hook Notifications**: A local `127.0.0.1` bridge daemon (`bridge-daemon.mjs`) holds the `codex app-server --stdio` session (verified against `codex-cli 0.169.1`) and wakes background `wait` calls only on milestones, requests, completion, errors, or genuine turn silence (default 10 min stall watchdog + 30 min per-request hard ceiling, eliminating spurious wakeups on healthy long runs; graceful fallback to 600s fixed wait on older daemons). Even when Antigravity is busy without an active `wait`, bundled `hooks.json` (`PreInvocation` and conditional `Stop` on clients emitting `NO_TOOL_CALL` + `continuationActive: false`) injects fixed-template reminders between tool turns — including deduplicated `turn_watchdog` inbox alerts when an owned running turn stalls or hits the 30 min no-contact ceiling — so Antigravity can safely inspect paginated untrusted Codex payloads (≤16 KiB/page, auto-ACK on complete CLI stdout) via `codex-ctl.mjs inbox` and arm `wait` before going idle.
 - **Native Bidirectional `message_supervisor` Tool**: Codex can proactively push non-blocking progress updates (`wait_for_reply: false`) or pause to ask the supervisor for decisions (`wait_for_reply: true`).
 - **Mid-Turn Steering (`turn/steer`), Approvals & Thread Forking**: Inject corrections while Codex is still working, handle command/patch/permission approvals explicitly, and `fork` Codex Desktop threads cleanly without writer-lock conflicts.
-- **Secure & Self-Contained**: Zero npm dependencies, loopback-only bridge with random Bearer token, owner-only state/logs under `~/.gemini/cache/codex-supervisor/` (NTFS DACL hardening on Windows, `0o700`/`0o600` on POSIX), and conversation-scoped panel tickets.
+- **Secure & Self-Contained**: Zero npm dependencies, loopback-only bridge with random Bearer token, owner-only state/logs under `~/.gemini/cache/codex-supervisor/` (NTFS DACL hardening on Windows, `0o700`/`0o600` on POSIX), and conversation-scoped panel tickets (strict per-conversation write/binding isolation with local read-only history & usage across all supervised logs).
 
 ### Requirements
 

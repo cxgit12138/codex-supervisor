@@ -65,6 +65,11 @@ rl.on("line", (line) => {
   if (method === "initialized") return;
 
   if (method === "model/list") {
+    if (process.env.MOCK_PANEL_LATE_VERIFY_THREAD) {
+      const tid = process.env.MOCK_PANEL_LATE_VERIFY_THREAD;
+      const m = threadMeta.get(tid);
+      send({ jsonrpc: "2.0", method: "thread/started", params: { thread: { id: tid, source: "cli", name: "Verified Late", cwd: m?.cwd || process.cwd() } } });
+    }
     const supportedReasoningEfforts = ["low", "medium", "high"].map(reasoningEffort => ({ reasoningEffort }));
     return send({ jsonrpc: "2.0", id, result: { models: [
       { id: "mock-model", isDefault: true, supportedReasoningEfforts },
@@ -100,6 +105,9 @@ rl.on("line", (line) => {
   }
 
   function resumeSnapshot(thread) {
+    if (thread.id === process.env.MOCK_PANEL_INTERNAL_RESUME) {
+      return { ...thread, source: { internal: "guardian" } };
+    }
     if (thread.id !== process.env.MOCK_PANEL_SOURCELESS_RESUME) return thread;
     const snapshot = { ...thread };
     delete snapshot.source;
@@ -131,7 +139,8 @@ rl.on("line", (line) => {
     if (params.config) m.reasoningEffort = params.config.model_reasoning_effort;
     threadMeta.set(m.id, m);
     const thread = resumeSnapshot(m);
-    return send({ jsonrpc: "2.0", id, result: { thread, ...thread } });
+    send({ jsonrpc: "2.0", id, result: { thread, ...thread } });
+    return;
   }
 
   if (method === "thread/fork") {
