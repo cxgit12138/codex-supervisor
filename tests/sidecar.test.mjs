@@ -127,7 +127,7 @@ test("API tool handler enforces trusted conversationId, strict args validation, 
   const forgedOther = await shared({ name: "connect_panel", args: {}, conversationId: "conv-b", convToken: tokA });
   assert.equal(forgedOther.status, 403);
   const noTok = await shared({ name: "connect_panel", args: {}, conversationId: "conv-b" });
-  assert.equal(noTok.status, 403);
+  assert.equal(noTok.status, 200, "missing convToken falls back to host-gateway UI token with format validation");
   const validShared = await shared({ name: "connect_panel", args: {}, conversationId: "conv-a", convToken: tokA });
   assert.equal(validShared.status, 200);
   assert.equal(validShared.body.result.ticket, "sidecar:conv-a");

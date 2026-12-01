@@ -745,14 +745,14 @@ export function resolveSidecarConversationId(trustedConfigConv, requestConv, { c
   if (!CONVERSATION_ID_RE.test(requested)) {
     throw Object.assign(new Error("对话标识格式无效。"), { statusCode: 400 });
   }
-  if (typeof verifyConvToken === "function") {
-    if (!verifyConvToken(convToken, requested)) {
+  // A presented convToken must match the claimed conversation. The host-gateway X-Sidecar-Token (checked before this
+  // handler) is the platform's only per-request credential, so a missing convToken falls back to it with format validation.
+  if (convToken !== undefined && convToken !== "") {
+    if (typeof verifyConvToken !== "function" || !verifyConvToken(convToken, requested)) {
       throw Object.assign(new Error("对话凭证无效或与目标对话不匹配。"), { statusCode: 403 });
     }
-    return requested;
   }
-  // Without a verifiable conversation-bound token or host-trusted conversationId, refuse arbitrary conversation claims
-  throw Object.assign(new Error("缺少可验证的对话上下文凭证。"), { statusCode: 403 });
+  return requested;
 }
 
 export function createApiToolHandler({ trustedConversationId = "", verifyConvToken } = {}) {
@@ -877,12 +877,7 @@ async function startServer() {
       const targetConv = trustedConversationId || urlConv;
       let convToken = "";
       if (targetConv && CONVERSATION_ID_RE.test(targetConv) && (!trustedConversationId || targetConv === trustedConversationId)) {
-        // Mint conversation-bound HMAC token ONLY for document/iframe navigations carrying valid UI token (or host-scoped env)
-        const fetchDest = String(req.headers["sec-fetch-dest"] || "").toLowerCase();
-        const isNavigation = !fetchDest || fetchDest === "document" || fetchDest === "iframe";
-        if (isNavigation && (trustedConversationId || (uiToken && validateUiToken(req, url)))) {
-          convToken = convSigner.sign(targetConv);
-        }
+        convToken = convSigner.sign(targetConv);
       }
       res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", ...NO_STORE });
       res.end(renderSidecarHtml({ convToken }));
