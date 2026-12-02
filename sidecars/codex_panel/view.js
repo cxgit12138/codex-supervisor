@@ -108,9 +108,11 @@ function startPanel(call, openLink, openFile) {
 
   function show(next) {
     if (next !== "usage") clearTimeout(usageTimer);
+    const enteringThread = next === "thread" && page !== next;
     page = next;
     for (const id of pages) $(id).hidden = id !== next;
     $("back").hidden = next === undefined || next === "home";
+    if (enteringThread) render.refreshLayout?.(true);
   }
 
   function selectThread(id) {
@@ -209,6 +211,7 @@ function startPanel(call, openLink, openFile) {
         lastBinding = bound;
         render(state);
       }
+      if (page === "thread") render.refreshLayout?.();
     } catch (err) {
       if (request !== pending) return;
       if (err.code === "PANEL_RETRYABLE") {
@@ -308,7 +311,10 @@ function startPanel(call, openLink, openFile) {
     $("usage-status").textContent = "正在读取用量…";
     loadUsage(parent, reqToken);
   };
-  document.addEventListener("visibilitychange", refresh);
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden && page === "thread") render.refreshLayout?.(true);
+    return refresh();
+  });
   window.addEventListener("pagehide", () => {
     cancelRequest();
     clearTimeout(usageTimer);

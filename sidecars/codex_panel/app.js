@@ -59,6 +59,7 @@ function chatRenderer(selectThread, refresh, replyActions, treeActions = {}) {
   };
 
   const bubbleAnimCleanups = new WeakMap();
+  let bubbleMeasurePending = false;
 
   const esc = (s) =>
     String(s ?? "").replace(/[&<>"']/g, (c) => ({
@@ -768,8 +769,22 @@ function chatRenderer(selectThread, refresh, replyActions, treeActions = {}) {
     return row;
   }
 
+  function chatLayoutHidden(forBubbleMeasurement = false) {
+    if (document.hidden || $("thread").hidden) return true;
+    if (scroller.clientWidth !== 0 && scroller.clientHeight !== 0 && chatList.clientWidth !== 0) return false;
+    // A hidden iframe has no viewport, even when its document reports visible.
+    // Only bubble measurement can use a supplied scrollHeight in a layout-less DOM.
+    return !forBubbleMeasurement || scroller.checkVisibility?.() === false ||
+      Boolean(document.documentElement?.getClientRects?.().length);
+  }
+
   function applyBubbleCollapse(scopeEl, threadId) {
     if (!scopeEl || !threadId) return;
+    if (chatLayoutHidden(true)) {
+      bubbleMeasurePending = true;
+      return;
+    }
+    if (scopeEl === chatList) bubbleMeasurePending = false;
     const bubbles = Array.isArray(scopeEl)
       ? scopeEl
       : scopeEl.querySelectorAll('.bubble[data-collapsible="1"]');
@@ -778,9 +793,13 @@ function chatRenderer(selectThread, refresh, replyActions, treeActions = {}) {
       const body = wrap?.querySelector(".bubble-body");
       const btn = bubble.querySelector(".bubble-expand-btn");
       if (!wrap || !body || !btn) continue;
+      const fullHeight = body.scrollHeight;
+      if (fullHeight === 0 && !body.clientWidth) {
+        bubbleMeasurePending = true;
+        continue;
+      }
       const cancelAnim = bubbleAnimCleanups.get(wrap);
       if (cancelAnim) cancelAnim();
-      const fullHeight = body.scrollHeight;
       const needsCollapse = fullHeight > COLLAPSE_TRIGGER_PX;
       if (!needsCollapse) {
         const wasFocused = document.activeElement === btn;
@@ -882,6 +901,7 @@ function chatRenderer(selectThread, refresh, replyActions, treeActions = {}) {
       $("live-model-sub").textContent = "";
       state.lastListKey = "";
       state.renderedThreadId = "";
+      bubbleMeasurePending = false;
       state.renderedMode = "";
       state.renderedMetaSig = "";
       state.renderedMsgs = [];
@@ -1057,6 +1077,7 @@ function chatRenderer(selectThread, refresh, replyActions, treeActions = {}) {
       state.lastLiveDraftItemIds = [];
     }
 
+    if (chatLayoutHidden()) return;
     if (state.stickToBottom) {
       if ((appendedNew || liveJustAppeared || liveDraftUpdated) && !prefersReducedMotion()) {
         scheduleScrollToBottom(true);
@@ -1366,7 +1387,7 @@ function chatRenderer(selectThread, refresh, replyActions, treeActions = {}) {
     }
     state.pendingScrollRaf = requestAnimationFrame(() => {
       state.pendingScrollRaf = 0;
-      if (!state.stickToBottom) return;
+      if (!state.stickToBottom || chatLayoutHidden()) return;
       if (smooth) {
         smoothScrollToBottom();
       } else if (!state.autoScrolling) {
@@ -1377,7 +1398,7 @@ function chatRenderer(selectThread, refresh, replyActions, treeActions = {}) {
   }
 
   function syncScrollBtn() {
-    if (state.autoScrolling) return;
+    if (state.autoScrolling || chatLayoutHidden()) return;
     const dist = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
     state.stickToBottom = dist < 48;
     scrollBtn.classList.toggle("hidden", state.stickToBottom);
@@ -1385,6 +1406,7 @@ function chatRenderer(selectThread, refresh, replyActions, treeActions = {}) {
 
   function smoothScrollToBottom(durationMs = 320) {
     cancelAutoScroll();
+    if (chatLayoutHidden()) return;
     const startTop = scroller.scrollTop;
     const maxTop = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
     if (prefersReducedMotion() || Math.abs(maxTop - startTop) < 2) {
@@ -1398,6 +1420,10 @@ function chatRenderer(selectThread, refresh, replyActions, treeActions = {}) {
     const t0 = performance.now();
     const step = (now) => {
       if (!state.autoScrolling) return;
+      if (chatLayoutHidden()) {
+        cancelAutoScroll();
+        return;
+      }
       const target = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
       const t = Math.min(1, (now - t0) / durationMs);
       const eased = 1 - Math.pow(1 - t, 4);
@@ -1442,6 +1468,7 @@ function chatRenderer(selectThread, refresh, replyActions, treeActions = {}) {
   });
 
   function anchorAfterCollapse(bubble, btn) {
+    if (chatLayoutHidden()) return;
     const bRect = bubble.getBoundingClientRect();
     const sRect = scroller.getBoundingClientRect();
     if (bRect.top < sRect.top) {
@@ -1535,30 +1562,41 @@ function chatRenderer(selectThread, refresh, replyActions, treeActions = {}) {
     animateBubbleToggle(bubble, wrap, body, btn, nextExpanded);
   });
 
+  function syncChatLayout() {
+    if (!state.renderedThreadId) return;
+    const wasSticking = state.stickToBottom;
+    if (bubbleMeasurePending) applyBubbleCollapse(chatList, state.renderedThreadId);
+    if (chatLayoutHidden()) return;
+    if (wasSticking) {
+      cancelAutoScroll();
+      scroller.scrollTop = scroller.scrollHeight;
+    }
+    syncScrollBtn();
+  }
+
+  let lastW = 0;
+  let lastH = 0;
+  let resizeRaf = 0;
   if (typeof ResizeObserver === "function") {
-    let lastW = 0;
-    let lastH = 0;
-    let resizeRaf = 0;
     const ro = new ResizeObserver((entries) => {
       const rect = entries[0]?.contentRect;
       const w = Math.round(rect?.width || 0);
       const h = Math.round(rect?.height || 0);
-      if ((!w && !h) || (w === lastW && h === lastH)) return;
-      const widthChanged = w !== lastW;
+      if (!w || !h) {
+        bubbleMeasurePending = true;
+        lastW = lastH = 0;
+        if (resizeRaf) cancelAnimationFrame(resizeRaf);
+        resizeRaf = 0;
+        return;
+      }
+      if (w === lastW && h === lastH && !bubbleMeasurePending) return;
+      if (w !== lastW) bubbleMeasurePending = true;
       lastW = w;
       lastH = h;
-      if (resizeRaf) cancelAnimationFrame(resizeRaf);
+      if (resizeRaf) return;
       resizeRaf = requestAnimationFrame(() => {
         resizeRaf = 0;
-        const wasSticking = state.stickToBottom;
-        if (widthChanged && state.renderedThreadId) {
-          applyBubbleCollapse(chatList, state.renderedThreadId);
-        }
-        if (wasSticking) {
-          cancelAutoScroll();
-          scroller.scrollTop = scroller.scrollHeight;
-        }
-        syncScrollBtn();
+        syncChatLayout();
       });
     });
     ro.observe(scroller);
@@ -1580,10 +1618,14 @@ function chatRenderer(selectThread, refresh, replyActions, treeActions = {}) {
     if (info) info.textContent = `第 ${payload.currentPage || 1}/${payload.totalPages || 1} 页`;
   }
 
-  return (payload, reset = false, { closeDrawerOnHome = false } = {}) => {
+  function render(payload, reset = false, { closeDrawerOnHome = false } = {}) {
     state.data = reset ? null : payload;
     state.selectedThreadId = payload.activeThreadId || "";
     if (reset) {
+      if (resizeRaf) cancelAnimationFrame(resizeRaf);
+      resizeRaf = lastW = lastH = 0;
+      bubbleMeasurePending = false;
+      state.stickToBottom = true;
       clearTimeout(searchDebounce);
       state.drawerOpen = state.searchOpen = false;
       state.lastDrawerOpener = null;
@@ -1599,5 +1641,11 @@ function chatRenderer(selectThread, refresh, replyActions, treeActions = {}) {
     renderSessions(payload.sessions, payload.activeThreadId);
     renderPager(reset ? null : payload);
     renderActive(payload);
+  }
+
+  render.refreshLayout = (force = false) => {
+    if (force) bubbleMeasurePending = true;
+    if (bubbleMeasurePending) syncChatLayout();
   };
+  return render;
 }

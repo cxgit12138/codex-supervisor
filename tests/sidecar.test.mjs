@@ -478,6 +478,284 @@ test("model controls show loading, enable cached choices and apply a forced refr
   assert.equal(els.get("session-effort").options[1].value, "high");
 });
 
+// Drive the view and renderer together with controllable layout, frames, and panel responses.
+async function bubblePanel({ reducedMotion = true } = {}) {
+  const elements = new Map(), frames = new Map();
+  let onResize, selectThread, frameId = 0, nextRead;
+  const layout = { width: 400, height: 300, bodyHeight: 600, contentHeight: 1800, hasLayout: true };
+  class Element {
+    constructor(classes = "", text = "") {
+      const names = new Set(classes.split(/\s+/));
+      this.classList = {
+        contains: name => names.has(name), add: name => names.add(name), remove: name => names.delete(name),
+        toggle: (name, on) => on ? names.add(name) : names.delete(name),
+      };
+      this.textContent = text;
+      this.children = [];
+      this.dataset = {};
+      this.attributes = new Map();
+      this.listeners = new Map();
+      this.scrollTop = 0;
+      this.style = {};
+    }
+    matches(selector) {
+      if (selector === '.bubble[data-collapsible="1"]') return this.dataset.collapsible === "1";
+      return selector.startsWith(".") && this.classList.contains(selector.slice(1));
+    }
+    querySelectorAll(selector) {
+      return this.children.flatMap(child => [
+        ...(child.matches(selector) ? [child] : []), ...child.querySelectorAll(selector),
+      ]);
+    }
+    querySelector(selector) { return this.querySelectorAll(selector)[0]; }
+    closest(selector) { return this.matches(selector) ? this : this.parent?.closest(selector); }
+    append(...children) {
+      this.children.push(...children);
+      for (const child of children) child.parent = this;
+    }
+    replaceChildren(...children) { this.children = []; this.append(...children); }
+    addEventListener(type, fn) { this.listeners.set(type, fn); }
+    removeEventListener(type, fn) { if (this.listeners.get(type) === fn) this.listeners.delete(type); }
+    emit(type, target = this, fields = {}) { return this.listeners.get(type)?.({ target, ...fields }); }
+    setAttribute(name, value) { this.attributes.set(name, value); }
+    hasAttribute(name) { return this.attributes.has(name); }
+    removeAttribute(name) { this.attributes.delete(name); }
+    contains(node) { return node === this || this.children.some(child => child.contains(node)); }
+    focus() { document.activeElement = this; }
+    get clientWidth() { return layout.hasLayout ? layout.width : 0; }
+    get clientHeight() { return layout.hasLayout ? layout.height : 0; }
+    get scrollHeight() {
+      if (document.hidden || get("thread").hidden || !layout.width) return 0;
+      return this.classList.contains("bubble-body") ? layout.bodyHeight : layout.contentHeight;
+    }
+    getBoundingClientRect() { return { top: 0, bottom: this.clientHeight, height: this.scrollHeight }; }
+  }
+  function get(id) {
+    if (!elements.has(id)) elements.set(id, new Element());
+    return elements.get(id);
+  }
+  const document = Object.assign(new Element(), {
+    getElementById: get, documentElement: { getClientRects: () => layout.hasLayout ? [{}] : [] },
+  });
+  const ctx = vm.createContext({
+    document, HTMLElement: Element, window: { addEventListener() {}, matchMedia: () => ({ matches: reducedMotion }) },
+    AbortController, performance, clearTimeout() {}, setTimeout: () => 1,
+    requestAnimationFrame(fn) { frames.set(++frameId, fn); return frameId; },
+    cancelAnimationFrame(id) { frames.delete(id); },
+    ResizeObserver: class {
+      constructor(fn) { onResize = fn; }
+      observe(el) { assert.equal(el, get("chat-scroll")); }
+    },
+    replyElement: (_tag, classes, text) => new Element(classes, text),
+    renderReply: text => new Element("", text),
+    renderUsage() {},
+    panelControls(_invoke, select) {
+      selectThread = select;
+      return { update() {}, reset() {}, loadModels() {} };
+    },
+  });
+  for (const file of ["app.js", "view.js"]) {
+    vm.runInContext(fs.readFileSync(path.join(root, "sidecars/codex_panel", file), "utf8"), ctx);
+  }
+  function messages(...ids) {
+    return {
+      activeThreadId: "t", sessions: [], home: { currentThreadId: "t" }, etag: "e",
+      active: {
+        meta: { threadId: "t" }, contentVersion: ids.join(","),
+        messages: ids.map(id => ({ id, side: "codex", text: id })),
+      },
+    };
+  }
+  nextRead = messages("first");
+  const panel = ctx.startPanel(async name => {
+    if (name === "connect_panel") return { ticket: "ticket", threadId: "t" };
+    if (name !== "read_panel") return {};
+    const result = nextRead;
+    nextRead = { unchanged: true };
+    return result;
+  });
+  panel.reset();
+  await new Promise(setImmediate);
+  function flushFrames() {
+    for (const [id, fn] of [...frames]) {
+      if (frames.delete(id)) fn(performance.now());
+    }
+  }
+  flushFrames();
+  const list = get("chat-list");
+  return {
+    get, list, document, layout, flushFrames, frames,
+    resize(width, height) {
+      Object.assign(layout, { width, height });
+      onResize([{ contentRect: { width, height } }]);
+    },
+    poll(result) {
+      nextRead = result;
+      return get("refresh-btn").emit("click");
+    },
+    reset(result) {
+      nextRead = result;
+      panel.reset();
+    },
+    messages,
+    showThread: () => selectThread("t"),
+    button: index => list.children[index].querySelector(".bubble-expand-btn"),
+    wrap: index => list.children[index].querySelector(".bubble-body-wrap"),
+  };
+}
+
+function assertBubble(panel, index, expanded) {
+  assert.equal(panel.wrap(index).classList.contains("is-collapsed"), !expanded);
+  const button = panel.button(index);
+  assert.equal(button.classList.contains("hidden"), false);
+  assert.equal(button.attributes.get("aria-expanded"), String(expanded));
+  assert.equal(button.querySelector(".expand-label").textContent, expanded ? "收起" : "显示更多");
+}
+
+test("bubble collapse survives a zero-size append and a resize back to identical dimensions", async () => {
+  const p = await bubblePanel();
+  p.resize(400, 300);
+  p.flushFrames();
+  p.list.emit("click", p.button(0));
+  assertBubble(p, 0, true);
+  const scroller = p.get("chat-scroll");
+  scroller.scrollTop = 120;
+  scroller.emit("scroll");
+  p.resize(0, 0);
+  scroller.emit("scroll");
+  await p.poll(p.messages("first", "second"));
+  assertBubble(p, 0, true);
+  assert.equal(p.button(1).classList.contains("hidden"), true);
+  p.resize(400, 300);
+  p.flushFrames();
+  assertBubble(p, 0, true);
+  assertBubble(p, 1, false);
+  assert.equal(scroller.scrollTop, 120);
+
+  // A height-only notification before the queued frame must retain the width change.
+  p.button(1).focus();
+  p.layout.bodyHeight = 80;
+  p.resize(800, 300);
+  p.resize(800, 310);
+  p.flushFrames();
+  assert.equal(p.button(1).classList.contains("hidden"), true);
+  assert.equal(p.document.activeElement.dataset.bubbleId, "second");
+});
+
+test("bubble collapse remeasures on visibilitychange before an unchanged poll completes", async () => {
+  const p = await bubblePanel();
+  let resolveRead;
+  const pending = p.poll(new Promise(resolve => { resolveRead = resolve; }));
+  p.document.hidden = true;
+  resolveRead(p.messages("replacement"));
+  await pending;
+  assert.equal(p.button(0).classList.contains("hidden"), true);
+  p.document.hidden = false;
+  p.layout.contentHeight += 600;
+  const refresh = p.document.emit("visibilitychange");
+  assertBubble(p, 0, false);
+  assert.equal(p.get("chat-scroll").scrollTop, p.layout.contentHeight);
+  await refresh;
+  assertBubble(p, 0, false);
+});
+
+test("bubble collapse can use a mocked body height without a scrollable viewport", async () => {
+  const p = await bubblePanel();
+  p.layout.hasLayout = false;
+  p.layout.contentHeight = 0;
+  const scroller = p.get("chat-scroll");
+  const before = scroller.scrollTop;
+  await p.poll(p.messages("first", "second"));
+  p.flushFrames();
+  assertBubble(p, 1, false);
+  assert.equal(scroller.scrollTop, before);
+});
+
+test("bubble collapse defers all scrolling when the host hides the entire iframe", async () => {
+  const p = await bubblePanel({ reducedMotion: false });
+  const scroller = p.get("chat-scroll");
+  const writes = [];
+  let top = 500;
+  Object.defineProperty(scroller, "scrollTop", {
+    get: () => top,
+    set(value) { top = value; writes.push(value); },
+  });
+  // Leave a collapse transition and a smooth scroll in flight as the iframe loses its box.
+  const wrap = p.wrap(0);
+  wrap.parent.isConnected = true;
+  p.list.emit("click", p.button(0));
+  p.list.emit("click", p.button(0));
+  p.get("scroll-bottom-btn").emit("click");
+  p.layout.hasLayout = false;
+  p.layout.width = 0;
+  p.document.hidden = false;
+  wrap.parent.getBoundingClientRect = () => assert.fail("hidden collapse must not try to anchor the bubble");
+  wrap.emit("transitionend", wrap, { propertyName: "max-height" });
+  assert.equal(wrap.classList.contains("is-animating"), false);
+  await p.poll(p.messages("first", "second"));
+  assert.equal(p.frames.size, 1, "hidden render must not enqueue a scroll alongside the in-flight frame");
+  p.flushFrames();
+  await p.poll({ unchanged: true });
+  assert.deepEqual(writes, []);
+  assert.equal(p.frames.size, 0);
+  assertBubble(p, 0, false);
+  assert.equal(p.button(1).classList.contains("hidden"), true);
+
+  p.layout.hasLayout = true;
+  p.resize(400, 300);
+  p.flushFrames();
+  assertBubble(p, 1, false);
+  assert.equal(top, p.layout.contentHeight);
+});
+
+test("bubble collapse reset cancels the old resize frame before rendering the next conversation", async () => {
+  const p = await bubblePanel();
+  p.list.emit("click", p.button(0));
+  const scroller = p.get("chat-scroll");
+  scroller.scrollTop = 120;
+  scroller.emit("scroll");
+  p.resize(450, 300);
+  assert.equal(p.frames.size, 1);
+  p.reset(p.messages("first"));
+  assert.equal(p.frames.size, 0);
+  await new Promise(setImmediate);
+  p.flushFrames();
+  assertBubble(p, 0, false);
+  assert.equal(scroller.scrollTop, p.layout.contentHeight);
+});
+
+test("bubble collapse preserves a focused toggle if the host hides before the resize frame", async () => {
+  const p = await bubblePanel();
+  const button = p.button(0);
+  button.focus();
+  p.resize(450, 300);
+  // The host hides the panel before the frame, without delivering another observer entry yet.
+  p.layout.width = 0;
+  p.flushFrames();
+  assertBubble(p, 0, false);
+  assert.equal(p.document.activeElement, button);
+
+  await p.poll(p.messages("first", "second"));
+  p.layout.width = 450;
+  await p.poll({ unchanged: true });
+  assertBubble(p, 1, false);
+});
+
+test("bubble collapse remeasures on thread page entry with unchanged content and no resize", async () => {
+  for (const nav of ["back", "prefs-nav", "usage-nav"]) {
+    const p = await bubblePanel();
+    p.get(nav).onclick();
+    const original = p.wrap(0);
+    await p.poll(p.messages("first", "second"));
+    assert.equal(p.button(1).classList.contains("hidden"), true);
+    p.showThread();
+    assertBubble(p, 1, false);
+    await new Promise(setImmediate);
+    assert.equal(p.wrap(0), original);
+    assertBubble(p, 0, false);
+  }
+});
+
 test("view.js polls the loading catalog offline, refreshes when Bridge comes online, follows bindings and reconnects", async () => {
   const els = new Map();
   const doc = {
