@@ -6,6 +6,8 @@
  * Zero external dependencies (Node.js >= 20 built-ins only).
  */
 
+import { extractUpstreamServiceTier, fallbackDisplayName, isValidServiceTierString, modelServiceTiers,
+  normalizeServiceTierForModel, targetModelDef, validateSelection } from "../../../lib/service-tier.mjs";
 import { createPanelAccess } from "./panel-access.mjs";
 import { createPreferences, openDesktop } from "../../../lib/preferences.mjs";
 import { loadThreadOwners, threadIdPattern, threadOwnerFile } from "../../../lib/thread-ownership.mjs";
@@ -1446,7 +1448,12 @@ function getThreadState(threadId, { recoverCold = false } = {}) {
       name: ident?.name ?? evMeta?.name ?? null,
       cwd: ident?.cwd ?? evMeta?.cwd ?? null,
       model: ident?.model ?? evMeta?.model ?? null,
-      effort: ident?.effort ?? evMeta?.effort ?? null,
+      effort: ident && Object.hasOwn(ident, "effort") ? ident.effort : evMeta?.effort ?? null,
+      ...tierFields(evMeta), ...tierFields(ident),
+      fieldRevisions: { model: 0, effort: 0, serviceTier: 0 },
+      modelReportRevision: 0,
+      pendingTierInvalidatingOps: new Set(), turnConfigById: new Map(),
+      activeTurnServiceTier: null, activeTurnServiceTierName: null, activeTurnReportedServiceTier: false,
       activeTurnModel: null,
       activeTurnEffort: null,
       activeTurnReportedModel: false,
@@ -2519,9 +2526,11 @@ function buildPanelLiveSummary(st) {
     name: st.name,
     cwd: st.cwd,
     model: st.model,
+    ...tierFields(st),
     effort: st.effort,
     ...(st.activeTurnId
-      ? { activeTurnModel: st.activeTurnModel, activeTurnEffort: st.activeTurnEffort }
+      ? { activeTurnModel: st.activeTurnModel, activeTurnEffort: st.activeTurnEffort,
+          activeTurnServiceTier: st.activeTurnServiceTier, activeTurnServiceTierName: st.activeTurnServiceTierName }
       : {}),
     sandbox: st.sandbox,
     approvalPolicy: st.approvalPolicy,
@@ -2549,6 +2558,7 @@ function buildCompactSummary(st) {
     threadId: st.threadId,
     ownerConversationId: st.ownerConversationId,
     ownerGen: st.ownerGen,
+    serviceTier: st.serviceTier ?? null, serviceTierName: st.serviceTierName ?? null,
     isSubagent: Boolean(st.isSubagent),
     ...(threadIdentities.get(st.threadId)?.sourceVerified === false ? { sourceVerified: false } : {}),
     ...(st.isSubagent
@@ -2569,7 +2579,8 @@ function buildCompactSummary(st) {
     model: st.model,
     effort: st.effort,
     ...(st.activeTurnId
-      ? { activeTurnModel: st.activeTurnModel, activeTurnEffort: st.activeTurnEffort }
+      ? { activeTurnModel: st.activeTurnModel, activeTurnEffort: st.activeTurnEffort,
+          activeTurnServiceTier: st.activeTurnServiceTier, activeTurnServiceTierName: st.activeTurnServiceTierName }
       : {}),
     sandbox: st.sandbox,
     approvalPolicy: st.approvalPolicy,
@@ -2647,6 +2658,7 @@ function buildReadOnlyThreadStatus(threadId) {
           : {}),
         name: ident.name ?? evMeta?.name ?? null,
         cwd: ident.cwd ?? evMeta?.cwd ?? null,
+        serviceTier: (Object.hasOwn(ident, "serviceTier") ? ident.serviceTier : evMeta?.serviceTier) ?? null,
         model: ident.model ?? evMeta?.model ?? null,
         effort: ident.effort ?? evMeta?.effort ?? null,
         sandbox: ident.sandbox ?? null,
@@ -2767,6 +2779,7 @@ function rpcCall(method, params, timeoutMs = 30000) {
       clearTimeout(timer);
       if (pendingRpc.has(id)) {
         pendingRpc.delete(id);
+        if (!e.beforeWrite) e.outcomeUnknown = true;
         reject(e);
       }
     });
@@ -2844,6 +2857,16 @@ function ensureTurnStarted(st, turnId, { source = "notification", emitEvent = fa
   st.turnEpoch += 1;
   addBoundedSet(st.startedTurnIds, turnId, MAX_TURN_HISTORY);
   st.activeTurnId = turnId;
+  const inherited = !st.hasUnobservedActiveTurn && st.pendingTierInvalidatingOps.size === 0;
+  const tier = inherited ? inheritedTierFields(st) : {};
+  const rec = st.turnConfigById.get(turnId) || { model: st.model, effort: st.effort,
+    serviceTier: tier.serviceTier ?? null, serviceTierName: tier.serviceTierName ?? null,
+    requestedServiceTier: null, reportedModel: false, reportedEffort: false, reportedServiceTier: false };
+  rec.serviceTierConfirmed = rec.serviceTier !== null;
+  setBoundedMap(st.turnConfigById, turnId, rec, MAX_TURN_HISTORY);
+  st.activeTurnServiceTier = rec.serviceTier;
+  st.activeTurnServiceTierName = rec.serviceTierName;
+  st.activeTurnReportedServiceTier = rec.reportedServiceTier;
   st.activeTurnModel = st.model;
   st.activeTurnEffort = st.effort;
   st.activeTurnReportedModel = false;
@@ -3116,6 +3139,9 @@ function recordSubagentPromptOnce(st, hint) {
 function syncIdentityMetadata(st) {
   const ident = threadIdentities.get(st.threadId);
   if (!ident) return;
+  Object.assign(ident, tierFields(st));
+  const evicted = evictedThreadMeta.get(st.threadId);
+  if (evicted) Object.assign(evicted, { model: st.model, effort: st.effort, ...tierFields(st) });
   if (st.name) ident.name = st.name;
   if (st.cwd) ident.cwd = st.cwd;
   if (st.model) ident.model = st.model;
@@ -3315,6 +3341,7 @@ function commitManagedRootIdentity(threadId, meta = {}) {
     sourceKind: meta.sourceKind || prev.sourceKind || (sourceVerified ? "top_level" : "unknown"),
     name: meta.name ?? prev.name ?? null,
     cwd: meta.cwd ?? prev.cwd ?? null,
+    ...tierFields(prev), ...tierFields(meta),
     model: meta.model ?? prev.model ?? null,
     effort: meta.effort !== undefined ? meta.effort : (prev.effort ?? null),
     sandbox: meta.sandbox ?? prev.sandbox ?? null,
@@ -3391,8 +3418,7 @@ function commitManagedSubagent(threadId, meta) {
   st.subagentKind = subagentKind;
   if (name) st.name = name;
   if (cwd) st.cwd = cwd;
-  if (model) st.model = model;
-  if (effort !== undefined) st.effort = effort;
+  writeThreadFields(st, reportedSettings({ ...(model && { model }), ...(effort !== undefined && { effort }) }, st));
   if (buf?.droppedTurnLifecycle) st.observationIncomplete = true;
 
   // Only write initial thread_meta when transitioning from uncommitted, unattached_subagent, or revoked provisional root
@@ -3783,7 +3809,7 @@ function handleServerNotification(msg) {
           if (parsedSource.agentNickname && !st.agentNickname) st.agentNickname = parsedSource.agentNickname;
           if (parsedSource.agentRole && !st.agentRole) st.agentRole = parsedSource.agentRole;
           if (th.cwd && !st.cwd) st.cwd = cleanPathPrefix(th.cwd);
-          if (th.model && !st.model) st.model = th.model;
+          if (th.model && !st.model) writeThreadFields(st, { model: th.model });
           syncIdentityMetadata(st);
         }
         return;
@@ -3904,33 +3930,63 @@ function processServerNotification(msg) {
     if (!p.threadSettings) return;
     const st = getThreadState(threadId);
     if (p.turnId && p.turnId !== st.activeTurnId) return;
-    const { model } = p.threadSettings;
-    const effort = p.threadSettings.effort === undefined && model && model !== st.model
-      ? null : p.threadSettings.effort;
-    if (model) st.model = model;
-    if (effort !== undefined) st.effort = effort;
-    st.settingsRevision++;
-    syncIdentityMetadata(st);
-    if (p.turnId) {
-      if (model) {
-        st.activeTurnModel = model;
-        st.activeTurnReportedModel = true;
-      }
-      if (effort !== undefined) {
-        st.activeTurnEffort = effort;
-        st.activeTurnReportedEffort = true;
-      }
+    const settings = p.threadSettings;
+    const threadFields = reportedSettings(settings, st);
+    if (Object.hasOwn(threadFields, "model")) st.modelReportRevision++;
+    const log = { kind: "thread_settings", scopedSettingsFormat: 2, turnId: p.turnId };
+    for (const [key, value] of Object.entries(threadFields)) {
+      if (st[key] !== value || (threadFields.model && threadFields.model !== st.model)) log[key] = value;
     }
-    appendThreadLog(st, { kind: "thread_settings", turnId: p.turnId, model, effort });
+    writeThreadFields(st, threadFields);
+    // The RPC can return a different turn ID after the old turn finishes. Retain the
+    // scope of each observation until we know which turn the request actually started.
+    const rawTier = isValidServiceTierString(settings.serviceTier, { allowEmpty: false }) ? settings.serviceTier : null;
+    for (const op of st.pendingTierInvalidatingOps) {
+      const report = p.turnId ? op.turnReports.get(p.turnId) || {} : op.threadReport;
+      if (threadFields.model) report.modelReported = true;
+      if (Object.hasOwn(threadFields, "serviceTier")) {
+        op.lastTierReportRevision = st.fieldRevisions.serviceTier;
+        report.tier = { raw: rawTier, revision: op.lastTierReportRevision };
+      }
+      if (p.turnId) setBoundedMap(op.turnReports, p.turnId, report, MAX_TURN_HISTORY);
+    }
+    const rec = p.turnId && st.turnConfigById.get(p.turnId);
+    if (rec) {
+      const previousTurnModel = rec.model;
+      const turnFields = reportedSettings(settings, rec);
+      if (Object.hasOwn(settings, "serviceTier")) rec.rawReportedTier = rawTier;
+      for (const [key, value] of Object.entries(turnFields)) {
+        const suffix = key[0].toUpperCase() + key.slice(1);
+        if (rec[key] !== value || (turnFields.model && turnFields.model !== previousTurnModel)) log["turn" + suffix] = value;
+        rec[key] = value;
+        st["activeTurn" + suffix] = value;
+        if (key !== "serviceTierName") {
+          rec["reported" + suffix] = true;
+          st["activeTurnReported" + suffix] = true;
+        }
+      }
+      rec.serviceTierConfirmed = rec.serviceTier !== null;
+    }
+    if ("serviceTier" in log) log.serviceTierName = st.serviceTierName;
+    if ("turnServiceTier" in log) log.turnServiceTierName = rec.serviceTierName;
+    appendThreadLog(st, log);
     return;
   }
 
   if (method === "model/rerouted" && threadId) {
     const st = threads.get(threadId);
-    if (p.turnId && p.turnId === st?.activeTurnId && p.toModel) {
-      st.activeTurnModel = p.toModel;
-      st.activeTurnReportedModel = true;
-      appendThreadLog(st, { kind: "model_rerouted", turnId: p.turnId, model: p.toModel });
+    const rec = st?.turnConfigById.get(p.turnId);
+    if (rec && p.turnId === st.activeTurnId && p.toModel) {
+      const changed = rec.model !== p.toModel;
+      st.activeTurnModel = rec.model = p.toModel;
+      st.activeTurnReportedModel = rec.reportedModel = true;
+      if (changed) {
+        st.activeTurnServiceTier = rec.serviceTier = null;
+        st.activeTurnServiceTierName = rec.serviceTierName = null;
+        st.activeTurnReportedServiceTier = rec.reportedServiceTier = true;
+        rec.serviceTierConfirmed = false;
+      }
+      appendThreadLog(st, { kind: "model_rerouted", turnId: p.turnId, model: p.toModel, serviceTierInvalidated: changed });
     }
     return;
   }
@@ -4365,6 +4421,9 @@ function processServerNotification(msg) {
     const turnTokenUsageSnap = st.turnTokenUsage;
 
     st.activeTurnId = null;
+    st.activeTurnServiceTier = null;
+    st.activeTurnServiceTierName = null;
+    st.activeTurnReportedServiceTier = false;
     st.activeTurnModel = null;
     st.activeTurnEffort = null;
     st.hasUnobservedActiveTurn = false;
@@ -4846,7 +4905,7 @@ function failAllPendingAndWaiters(reason, { connGen = codexConnGen } = {}) {
   }
   codexReady = false;
   for (const { reject } of pendingRpc.values()) {
-    reject(new Error(reason));
+    reject(Object.assign(new Error(reason), { code: "RPC_DISCONNECTED" }));
   }
   pendingRpc.clear();
   for (const u of upstreamRequests.values()) {
@@ -4873,10 +4932,14 @@ function failAllPendingAndWaiters(reason, { connGen = codexConnGen } = {}) {
   // Phase 1 (P0): Commit disconnected state & run side-effect-free cleanup on ALL threads FIRST
   // so Phase 2 batch issuance / global pruning on Thread A can NEVER fire stall on Thread B!
   for (const st of threads.values()) {
+    st.pendingTierInvalidatingOps.clear();
     const wasActive = st.status === "running" || st.status === "waiting_input" || st.waiters.size > 0;
     if (wasActive) {
       st.status = "error";
       st.activeTurnId = null;
+      st.activeTurnServiceTier = null;
+      st.activeTurnServiceTierName = null;
+      st.activeTurnReportedServiceTier = false;
       st.activeTurnModel = null;
       st.activeTurnEffort = null;
       st.hasUnobservedActiveTurn = false;
@@ -5081,8 +5144,10 @@ function currentPanelThread(scope) {
 function rememberBinding(st) {
   try {
     preferences.bind(st.ownerConversationId, st.threadId);
+    return { ok: true };
   } catch (err) {
     logDaemon(`保存当前对话绑定失败：${err.message}`);
+    return { ok: false, error: err.message };
   }
 }
 
@@ -5110,75 +5175,324 @@ function maybeOpenDesktop(threadId) {
   if (preferences.settings().openDesktop) openDesktop(threadId);
 }
 
-async function modelList(limit) {
-  const data = await rpcCall("model/list", { limit });
-  return (data.data || data.models || []).map(m => ({
-    id: m.id || m.model || m.slug,
-    displayName: m.displayName || m.id,
-    defaultReasoningEffort: m.defaultReasoningEffort || null,
-    supportedReasoningEfforts: (m.supportedReasoningEfforts || []).map(item => item.reasoningEffort),
-    isDefault: Boolean(m.isDefault),
-  }));
-}
+let latestCatalog = { models: [], catalogComplete: false };
 
-async function panelEffortCheck() {
-  const models = await modelList(100);
-  const { config } = await rpcCall("config/read", { includeLayers: false });
-  return ({ model: modelId, effort }) => {
-    if (!effort) return;
-    const selected = modelId || config.model;
-    const model = models.find(item => selected ? item.id === selected : item.isDefault);
-    const options = model ? [model] : models;
-    if (!options.some(item => item.supportedReasoningEfforts.includes(effort))) {
-      throw Object.assign(new Error("模型不支持该思考强度。"), { statusCode: 400 });
+async function readModels(limit, maxPages) {
+  const models = [];
+  const cursors = new Set();
+  let cursor;
+  for (let page = 0; page < maxPages && models.length < limit; page++) {
+    const result = await rpcCall("model/list", { limit: Math.min(100, limit - models.length), ...(cursor ? { cursor } : {}) });
+    const remaining = limit - models.length;
+    const rows = result.data || result.models || [];
+    for (const raw of rows.slice(0, remaining)) {
+      models.push({
+        id: raw.id || raw.model || raw.slug, displayName: raw.displayName || raw.id,
+        defaultReasoningEffort: raw.defaultReasoningEffort || null,
+        supportedReasoningEfforts: (raw.supportedReasoningEfforts || []).map(item => item.reasoningEffort),
+        isDefault: Boolean(raw.isDefault), ...modelServiceTiers(raw),
+      });
     }
-  };
+    if (rows.length > remaining) return { models, catalogComplete: false };
+    cursor = result.nextCursor;
+    if (!cursor || cursors.has(cursor)) break;
+    cursors.add(cursor);
+  }
+  return { models, catalogComplete: !cursor };
 }
 
-function commitAdmittedTurnModelAndEffort(st, turnId, admitted, ctx, isSameTurnAppend = false) {
-  const committed =
-    Boolean(turnId) &&
-    (admitted || (st.completedTurnIds.has(turnId) && !st.supersededTurnIds.has(turnId) && st.lastTurnId === turnId));
-  if (!committed) return { committed: false, turnConfigApplied: false, threadConfigApplied: false };
-  const { snapshot } = ctx;
-  const threadConfigApplied = st.settingsRevision === ctx.settingsRevision;
-  if (threadConfigApplied) {
-    st.model = snapshot.model;
-    st.effort = snapshot.effort;
-    syncIdentityMetadata(st);
-  }
-  const turnConfigApplied = !isSameTurnAppend;
-  if (turnConfigApplied && st.activeTurnId === turnId) {
-    if (!st.activeTurnReportedModel) st.activeTurnModel = snapshot.model;
-    if (!st.activeTurnReportedEffort) st.activeTurnEffort = snapshot.effort;
-  }
-  return { committed: true, turnConfigApplied, threadConfigApplied };
+async function modelList(limit) {
+  return (await readModels(limit, limit)).models;
 }
 
-function prepareTurnStartContext(st, body, explicitSnapshot = null) {
+async function fetchFullModelCatalog({ allowMissingConfig = false } = {}) {
+  const catalog = await readModels(500, 5);
+  let config;
+  try {
+    const response = await rpcCall("config/read", { includeLayers: false });
+    config = response.config || {};
+  } catch (err) {
+    if (!allowMissingConfig || !err.rpcError) throw err;
+    config = {};
+  }
+  const configuredTier = config.service_tier;
+  latestCatalog = { ...catalog, configuredModel: config.model ?? null, configuredEffort: config.model_reasoning_effort ?? null,
+    configuredServiceTier: isValidServiceTierString(configuredTier) ? configuredTier : "",
+    anyServiceTiersKnown: catalog.models.some(m => m.serviceTiersKnown) };
+  return latestCatalog;
+}
+
+async function dispatchCatalog() {
+  try { return await fetchFullModelCatalog({ allowMissingConfig: true }); }
+  catch (err) {
+    if (!err.rpcError) throw err;
+    return { models: [], catalogComplete: false };
+  }
+}
+
+function tierFields(record) {
+  return record && Object.hasOwn(record, "serviceTier")
+    ? { serviceTier: record.serviceTier, serviceTierName: record.serviceTierName ?? null } : {};
+}
+
+function tierName(tier, modelDef) {
+  return tier && tier !== "default" ? modelDef?.serviceTiers.find(t => t.id === tier)?.name || fallbackDisplayName(tier) : null;
+}
+
+function decodeReportedTier(raw, model, catalog) {
+  const def = targetModelDef(catalog, model);
+  const value = extractUpstreamServiceTier({ serviceTier: raw }, def).value;
+  return { serviceTier: value, serviceTierName: tierName(value, def) };
+}
+
+function checkTierInput(body, { allowEmpty = false } = {}) {
+  if (Object.hasOwn(body, "serviceTier") && !isValidServiceTierString(body.serviceTier, { allowEmpty })) {
+    throw Object.assign(new Error("Invalid serviceTier."), { statusCode: 400 });
+  }
+}
+
+function overridePlan(catalog, cli, selection, defaults, source, isStart = false) {
+  const chosen = withPreferredModel(cli, selection, defaults, source?.model);
+  const layers = [cli, selection, defaults];
+  const modelIndex = layers.findIndex(layer => layer.model);
+  const tierIndex = layers.findIndex(layer => layer.serviceTier);
+  const def = targetModelDef(catalog, chosen.model || source?.model);
+  const rpcOverrides = {};
+  if (chosen.model) rpcOverrides.model = chosen.model;
+  if (chosen.effort) rpcOverrides.effort = chosen.effort;
+  if (tierIndex !== -1) {
+    const raw = layers[tierIndex].serviceTier;
+    const serviceTier = normalizeServiceTierForModel(raw, def);
+    if (isStart && modelIndex !== -1 && tierIndex > modelIndex && serviceTier !== "default" &&
+        !def?.serviceTiers.some(t => t.id === serviceTier)) return { rpcOverrides };
+    const validated = validateSelection(catalog, { model: chosen.model, serviceTier: raw },
+      { changedKeys: ["serviceTier"], scope: "dispatch", boundModel: source?.model });
+    rpcOverrides.serviceTier = validated.serviceTier;
+    return { rpcOverrides, serviceTierSource: ["cli", "session", "global"][tierIndex] };
+  }
+  if (source?.model && chosen.model && chosen.model !== source.model && source.serviceTier && source.serviceTier !== "default" &&
+      def?.serviceTiersKnown && !def.serviceTiers.some(t => t.id === normalizeServiceTierForModel(source.serviceTier, def))) {
+    rpcOverrides.serviceTier = "default";
+    return { rpcOverrides, serviceTierSource: "auto_downgrade" };
+  }
+  return { rpcOverrides };
+}
+
+function reportedSettings(settings, previous) {
+  const fields = {};
+  if (Object.hasOwn(settings, "model") && settings.model) fields.model = settings.model;
+  const changed = Boolean(fields.model && previous.model && fields.model !== previous.model);
+  if (Object.hasOwn(settings, "effort")) fields.effort = settings.effort;
+  else if (changed) fields.effort = null;
+  const def = targetModelDef(latestCatalog, fields.model || previous.model);
+  const tier = extractUpstreamServiceTier(settings, def);
+  if (tier.present || changed) {
+    fields.serviceTier = tier.value ?? null;
+    fields.serviceTierName = tierName(fields.serviceTier, def);
+  }
+  return fields;
+}
+
+function writeThreadFields(st, fields) {
+  for (const [key, value] of Object.entries(fields)) {
+    // An echo of the current model leaves dependent effort/tier observations valid.
+    if (key === "model" && value === st.model) continue;
+    st[key] = value;
+    if (Object.hasOwn(st.fieldRevisions, key)) st.fieldRevisions[key]++;
+  }
+  st.settingsRevision++;
+  syncIdentityMetadata(st);
+}
+
+function threadEffective(st) {
+  return { model: st.model, effort: st.effort, serviceTier: st.serviceTier ?? null };
+}
+
+const loggedSelections = new Map();
+function readLoggedThreadSelection(tid) {
+  if (!threadIdPattern.test(tid)) return {};
+  const file = path.join(LOGS_DIR, tid + ".jsonl");
+  const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+  if (!stat?.isFile()) return {};
+  const version = `${stat.mtimeMs}:${stat.size}`;
+  const cached = loggedSelections.get(tid);
+  if (cached?.version === version) return cached.selection;
+  const selection = {};
+  let hasExplicitEffortMeta = false;
+  for (const line of fs.readFileSync(file, "utf8").split("\n")) {
+    let row;
+    try { row = JSON.parse(line); } catch { continue; }
+    if (!row || !["thread_meta", "thread_settings", "supervisor_prompt"].includes(row.kind) || row.committed === false) continue;
+    const applied = row.appliedThreadFields;
+    if (!applied && row.threadConfigApplied === false) continue;
+    const modelChanged = Boolean(row.model && selection.model && row.model !== selection.model);
+    if (row.model && (!applied || applied.model)) selection.model = row.model;
+    if (row.kind === "thread_meta" && Object.hasOwn(row, "effort")) hasExplicitEffortMeta = true;
+    if (!applied && row.kind === "supervisor_prompt") {
+      // Legacy prompts often wrote null for an omitted effort. Only explicit metadata or a model switch clears it.
+      if (row.effort || row.effortExplicit || (hasExplicitEffortMeta && Object.hasOwn(row, "effort")) || modelChanged) {
+        selection.effort = row.effort || null;
+      }
+    } else if (Object.hasOwn(row, "effort") && (!applied || applied.effort)) {
+      selection.effort = row.effort;
+    } else if (row.kind === "thread_meta" && modelChanged) {
+      selection.effort = null;
+    }
+    if ((Object.hasOwn(row, "serviceTier") || row.serviceTierConfirmed === false) && (!applied || applied.serviceTier)) {
+      Object.assign(selection, row.serviceTierConfirmed === false ? { serviceTier: null, serviceTierName: null } : tierFields(row));
+    }
+  }
+  setBoundedMap(loggedSelections, tid, { version, selection }, 100);
+  return selection;
+}
+
+function resolveBoundSelection(tid) {
+  const memory = {};
+  for (const layer of [threadIdentities.get(tid), threads.get(tid)]) {
+    if (!layer) continue;
+    for (const key of ["model", "effort"]) if (Object.hasOwn(layer, key)) memory[key] = layer[key];
+    Object.assign(memory, tierFields(layer));
+  }
+  const missing = ["model", "effort", "serviceTier"].some(key => !Object.hasOwn(memory, key));
+  const disk = tid && missing ? readLoggedThreadSelection(tid) : {};
+  return { model: null, effort: null, ...disk, ...memory };
+}
+
+function settingsChanged() {
+  return Object.assign(new Error("Thread settings changed during dispatch. Retry with the current configuration."),
+    { statusCode: 409, extra: { code: "THREAD_SETTINGS_CHANGED" } });
+}
+
+function inheritedTierFields(st) {
+  return tierFields(Object.hasOwn(st, "serviceTier") ? st : resolveBoundSelection(st.threadId));
+}
+
+function prepareTurnStartContext(st, body) {
+  const modelChanged = Boolean(body.model && body.model !== st.model);
   return {
-    snapshot: explicitSnapshot || resolveNextModelAndEffort(st, body),
-    settingsRevision: st.settingsRevision,
-    preActiveTurnId: st.activeTurnId,
-    preWasBusy: Boolean(
-      st.activeTurnId ||
-      st.status === "running" ||
-      st.status === "waiting_input" ||
-      st.hasUnobservedActiveTurn
-    ),
-    preStartedSnapshot: new Set(st.startedTurnIds),
-    expectedEpoch: st.turnEpoch,
+    snapshot: { ...resolveNextModelAndEffort(st, body), ...inheritedTierFields(st) },
+    invalidateTier: Boolean(body.serviceTier || modelChanged), requestedTier: body.serviceTier,
+    threadReport: {}, turnReports: new Map(), catalog: latestCatalog,
+    fieldRevisions: { ...st.fieldRevisions }, preActiveTurnId: st.activeTurnId,
+    preHasUnobservedActiveTurn: st.hasUnobservedActiveTurn,
+    preWasBusy: Boolean(st.activeTurnId || st.status === "running" || st.status === "waiting_input" || st.hasUnobservedActiveTurn),
+    preStartedSnapshot: new Set(st.startedTurnIds), expectedEpoch: st.turnEpoch,
   };
 }
 
 function finalizeTurnStart(st, turnId, ctx) {
-  const wasKnownBeforeRpc = Boolean(turnId && (turnId === ctx.preActiveTurnId || ctx.preStartedSnapshot.has(turnId)));
-  const wasActiveBeforeMark = Boolean(turnId && st.activeTurnId === turnId);
-  const sawFreshTurnStartedNotif = Boolean(turnId && !wasKnownBeforeRpc && st.turnStartedEventEmitted.has(turnId));
+  const known = turnId && (turnId === ctx.preActiveTurnId || ctx.preStartedSnapshot.has(turnId));
+  const alreadyActive = turnId && st.activeTurnId === turnId;
+  const started = !known && st.turnStartedEventEmitted.has(turnId);
+  const previousEnded = ctx.preActiveTurnId && !ctx.preHasUnobservedActiveTurn && !known && st.completedTurnIds.has(ctx.preActiveTurnId);
   const admitted = markTurnStartedIfNotFinished(st, turnId, ctx.expectedEpoch);
-  const createdFreshByRpc = Boolean(admitted && !wasActiveBeforeMark && !wasKnownBeforeRpc);
-  const confirmedNewTurn = !ctx.preWasBusy && (createdFreshByRpc || sawFreshTurnStartedNotif);
-  return commitAdmittedTurnModelAndEffort(st, turnId, admitted, ctx, !confirmedNewTurn);
+  if (!turnId || !(admitted || (st.completedTurnIds.has(turnId) && !st.supersededTurnIds.has(turnId) && st.lastTurnId === turnId))) {
+    return { committed: false, threadConfigApplied: false, turnConfigApplied: false, appliedThreadFields: {}, turnEffective: null };
+  }
+  const turnConfigApplied = Boolean((!ctx.preWasBusy || previousEnded) && (started || (admitted && !alreadyActive && !known)));
+  return commitAdmittedTurnSelection(st, turnId, ctx, turnConfigApplied);
+}
+
+function commitAdmittedTurnSelection(st, turnId, ctx, turnConfigApplied) {
+  const { model, effort } = ctx.snapshot;
+  const modelCanApply = st.fieldRevisions.model === ctx.fieldRevisions.model;
+  const fields = {};
+  const correction = {};
+  const matched = ctx.turnReports.get(turnId);
+  if (modelCanApply) {
+    const keepReportedModel = (ctx.threadReport.modelReported || matched?.modelReported) && st.model !== model;
+    if (!keepReportedModel) {
+      fields.model = model;
+      if (st.fieldRevisions.effort === ctx.fieldRevisions.effort) fields.effort = effort;
+    }
+  }
+  const tierUnchanged = st.fieldRevisions.serviceTier === ctx.fieldRevisions.serviceTier;
+  if (ctx.invalidateTier && ((modelCanApply && tierUnchanged) || st.fieldRevisions.serviceTier === ctx.lastTierReportRevision)) {
+    const threadTier = ctx.threadReport.tier;
+    const turnTier = matched?.tier;
+    const evidence = turnTier && (!threadTier || turnTier.revision > threadTier.revision) ? turnTier : threadTier;
+    const finalModel = fields.model ?? st.model;
+    const decoded = decodeReportedTier(evidence?.raw ?? null, finalModel, ctx.catalog);
+    if (!evidence || decoded.serviceTier !== st.serviceTier || decoded.serviceTierName !== st.serviceTierName) {
+      Object.assign(fields, decoded);
+      if (evidence) Object.assign(correction, { model: finalModel, ...decoded });
+    }
+  } else if (!ctx.invalidateTier && modelCanApply && tierUnchanged && !Object.hasOwn(st, "serviceTier")) {
+    Object.assign(fields, tierFields(ctx.snapshot));
+  }
+  writeThreadFields(st, fields);
+  const rec = st.turnConfigById.get(turnId);
+  if (rec && turnConfigApplied) {
+    rec.requestedServiceTier = ctx.requestedTier ?? null;
+    if (!rec.reportedModel && rec.model !== model) {
+      rec.model = model;
+      if (rec.reportedServiceTier && Object.hasOwn(rec, "rawReportedTier")) {
+        const decoded = decodeReportedTier(rec.rawReportedTier, model, ctx.catalog);
+        if (decoded.serviceTier !== rec.serviceTier || decoded.serviceTierName !== rec.serviceTierName) {
+          Object.assign(rec, decoded);
+          Object.assign(correction, { turnId, turnModel: model, turnServiceTier: rec.serviceTier, turnServiceTierName: rec.serviceTierName });
+        }
+      }
+    }
+    if (!rec.reportedEffort && rec.model === model) rec.effort = effort;
+    if (!rec.reportedServiceTier) {
+      rec.serviceTier = ctx.invalidateTier ? null : ctx.snapshot.serviceTier ?? null;
+      rec.serviceTierName = rec.serviceTier ? ctx.snapshot.serviceTierName : null;
+      rec.serviceTierConfirmed = rec.serviceTier !== null;
+    }
+    if (st.activeTurnId === turnId) {
+      st.activeTurnModel = rec.model;
+      st.activeTurnEffort = rec.effort;
+      st.activeTurnServiceTier = rec.serviceTier;
+      st.activeTurnServiceTierName = rec.serviceTierName;
+    }
+  }
+  if (Object.keys(correction).length) appendThreadLog(st, { kind: "thread_settings", scopedSettingsFormat: 2, ...correction });
+  const appliedThreadFields = Object.fromEntries(["model", "effort", "serviceTier"].filter(key => Object.hasOwn(fields, key)).map(key => [key, true]));
+  return { committed: true, threadConfigApplied: Object.keys(fields).length > 0, turnConfigApplied, appliedThreadFields,
+    turnEffective: rec ? threadEffective(rec) : { model: null, effort: null, serviceTier: null } };
+}
+
+function invalidateUnknownOutcome(st, before, err) {
+  if (!st || !(err.outcomeUnknown || err.code === "RPC_TIMEOUT" || err.code === "RPC_DISCONNECTED")) return;
+  const ident = threadIdentities.get(st.threadId);
+  if (threads.get(st.threadId) !== st || ident?.kind !== "managed_root" || ident.sourceVerified === false ||
+      st.fieldRevisions.model !== before.model || st.fieldRevisions.serviceTier !== before.serviceTier) return;
+  const fields = { serviceTier: null, serviceTierName: null };
+  writeThreadFields(st, fields);
+  appendThreadLog(st, { kind: "thread_settings", scopedSettingsFormat: 2, action: "rpc_outcome_unknown", ...fields });
+}
+
+async function dispatchTurn(st, body, action, mode, verify) {
+  const params = { threadId: st.threadId, input: makeTextInput(body.prompt) };
+  for (const key of ["model", "effort", "serviceTier"]) if (body[key]) params[key] = body[key];
+  if (action === "send" || action === "start") {
+    if (body.cwd) params.cwd = body.cwd;
+    if (body.approvalPolicy) params.approvalPolicy = body.approvalPolicy;
+  }
+  applyCollaborationMode(params, body, st);
+  const ctx = prepareTurnStartContext(st, body);
+  if (ctx.invalidateTier) st.pendingTierInvalidatingOps.add(ctx);
+  try {
+    const response = await rpcCall("turn/start", params);
+    verify?.();
+    const turnId = response.turn?.id || response.turnId || null;
+    const info = finalizeTurnStart(st, turnId, ctx);
+    const effective = threadEffective(st);
+    if (st.ownerConversationId) refreshConversationFlags(st.ownerConversationId);
+    appendThreadLog(st, { kind: "supervisor_prompt", action, turnId, prompt: body.prompt, mode,
+      model: effective.model, effort: effective.effort, effortExplicit: true, ...info,
+      requestedServiceTier: ctx.requestedTier ?? null, serviceTier: effective.serviceTier,
+      serviceTierName: st.serviceTierName ?? null, serviceTierConfirmed: effective.serviceTier !== null, serviceTierExplicit: true });
+    return { turnId, committed: info.committed, effective, turnEffective: info.turnEffective,
+      ...(ctx.requestedTier ? { requested: { serviceTier: ctx.requestedTier },
+        serviceTierUnconfirmed: effective.serviceTier !== ctx.requestedTier || info.turnEffective?.serviceTier !== ctx.requestedTier } : {}) };
+  } catch (err) {
+    if (ctx.invalidateTier) invalidateUnknownOutcome(st, ctx.fieldRevisions, err);
+    throw err;
+  } finally {
+    st.pendingTierInvalidatingOps.delete(ctx);
+  }
 }
 
 function isNoActiveTurnError(err) {
@@ -5851,7 +6165,7 @@ async function handleApi(req, res) {
       pid: process.pid,
       instanceId: INSTANCE_ID,
       protocolVersion: PROTOCOL_VERSION,
-      capabilities: { hookPoll: true, inbox: true, stallWatchdog: true },
+      capabilities: { hookPoll: true, inbox: true, stallWatchdog: true, serviceTier: true },
       codexBin,
       codexInitInfo,
       activeThreads: Array.from(threads.values()).filter((t) => t.status === "running" || t.status === "waiting_input").length,
@@ -5893,45 +6207,33 @@ async function handleApi(req, res) {
       }
       const scope = panelAccess.scope(auth.slice(6));
       const currentThreadId = currentPanelThread(scope);
-      const validateSelection = body.patch?.effort !== "" &&
-        (body.patch?.model !== undefined || body.patch?.effort !== undefined);
+      const changedKeys = Object.keys(body.patch || {});
+      if (body.patch) checkTierInput(body.patch, { allowEmpty: true });
+      const needsCatalog = changedKeys.includes("model") || Boolean(body.patch?.effort) ||
+        Boolean(body.patch?.serviceTier && normalizeServiceTierForModel(body.patch.serviceTier) !== "default");
       if (panelRoute === "settings") {
         if (body.patch === undefined) return jsonResponse(res, 200, preferences.settings());
-        const validateEffort = validateSelection ? await panelEffortCheck() : undefined;
+        const catalog = needsCatalog ? await fetchFullModelCatalog() : latestCatalog;
         const settings = await preferences.saveSettings(body.patch, value => {
           panelAccess.scope(auth.slice(6));
-          validateEffort?.(value);
+          return validateSelection(catalog, value, { changedKeys, scope: "global" });
         });
         return jsonResponse(res, 200, settings);
       }
       if (panelRoute === "models") {
-        const models = await modelList(100);
-        const { config } = await rpcCall("config/read", { includeLayers: false });
+        const catalog = await fetchFullModelCatalog();
         panelAccess.scope(auth.slice(6));
-        return jsonResponse(res, 200, { models, configuredModel: config.model, configuredEffort: config.model_reasoning_effort });
-      }
-      async function resolveBoundSelection(tid) {
-        if (!tid) return { model: null, effort: null };
-        const st = threads.get(tid);
-        if (st) return { model: st.model || null, effort: st.effort || null };
-        const ident = threadIdentities.get(tid);
-        if (ident && (ident.model || ident.effort)) {
-          return { model: ident.model || null, effort: ident.effort || null };
-        }
-        const { readLoggedThreadSelection } = await import("../../../sidecars/codex_panel/panel-state.mjs");
-        return readLoggedThreadSelection(path.join(LOGS_DIR, tid + ".jsonl"), tid);
+        return jsonResponse(res, 200, { ...catalog, serviceTiersKnown: catalog.anyServiceTiersKnown, daemonInstanceId: INSTANCE_ID });
       }
       if (panelRoute === "session-settings") {
         if (body.threadId !== currentThreadId) return jsonResponse(res, 403, { error: "当前会话已切换，请刷新后重试。" });
-        const validateEffort = validateSelection ? await panelEffortCheck() : undefined;
-        const boundSel = validateEffort ? await resolveBoundSelection(currentThreadId) : { model: null, effort: null };
-        if (validateEffort) {
-          const latest = panelAccess.scope(auth.slice(6));
-          if (currentPanelThread(latest) !== currentThreadId) return jsonResponse(res, 403, { error: "当前会话已切换，请刷新后重试。" });
-        }
-        const selection = preferences.saveSelection(scope.owner, currentThreadId, body.patch, ({ model, effort }) => {
-          if (!validateEffort || !effort) return;
-          validateEffort({ effort, model: model || boundSel.model || preferences.settings().model });
+        const catalog = needsCatalog ? await fetchFullModelCatalog() : latestCatalog;
+        const bound = resolveBoundSelection(currentThreadId);
+        const selection = preferences.saveSelection(scope.owner, currentThreadId, body.patch, value => {
+          if (currentPanelThread(panelAccess.scope(auth.slice(6))) !== currentThreadId) {
+            throw Object.assign(new Error("当前会话已切换，请刷新后重试。"), { statusCode: 403 });
+          }
+          return validateSelection(catalog, value, { changedKeys, scope: "session", boundModel: bound.model, defaults: preferences.settings() });
         });
         return jsonResponse(res, 200, { selection });
       }
@@ -6010,6 +6312,8 @@ async function handleApi(req, res) {
         currentThreadId: finalCurrentThreadId,
         currentModel: boundSel.model,
         currentEffort: boundSel.effort,
+        ...(Object.hasOwn(boundSel, "serviceTier") ? { currentServiceTier: boundSel.serviceTier } : {}),
+        daemonInstanceId: INSTANCE_ID,
         selection: preferences.selection(finalScope.owner, finalCurrentThreadId),
         defaults: preferences.settings(),
       });
@@ -6095,6 +6399,37 @@ async function handleApi(req, res) {
     }
   }
 
+  async function sendWithSelection(st, requested, capturedRoutingGen, fallback = false) {
+    const { threadId } = st;
+    const selection = sessionSelection(st, requested);
+    const epoch = st.turnEpoch;
+    const cursor = formatCursor(st.nextSeq - 1);
+    const action = fallback ? "fallback_send" : "send";
+    const verify = () => {
+      assertRoutingGenUnchanged(threadId, capturedRoutingGen, action);
+      if (threads.get(threadId) !== st) throw settingsChanged();
+    };
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const before = { ...st.fieldRevisions };
+      const source = { model: st.model, ...inheritedTierFields(st) };
+      const catalog = requested.serviceTier || selection.serviceTier || requested.model || selection.model
+        ? await dispatchCatalog() : latestCatalog;
+      verify();
+      if (fallback && (st.activeTurnId || st.turnEpoch !== epoch || st.hasUnobservedActiveTurn ||
+          st.status === "running" || st.status === "waiting_input")) throw settingsChanged();
+      if (before.model !== st.fieldRevisions.model || before.serviceTier !== st.fieldRevisions.serviceTier) continue;
+      const { rpcOverrides } = overridePlan(catalog, requested, selection, {}, source);
+      const body = { ...requested, ...rpcOverrides };
+      const turn = await dispatchTurn(st, body, action, validateMode(body.mode), verify);
+      if (turn.committed) {
+        consumeSelection(st.ownerConversationId, threadId, selection);
+        if (!fallback && st.ownerConversationId === normalizeConversationId(body.ownerConversationId)) rememberBinding(st);
+      }
+      return { instanceId: INSTANCE_ID, threadId, ...turn, status: st.status, cursor };
+    }
+    throw settingsChanged();
+  }
+
   function isMethodUnsupportedRpcError(err) {
     const rpcErr = err?.rpcError;
     if (!rpcErr || typeof rpcErr !== "object") return false;
@@ -6120,6 +6455,7 @@ async function handleApi(req, res) {
     }
     if (url.pathname === "/models" && req.method === "GET") {
       const limit = Number(url.searchParams.get("limit") || 30);
+      if (!Number.isSafeInteger(limit) || limit < 1) return jsonResponse(res, 400, { error: "Invalid model limit." });
       return jsonResponse(res, 200, { models: await modelList(limit) });
     }
 
@@ -6163,7 +6499,10 @@ async function handleApi(req, res) {
       const requested = await readJsonBody(req);
       const owner = normalizeConversationId(requested.ownerConversationId);
       const selection = preferences.selection(owner, null);
-      const body = withPreferredModel(requested, selection, preferences.settings());
+      checkTierInput(requested);
+      const catalog = await dispatchCatalog();
+      const { rpcOverrides } = overridePlan(catalog, requested, selection, preferences.settings(), null, true);
+      const body = { ...requested, ...rpcOverrides };
       const reqMode = validateMode(body.mode);
       const startParams = {
         dynamicTools: [SUPERVISOR_DYNAMIC_TOOL],
@@ -6171,6 +6510,7 @@ async function handleApi(req, res) {
           ? `${SUPERVISOR_DEV_INSTRUCTIONS}\n\n${body.developerInstructions}`
           : SUPERVISOR_DEV_INSTRUCTIONS,
       };
+      if (rpcOverrides.serviceTier) startParams.serviceTier = rpcOverrides.serviceTier;
       if (body.cwd) startParams.cwd = body.cwd;
       if (body.model) startParams.model = body.model;
       if (body.effort) startParams.config = { model_reasoning_effort: body.effort };
@@ -6191,6 +6531,8 @@ async function handleApi(req, res) {
       const result = await withThreadLock(threadId, async () => {
         const effCwd = thRes.cwd || thRes.thread?.cwd || body.cwd || null;
         const effModel = thRes.model || body.model || null;
+        const def = targetModelDef(catalog, effModel);
+        const responseTier = extractUpstreamServiceTier(thRes, def).value ?? null;
         const startRespEffort = extractResponseEffort(thRes);
         const effEffort = startRespEffort !== undefined ? startRespEffort : body.effort || null;
         const effSandbox = normalizeSandboxPolicy(thRes.sandbox) || body.sandbox || null;
@@ -6208,8 +6550,7 @@ async function handleApi(req, res) {
         const st = getThreadState(threadId);
         bindNewThreadOwner(st, body.ownerConversationId);
         st.cwd = effCwd;
-        st.model = effModel;
-        st.effort = effEffort;
+        writeThreadFields(st, { model: effModel, effort: effEffort, serviceTier: responseTier, serviceTierName: tierName(responseTier, def) });
         st.sandbox = effSandbox;
         st.approvalPolicy = effApproval;
         if (body.name) st.name = body.name;
@@ -6217,7 +6558,7 @@ async function handleApi(req, res) {
 
         appendThreadLog(st, {
           kind: "thread_meta",
-          action: "start",
+          action: "start", ...tierFields(st),
           name: st.name,
           cwd: st.cwd,
           model: st.model,
@@ -6230,49 +6571,28 @@ async function handleApi(req, res) {
         replayPendingBuffer(threadId, st, { upstreamStatusType: thRes.thread?.status?.type || null });
         tryResolvePendingSubagents();
 
+        if (rpcOverrides.serviceTier && responseTier !== rpcOverrides.serviceTier) {
+          throw Object.assign(new Error("Start serviceTier constraint mismatch."), { statusCode: 409, extra: {
+            code: "CONSTRAINT_MISMATCH", threadId, stage: "constraint_check", bound: false, requested: { serviceTier: rpcOverrides.serviceTier },
+            effective: { cwd: effCwd, sandbox: effSandbox, approvalPolicy: effApproval, model: effModel, effort: effEffort, serviceTier: responseTier },
+          } });
+        }
+        const binding = rememberBinding(st);
+        if (binding.ok) consumeSelection(owner, null, selection);
         if (body.name) {
           try {
             await rpcCall("thread/name/set", { threadId, name: body.name });
           } catch {}
         }
 
-        let turnId = null;
+        let turn = { turnId: null, effective: threadEffective(st) };
         if (body.prompt) {
-          const turnParams = {
-            threadId,
-            input: makeTextInput(body.prompt),
-          };
-          if (body.model) turnParams.model = body.model;
-          if (body.effort) turnParams.effort = body.effort;
-          if (body.cwd) turnParams.cwd = body.cwd;
-          if (body.approvalPolicy) turnParams.approvalPolicy = body.approvalPolicy;
-          applyCollaborationMode(turnParams, body, st);
-          const turnCtx = prepareTurnStartContext(st, body);
-          const tRes = await rpcCall("turn/start", turnParams);
-          turnId = tRes.turn?.id || tRes.turnId || null;
-          const commitInfo = finalizeTurnStart(st, turnId, turnCtx);
-          if (st.ownerConversationId) refreshConversationFlags(st.ownerConversationId);
-          appendThreadLog(st, {
-            kind: "supervisor_prompt",
-            action: "start",
-            turnId,
-            model: turnCtx.snapshot.model,
-            effort: turnCtx.snapshot.effort,
-            effortExplicit: true,
-            committed: commitInfo.committed,
-            turnConfigApplied: commitInfo.turnConfigApplied,
-            threadConfigApplied: commitInfo.threadConfigApplied,
-            mode: reqMode,
-            prompt: body.prompt,
-          });
+          try { turn = await dispatchTurn(st, body, "start", reqMode); }
+          catch (err) { err.extra = { ...err.extra, threadId, stage: "turn_start" }; throw err; }
         }
-
-        rememberBinding(st);
-        consumeSelection(owner, null, selection);
         return {
-          instanceId: INSTANCE_ID,
-          threadId,
-          turnId,
+          instanceId: INSTANCE_ID, threadId, ...turn,
+          ...(!binding.ok ? { bindingWarning: binding.error } : {}),
           cursor: formatCursor(cursorBefore),
           status: st.status,
           ...(st.observationIncomplete ? { observationIncomplete: true } : {}),
@@ -6311,7 +6631,9 @@ async function handleApi(req, res) {
         const wasAlreadyManagedRoot = lockIdentBefore?.kind === "managed_root";
         // R4 P0 #1: Distinguish verified roots from provisional source-less roots so a second /resume never permanently verifies without positive top-level evidence
         const wasAlreadyVerifiedRoot = wasAlreadyManagedRoot && lockIdentBefore.sourceVerified !== false;
+        checkTierInput(body);
         const overrides = {};
+        if (body.serviceTier) overrides.serviceTier = body.serviceTier;
         if (body.cwd) overrides.cwd = body.cwd;
         if (body.model) overrides.model = body.model;
         if (body.sandbox) overrides.sandbox = body.sandbox;
@@ -6330,6 +6652,16 @@ async function handleApi(req, res) {
           throw Object.assign(new Error("Only the owning conversation may resume this thread with overrides."), { statusCode: 403 });
         }
 
+        const source = resolveBoundSelection(body.threadId);
+        const existing = wasAlreadyVerifiedRoot ? getThreadState(body.threadId, { recoverCold: true }) : threads.get(body.threadId);
+        const before = { ...existing?.fieldRevisions };
+        const beforeModelReport = existing?.modelReportRevision;
+        let catalog = body.serviceTier || body.model ? await dispatchCatalog() : latestCatalog;
+        if (threadIdentities.get(body.threadId) !== lockIdentBefore || (existing && (threads.get(body.threadId) !== existing ||
+            existing.fieldRevisions.model !== before.model || existing.fieldRevisions.serviceTier !== before.serviceTier))) throw settingsChanged();
+        const { rpcOverrides } = overridePlan(catalog, body, {}, {}, source);
+        if (rpcOverrides.serviceTier) overrides.serviceTier = rpcOverrides.serviceTier;
+
         const reservedBuf = !wasAlreadyManagedRoot ? getOrCreatePendingBuffer(body.threadId, { forResume: true }) : null;
         if (reservedBuf) reservedBuf.reservedByResume = true;
         activeAdmissionOps += 1;
@@ -6347,7 +6679,17 @@ async function handleApi(req, res) {
             }
             if (claiming) resumeOwnerAction(read);
           }
-          resData = await rpcCall("thread/resume", { threadId: body.threadId, excludeTurns: true, ...overrides });
+          if (existing && (threads.get(body.threadId) !== existing || existing.fieldRevisions.model !== before.model ||
+              existing.fieldRevisions.serviceTier !== before.serviceTier)) throw settingsChanged();
+          try {
+            resData = await rpcCall("thread/resume", { threadId: body.threadId, excludeTurns: true, ...overrides });
+          } catch (err) {
+            if (wasAlreadyVerifiedRoot && (rpcOverrides.serviceTier || (body.model && body.model !== source.model)) &&
+                threadIdentities.get(body.threadId) === lockIdentBefore) invalidateUnknownOutcome(existing, before, err);
+            throw err;
+          }
+          if (!configRequested && resData.serviceTier && !/^(default|standard)$/i.test(resData.serviceTier) &&
+              !targetModelDef(catalog, resData.model || source.model)) catalog = await dispatchCatalog();
         } catch (err) {
           if (reservedBuf) {
             reservedBuf.reservedByResume = false;
@@ -6533,13 +6875,46 @@ async function handleApi(req, res) {
         }
 
         const effective = resumeSettings(resData);
+        const responseDef = targetModelDef(catalog, effective.model || body.model || source.model);
+        const tier = extractUpstreamServiceTier(resData, responseDef);
+        const modelChanged = Boolean(effective.model && source.model && effective.model !== source.model);
+        const responseFields = {};
+        if (effective.model) responseFields.model = effective.model;
+        if (effective.effort !== undefined || modelChanged) responseFields.effort = effective.effort ?? null;
+        if (tier.present || rpcOverrides.serviceTier || modelChanged) {
+          responseFields.serviceTier = tier.value ?? null;
+          responseFields.serviceTierName = tierName(tier.value, responseDef);
+        }
         const mismatches = constraintMismatches(effective);
+        if (!body.prompt && rpcOverrides.serviceTier && tier.value !== rpcOverrides.serviceTier) {
+          mismatches.push(`serviceTier requested=${rpcOverrides.serviceTier} effective=${tier.value ?? "unknown"}`);
+        }
+        const revisionsMatch = !existing || (threads.get(body.threadId) === existing && existing.fieldRevisions.model === before.model &&
+          (!modelChanged || existing.modelReportRevision === beforeModelReport));
+        const allRevisionsMatch = revisionsMatch && (!existing || (existing.fieldRevisions.effort === before.effort &&
+          existing.fieldRevisions.serviceTier === before.serviceTier));
+        // A late response cannot pair a different model with a newer observation from the old one.
+        const observedFields = revisionsMatch && (!modelChanged || allRevisionsMatch) ? responseFields : {};
+        if (existing && revisionsMatch) {
+          if (existing.fieldRevisions.effort !== before.effort) delete observedFields.effort;
+          if (existing.fieldRevisions.serviceTier !== before.serviceTier) {
+            delete observedFields.serviceTier;
+            delete observedFields.serviceTierName;
+          }
+        }
         if (mismatches.length > 0) {
           if (!wasAlreadyManagedRoot) {
             discardPendingBuffer(body.threadId, "resume_constraint_mismatch");
           }
+          if (rpcOverrides.serviceTier && wasAlreadyVerifiedRoot && threadIdentities.get(body.threadId) === lockIdentBefore &&
+              allRevisionsMatch && Object.keys(observedFields).length) {
+            writeThreadFields(existing, observedFields);
+            appendThreadLog(existing, { kind: "thread_settings", scopedSettingsFormat: 2, action: "resume_observed", ...observedFields });
+          }
           const err = new Error(`Resume constraint mismatch (upstream kept loaded thread settings): ${mismatches.join("; ")}`);
           err.statusCode = 409;
+          err.extra = { code: "CONSTRAINT_MISMATCH", stage: "constraint_check", threadId: body.threadId,
+            requested: rpcOverrides, effective: { ...effective, serviceTier: tier.value ?? null } };
           throw err;
         }
 
@@ -6625,11 +7000,9 @@ async function handleApi(req, res) {
           approvalPolicy: effective.approvalPolicy || existingSt?.approvalPolicy || null,
         });
         const st = getThreadState(body.threadId, { recoverCold: true });
-        const previousModel = st.model;
         st.cwd = effective.cwd || st.cwd;
-        st.model = effective.model || st.model;
-        if (effective.effort !== undefined) st.effort = effective.effort;
-        else if (st.model !== previousModel) st.effort = null;
+        if (!Object.hasOwn(st, "serviceTier") && !Object.hasOwn(observedFields, "serviceTier")) Object.assign(observedFields, tierFields(source));
+        writeThreadFields(st, observedFields);
         st.sandbox = effective.sandbox || st.sandbox;
         st.approvalPolicy = effective.approvalPolicy || st.approvalPolicy;
         st.name = resData.thread?.name || st.name;
@@ -6681,7 +7054,7 @@ async function handleApi(req, res) {
 
         appendThreadLog(st, {
           kind: "thread_meta",
-          action: "resume",
+          action: "resume", ...tierFields(st),
           classification: sourceVerified ? "root" : "provisional_root",
           sourceVerified,
           name: st.name,
@@ -6699,51 +7072,28 @@ async function handleApi(req, res) {
         replayPendingBuffer(body.threadId, st, { upstreamStatusType: resumedStatusType });
         tryResolvePendingSubagents();
 
-        let turnId = null;
+        let turn = { turnId: null };
         if (body.prompt) {
           const capturedRoutingGen = getThreadRoutingGen(body.threadId);
-          assertRoutingGenUnchanged(body.threadId, capturedRoutingGen, "resume_prompt");
-          const turnParams = { threadId: body.threadId, input: makeTextInput(body.prompt) };
-          if (body.model) turnParams.model = body.model;
-          if (body.effort) turnParams.effort = body.effort;
-          applyCollaborationMode(turnParams, body, st);
-          const turnCtx = prepareTurnStartContext(st, body);
-          const tRes = await rpcCall("turn/start", turnParams);
-          assertRoutingGenUnchanged(body.threadId, capturedRoutingGen, "resume_prompt");
-          if (threads.get(body.threadId) !== st) {
-            const err = new Error(`Thread "${body.threadId}" state changed during resume prompt.`);
-            err.statusCode = 409;
-            throw err;
-          }
-          turnId = tRes.turn?.id || tRes.turnId || null;
-          const commitInfo = finalizeTurnStart(st, turnId, turnCtx);
-          if (st.ownerConversationId) refreshConversationFlags(st.ownerConversationId);
-          appendThreadLog(st, {
-            kind: "supervisor_prompt",
-            action: "resume",
-            turnId,
-            model: turnCtx.snapshot.model,
-            effort: turnCtx.snapshot.effort,
-            effortExplicit: true,
-            committed: commitInfo.committed,
-            turnConfigApplied: commitInfo.turnConfigApplied,
-            threadConfigApplied: commitInfo.threadConfigApplied,
-            mode: reqMode,
-            prompt: body.prompt,
-          });
+          const verify = () => {
+            assertRoutingGenUnchanged(body.threadId, capturedRoutingGen, "resume_prompt");
+            if (threads.get(body.threadId) !== st) throw settingsChanged();
+          };
+          verify();
+          turn = await dispatchTurn(st, { ...body, ...rpcOverrides }, "resume", reqMode, verify);
         }
 
         if (sourceVerified && st.ownerConversationId === reqConvId) rememberBinding(st);
         return {
           instanceId: INSTANCE_ID,
           threadId: body.threadId,
-          turnId,
+          ...turn,
           cursor: formatCursor(cursorBefore),
           status: st.status,
           ownerConversationId: st.ownerConversationId,
           ...(st.observationIncomplete ? { observationIncomplete: true } : {}),
           ...(st.hasUnobservedActiveTurn ? { hasUnobservedActiveTurn: true } : {}),
-          effective: { cwd: st.cwd, sandbox: st.sandbox, approvalPolicy: st.approvalPolicy, model: st.model, effort: st.effort },
+          effective: { cwd: st.cwd, sandbox: st.sandbox, approvalPolicy: st.approvalPolicy, ...threadEffective(st) },
           logPath: st.logPath,
         };
       });
@@ -6761,7 +7111,16 @@ async function handleApi(req, res) {
       }
       const reqMode = validateMode(body.mode);
 
+      checkTierInput(body);
+      const sourceSt = threads.get(body.threadId);
+      const catalog = await dispatchCatalog();
+      if (threadIdentities.get(body.threadId) !== srcIdent ||
+          (body.model && !body.serviceTier && threads.get(body.threadId) !== sourceSt)) throw settingsChanged();
+      // Plan from the source after the catalog await. No further await precedes thread/fork.
+      const source = resolveBoundSelection(body.threadId);
+      const { rpcOverrides } = overridePlan(catalog, body, {}, {}, source);
       const params = { threadId: body.threadId, excludeTurns: true };
+      if (rpcOverrides.serviceTier) params.serviceTier = rpcOverrides.serviceTier;
       if (body.cwd) params.cwd = body.cwd;
       if (body.model) params.model = body.model;
       if (body.effort) params.config = { model_reasoning_effort: body.effort };
@@ -6782,7 +7141,12 @@ async function handleApi(req, res) {
       const effApproval = normalizeApprovalPolicy(resData.approvalPolicy);
 
       // Check effective constraints BEFORE committing identity, owner, or logs (never admit on 409)
+      const def = targetModelDef(catalog, resData.model || body.model || source.model);
+      const responseTier = extractUpstreamServiceTier(resData, def).value ?? null;
       const mismatches = [];
+      if (rpcOverrides.serviceTier && responseTier !== rpcOverrides.serviceTier) {
+        mismatches.push(`serviceTier requested=${rpcOverrides.serviceTier} effective=${responseTier}`);
+      }
       if (body.sandbox && effSandbox && normalizeSandboxPolicy(body.sandbox) !== effSandbox) {
         mismatches.push(`sandbox requested=${body.sandbox} effective=${effSandbox}`);
       }
@@ -6798,12 +7162,13 @@ async function handleApi(req, res) {
         }
         const err = new Error(`Fork constraint mismatch: ${mismatches.join("; ")}`);
         err.statusCode = 409;
-        err.extra = { threadId: newThreadId, stage: "constraint_check" };
+        err.extra = { code: "CONSTRAINT_MISMATCH", threadId: newThreadId, stage: "constraint_check", requested: rpcOverrides,
+          effective: { model: resData.model ?? null, serviceTier: responseTier } };
         throw err;
       }
 
       const out = await withThreadLock(newThreadId, async () => {
-        const nextForkModel = resData.model || null;
+        const nextForkModel = resData.model || body.model || null;
         const forkRespEffort = extractResponseEffort(resData);
         const sourceSt = threads.get(body.threadId);
         const effEffort =
@@ -6827,8 +7192,8 @@ async function handleApi(req, res) {
         // Bind routing ONLY on the new forked thread (source thread stays untouched)
         bindNewThreadOwner(st, body.ownerConversationId);
         st.cwd = effCwd || st.cwd;
-        st.model = nextForkModel || st.model;
-        st.effort = effEffort;
+        writeThreadFields(st, { model: nextForkModel || st.model, effort: effEffort,
+          serviceTier: responseTier, serviceTierName: tierName(responseTier, def) });
         st.sandbox = effSandbox || st.sandbox;
         st.approvalPolicy = effApproval || st.approvalPolicy;
         st.name = effName || st.name;
@@ -6836,7 +7201,7 @@ async function handleApi(req, res) {
 
         appendThreadLog(st, {
           kind: "thread_meta",
-          action: "fork",
+          action: "fork", ...tierFields(st),
           sourceThreadId: body.threadId,
           name: st.name,
           cwd: st.cwd,
@@ -6856,35 +7221,10 @@ async function handleApi(req, res) {
           } catch {}
         }
 
-        let turnId = null;
+        let turn = { turnId: null };
         if (body.prompt) {
-          const turnParams = { threadId: newThreadId, input: makeTextInput(body.prompt) };
-          if (body.model) turnParams.model = body.model;
-          if (body.effort) turnParams.effort = body.effort;
-          try {
-            applyCollaborationMode(turnParams, body, st);
-            const turnCtx = prepareTurnStartContext(st, body);
-            const tRes = await rpcCall("turn/start", turnParams);
-            turnId = tRes.turn?.id || tRes.turnId || null;
-            const commitInfo = finalizeTurnStart(st, turnId, turnCtx);
-            if (st.ownerConversationId) refreshConversationFlags(st.ownerConversationId);
-            appendThreadLog(st, {
-              kind: "supervisor_prompt",
-              action: "fork",
-              turnId,
-              model: turnCtx.snapshot.model,
-              effort: turnCtx.snapshot.effort,
-              effortExplicit: true,
-              committed: commitInfo.committed,
-              turnConfigApplied: commitInfo.turnConfigApplied,
-              threadConfigApplied: commitInfo.threadConfigApplied,
-              mode: reqMode,
-              prompt: body.prompt,
-            });
-          } catch (e) {
-            e.extra = { threadId: newThreadId, stage: "turn_start" };
-            throw e;
-          }
+          try { turn = await dispatchTurn(st, { ...body, ...rpcOverrides }, "fork", reqMode); }
+          catch (err) { err.extra = { ...err.extra, threadId: newThreadId, stage: "turn_start" }; throw err; }
         }
 
         rememberBinding(st);
@@ -6892,11 +7232,11 @@ async function handleApi(req, res) {
           instanceId: INSTANCE_ID,
           sourceThreadId: body.threadId,
           threadId: newThreadId,
-          turnId,
+          ...turn,
           cursor: formatCursor(cursorBefore),
           status: st.status,
           ...(st.observationIncomplete ? { observationIncomplete: true } : {}),
-          effective: { cwd: st.cwd, sandbox: st.sandbox, approvalPolicy: st.approvalPolicy, model: st.model, effort: st.effort },
+          effective: { cwd: st.cwd, sandbox: st.sandbox, approvalPolicy: st.approvalPolicy, ...threadEffective(st) },
           logPath: st.logPath,
         };
       });
@@ -6908,61 +7248,15 @@ async function handleApi(req, res) {
       if (!requested.threadId || !requested.prompt) {
         return jsonResponse(res, 400, { error: "threadId and prompt required" });
       }
+      checkTierInput(requested);
       assertControllableManagedRoot(requested.threadId, "send");
-      const reqMode = validateMode(requested.mode);
+      validateMode(requested.mode);
       const out = await withThreadLock(requested.threadId, async () => {
         // R4 P0 #2: Recheck authority inside lock and fence in-flight RPC commit with routingGen
         assertControllableManagedRoot(requested.threadId, "send");
         const capturedRoutingGen = getThreadRoutingGen(requested.threadId);
         const st = getThreadState(requested.threadId, { recoverCold: true });
-        const selection = sessionSelection(st, requested);
-        const body = withPreferredModel(requested, selection, {}, st.model);
-        const cursorBefore = st.nextSeq - 1;
-        const turnParams = {
-          threadId: body.threadId,
-          input: makeTextInput(body.prompt),
-        };
-        if (body.model) turnParams.model = body.model;
-        if (body.effort) turnParams.effort = body.effort;
-        if (body.cwd) turnParams.cwd = body.cwd;
-        if (body.approvalPolicy) turnParams.approvalPolicy = body.approvalPolicy;
-        applyCollaborationMode(turnParams, body, st);
-
-        const turnCtx = prepareTurnStartContext(st, body);
-        const tRes = await rpcCall("turn/start", turnParams);
-        assertRoutingGenUnchanged(body.threadId, capturedRoutingGen, "send");
-        if (threads.get(body.threadId) !== st) {
-          const err = new Error(`Thread "${body.threadId}" state was revoked during send.`);
-          err.statusCode = 409;
-          throw err;
-        }
-        const turnId = tRes.turn?.id || tRes.turnId || null;
-        const commitInfo = finalizeTurnStart(st, turnId, turnCtx);
-        if (st.ownerConversationId) refreshConversationFlags(st.ownerConversationId);
-        if (commitInfo.committed) {
-          consumeSelection(st.ownerConversationId, st.threadId, selection);
-          if (st.ownerConversationId === normalizeConversationId(body.ownerConversationId)) rememberBinding(st);
-        }
-        appendThreadLog(st, {
-          kind: "supervisor_prompt",
-          action: "send",
-          turnId,
-          model: turnCtx.snapshot.model,
-          effort: turnCtx.snapshot.effort,
-          effortExplicit: true,
-          committed: commitInfo.committed,
-          turnConfigApplied: commitInfo.turnConfigApplied,
-          threadConfigApplied: commitInfo.threadConfigApplied,
-          mode: reqMode,
-          prompt: body.prompt,
-        });
-        return {
-          instanceId: INSTANCE_ID,
-          threadId: body.threadId,
-          turnId,
-          cursor: formatCursor(cursorBefore),
-          status: st.status,
-        };
+        return sendWithSelection(st, requested, capturedRoutingGen);
       });
       if (out.turnId) maybeOpenDesktop(out.threadId);
       return jsonResponse(res, 200, out);
@@ -6973,6 +7267,8 @@ async function handleApi(req, res) {
       if (!body.threadId || !body.prompt) {
         return jsonResponse(res, 400, { error: "threadId and prompt required" });
       }
+      checkTierInput(body);
+      if (Object.hasOwn(body, "serviceTier") && !body.fallbackSend) return jsonResponse(res, 400, { error: "serviceTier requires fallbackSend" });
       assertControllableManagedRoot(body.threadId, "steer");
       const out = await withThreadLock(body.threadId, async () => {
         // R4 P0 #2: Recheck authority inside lock and fence in-flight steer & fallback turn/start with routingGen
@@ -6997,45 +7293,7 @@ async function handleApi(req, res) {
 
         if (!expectedTurnId) {
           if (body.fallbackSend && !explicitTurnId) {
-            const cursorBefore = st.nextSeq - 1;
-            const selection = sessionSelection(st, body);
-            const next = withPreferredModel(body, selection, {}, st.model);
-            const turnCtx = prepareTurnStartContext(st, next);
-            const tRes = await rpcCall("turn/start", {
-              threadId: body.threadId,
-              input: makeTextInput(body.prompt),
-              model: next.model,
-              effort: next.effort,
-            });
-            assertRoutingGenUnchanged(body.threadId, capturedRoutingGen, "steer_fallback");
-            if (threads.get(body.threadId) !== st) {
-              const err = new Error(`Thread "${body.threadId}" state was revoked during steer fallback.`);
-              err.statusCode = 409;
-              throw err;
-            }
-            const turnId = tRes.turn?.id || tRes.turnId || null;
-            const commitInfo = finalizeTurnStart(st, turnId, turnCtx);
-            if (commitInfo.committed) consumeSelection(st.ownerConversationId, st.threadId, selection);
-            if (st.ownerConversationId) refreshConversationFlags(st.ownerConversationId);
-            appendThreadLog(st, {
-              kind: "supervisor_prompt",
-              action: "fallback_send",
-              turnId,
-              model: turnCtx.snapshot.model,
-              effort: turnCtx.snapshot.effort,
-              effortExplicit: true,
-              committed: commitInfo.committed,
-              turnConfigApplied: commitInfo.turnConfigApplied,
-              threadConfigApplied: commitInfo.threadConfigApplied,
-              prompt: body.prompt,
-            });
-            return {
-              mode: "fallback_send",
-              instanceId: INSTANCE_ID,
-              threadId: body.threadId,
-              turnId,
-              cursor: formatCursor(cursorBefore),
-            };
+            return { mode: "fallback_send", ...await sendWithSelection(st, body, capturedRoutingGen, true) };
           }
           const err = new Error("No active turn to steer (thread is idle). Use `send` or pass --fallback-send (without --turn-id).");
           err.statusCode = 409;
@@ -7075,46 +7333,7 @@ async function handleApi(req, res) {
           // and the RPC error explicitly indicates no active turn (never on timeout or turn mismatch).
           if (body.fallbackSend && !explicitTurnId && !st.activeTurnId && isNoActiveTurnError(err)) {
             assertRoutingGenUnchanged(body.threadId, capturedRoutingGen, "steer_fallback");
-            const fbCursorBefore = st.nextSeq - 1;
-            const selection = sessionSelection(st, body);
-            const next = withPreferredModel(body, selection, {}, st.model);
-            const turnCtx = prepareTurnStartContext(st, next);
-            const tRes = await rpcCall("turn/start", {
-              threadId: body.threadId,
-              input: makeTextInput(body.prompt),
-              model: next.model,
-              effort: next.effort,
-            });
-            assertRoutingGenUnchanged(body.threadId, capturedRoutingGen, "steer_fallback");
-            if (threads.get(body.threadId) !== st) {
-              const e2 = new Error(`Thread "${body.threadId}" state was revoked during steer fallback.`);
-              e2.statusCode = 409;
-              throw e2;
-            }
-            const turnId = tRes.turn?.id || tRes.turnId || null;
-            const commitInfo = finalizeTurnStart(st, turnId, turnCtx);
-            if (commitInfo.committed) consumeSelection(st.ownerConversationId, st.threadId, selection);
-            if (st.ownerConversationId) refreshConversationFlags(st.ownerConversationId);
-            appendThreadLog(st, {
-              kind: "supervisor_prompt",
-              action: "fallback_send",
-              turnId,
-              model: turnCtx.snapshot.model,
-              effort: turnCtx.snapshot.effort,
-              effortExplicit: true,
-              committed: commitInfo.committed,
-              turnConfigApplied: commitInfo.turnConfigApplied,
-              threadConfigApplied: commitInfo.threadConfigApplied,
-              prompt: body.prompt,
-            });
-            return {
-              mode: "fallback_send",
-              steerError: err.message,
-              instanceId: INSTANCE_ID,
-              threadId: body.threadId,
-              turnId,
-              cursor: formatCursor(fbCursorBefore),
-            };
+            return { mode: "fallback_send", steerError: err.message, ...await sendWithSelection(st, body, capturedRoutingGen, true) };
           }
           throw err;
         }
@@ -7559,6 +7778,7 @@ if (IDLE_TIMEOUT_MS > 0) {
         cancelWatchdogTimers(st, "cancelled", { reschedule: false });
         syncIdentityMetadata(st);
         evictedThreadMeta.set(tid, {
+          ...tierFields(st),
           nextSeq: st.nextSeq,
           evictedBefore: true,
           startedTurnIds: new Set(st.startedTurnIds),

@@ -15,6 +15,7 @@ const savedThreads = new Map(["cold-root", "cold-child"].map(id => [id, {
 const lastTurnByThread = new Map();
 const pendingFromClient = new Map();
 const REPLIES_LOG = process.env.MOCK_REPLIES_LOG || "";
+const tierScenario = process.env.MOCK_TIER_SCENARIO;
 const PANEL_RPC_LOG = process.env.MOCK_PANEL_RPC_LOG;
 
 function logClientReply(rec) {
@@ -59,6 +60,23 @@ rl.on("line", (line) => {
   const { id, method, params = {} } = msg;
   if (PANEL_RPC_LOG) fs.appendFileSync(PANEL_RPC_LOG, JSON.stringify({ method, params }) + "\n");
 
+  // Optional deterministic interleavings at a specific RPC boundary.
+  if (tierScenario && fs.existsSync(tierScenario)) {
+    const steps = JSON.parse(fs.readFileSync(tierScenario, "utf8"));
+    if (steps[0]?.method === method) {
+      const [step, ...rest] = steps;
+      fs.writeFileSync(tierScenario, JSON.stringify(rest));
+      for (const notification of step.notifications || []) send({ jsonrpc: "2.0", ...notification });
+      if (step.disconnect) return process.exit(0);
+      if (step.drop) return;
+      if (step.error) return send({ jsonrpc: "2.0", id, error: step.error });
+      if (step.result) {
+        const reply = () => send({ jsonrpc: "2.0", id, result: step.result });
+        return step.delayMs ? setTimeout(reply, step.delayMs) : reply();
+      }
+    }
+  }
+
   if (method === "initialize") {
     return send({ jsonrpc: "2.0", id, result: { serverInfo: { name: "mock-codex", version: "1.0.0" } } });
   }
@@ -71,16 +89,22 @@ rl.on("line", (line) => {
       send({ jsonrpc: "2.0", method: "thread/started", params: { thread: { id: tid, source: "cli", name: "Verified Late", cwd: m?.cwd || process.cwd() } } });
     }
     const supportedReasoningEfforts = ["low", "medium", "high"].map(reasoningEffort => ({ reasoningEffort }));
-    return send({ jsonrpc: "2.0", id, result: { models: [
-      { id: "mock-model", isDefault: true, supportedReasoningEfforts },
-      { id: "second-model", supportedReasoningEfforts },
-      { id: "gpt-6.2-sol", supportedReasoningEfforts: [...supportedReasoningEfforts, { reasoningEffort: "max" }] },
-      { id: "gpt-6.2-astra", supportedReasoningEfforts: [...supportedReasoningEfforts, { reasoningEffort: "ultra" }] },
-    ] } });
+    const fast = { id: "priority", name: "Fast", description: "Faster responses" };
+    const models = [
+      { id: "mock-model", serviceTiers: [], additionalSpeedTiers: ["fast"], isDefault: true, supportedReasoningEfforts },
+      { id: "second-model", additionalSpeedTiers: ["fast"], supportedReasoningEfforts },
+      { id: "gpt-6.2-sol", serviceTiers: [fast], supportedReasoningEfforts: [...supportedReasoningEfforts, { reasoningEffort: "max" }] },
+      { id: "gpt-6.2-astra", serviceTiers: [fast, { id: "turbo_x", name: "Express" }], supportedReasoningEfforts: [...supportedReasoningEfforts, { reasoningEffort: "ultra" }] },
+      { id: "tier-collision", serviceTiers: [fast, { id: "fast", name: "Separate fast" }], supportedReasoningEfforts },
+      { id: "unknown-tiers", supportedReasoningEfforts },
+    ];
+    const offset = Number(params.cursor || 0);
+    const page = models.slice(offset, offset + Math.min(params.limit || 100, 3));
+    return send({ jsonrpc: "2.0", id, result: { models: page, nextCursor: offset + page.length < models.length ? String(offset + page.length) : null } });
   }
 
   if (method === "config/read") {
-    return send({ jsonrpc: "2.0", id, result: { config: { model: null, model_reasoning_effort: "medium" } } });
+    return send({ jsonrpc: "2.0", id, result: { config: { model: null, model_reasoning_effort: "medium", service_tier: "default" } } });
   }
 
   if (method === "thread/start") {
@@ -90,6 +114,7 @@ rl.on("line", (line) => {
       source: "cli",
       cwd: params.cwd || process.cwd(),
       model: params.model || "mock-model",
+      serviceTier: params.serviceTier || "default",
       ...(params.config && { reasoningEffort: params.config.model_reasoning_effort }),
       sandbox: params.sandbox || "workspace-write",
       approvalPolicy: params.approvalPolicy || "on-request",
@@ -132,6 +157,7 @@ rl.on("line", (line) => {
       source: saved?.source || "cli",
       cwd: params.cwd || saved?.cwd || process.cwd(),
       model: params.model || saved?.model || "mock-model",
+      serviceTier: params.serviceTier || saved?.serviceTier || "default",
       sandbox: params.sandbox || saved?.sandbox || "workspace-write",
       approvalPolicy: params.approvalPolicy || saved?.approvalPolicy || "on-request",
       name: saved?.name || "resumed",
@@ -151,6 +177,7 @@ rl.on("line", (line) => {
       source: "cli",
       cwd: params.cwd || src.cwd || process.cwd(),
       model: params.model || src.model || "mock-model",
+      serviceTier: params.serviceTier || src.serviceTier || "default",
       ...(params.config && { reasoningEffort: params.config.model_reasoning_effort }),
       sandbox: params.sandbox || src.sandbox || "workspace-write",
       approvalPolicy: params.approvalPolicy || src.approvalPolicy || "on-request",

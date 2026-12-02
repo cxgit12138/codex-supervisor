@@ -1,14 +1,18 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import vm from "node:vm";
-import { execFileSync, fork, spawn } from "node:child_process";
+import { execFile, execFileSync, fork, spawn } from "node:child_process";
 import { once } from "node:events";
+import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
 import { after, test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { createPanelAccess, matchesPanelOwner } from "../skills/codex-supervisor/scripts/panel-access.mjs";
+import { modelServiceTiers, normalizeServiceTierForModel, extractUpstreamServiceTier, isValidServiceTierString,
+  validateSelection } from "../lib/service-tier.mjs";
 import { readUsage } from "../lib/usage.mjs";
 import { threadOwnerFile } from "../lib/thread-ownership.mjs";
 import { createUpdateChecker, pluginVersion, repositoryUrl } from "../lib/update.mjs";
@@ -229,9 +233,9 @@ test("home controls follow the bound model and clear previous conversation data"
   assert.equal(getElementById("session-hint").hidden, false);
 });
 
-async function withBridge(run) {
+async function withBridge(run, options = {}) {
   for (const dir of [stateDir, configDir, process.env.CODEX_HOME, rpcLog]) fs.rmSync(dir, { recursive: true, force: true });
-  const env = { ...process.env, CODEX_BIN: process.execPath, MOCK_PANEL_RPC_LOG: rpcLog };
+  const env = { ...process.env, CODEX_BIN: process.execPath, MOCK_PANEL_RPC_LOG: rpcLog, ...options };
   const scripts = path.join(root, "skills/codex-supervisor/scripts");
   let child, done;
   async function start(extraEnv) {
@@ -266,6 +270,635 @@ async function withBridge(run) {
     await stop();
   }
 }
+
+const tierScenarioFile = path.join(temp, "tier-scenario.json");
+function withTierBridge(run) {
+  fs.writeFileSync(tierScenarioFile, "[]");
+  return withBridge(run, { MOCK_TIER_SCENARIO: tierScenarioFile });
+}
+function scriptRpc(...steps) { fs.writeFileSync(tierScenarioFile, JSON.stringify(steps)); }
+async function bridgeRequest(route, body, ticket) {
+  const { token, port } = JSON.parse(fs.readFileSync(path.join(stateDir, "daemon.json")));
+  const response = await fetch("http://127.0.0.1:" + port + route, {
+    method: body === undefined ? "GET" : "POST",
+    headers: { Authorization: ticket ? "Panel " + ticket : "Bearer " + token, "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  return { status: response.status, data: await response.json() };
+}
+function threadLog(tid) {
+  return fs.readFileSync(path.join(stateDir, "logs", tid + ".jsonl"), "utf8").trim().split("\n").map(line => JSON.parse(line));
+}
+function settingsNotice(threadId, threadSettings, turnId) {
+  return { method: "thread/settings/updated", params: { threadId, threadSettings, turnId } };
+}
+function turnNotice(threadId, id, started) {
+  return { method: started ? "turn/started" : "turn/completed", params: { threadId, turn: { id, status: started ? "inProgress" : "completed" } } };
+}
+
+test("service tier validation distinguishes incomplete catalogs, unknown capabilities, collisions and clears", () => {
+  const modern = modelServiceTiers({ serviceTiers: [
+    { id: "fast" }, { id: "priority" }, { id: "Express_X" }, { id: "Express_X" }, { id: "Standard" }, { id: "" },
+  ] });
+  assert.deepEqual(modern.serviceTiers.map(t => t.id), ["fast", "priority", "Express_X"]);
+  assert.equal(normalizeServiceTierForModel("fast", modern), "fast");
+  assert.equal(normalizeServiceTierForModel("priority", modern), "priority");
+  assert.equal(normalizeServiceTierForModel("priority", modelServiceTiers({ additionalSpeedTiers: ["fast"] })), "fast");
+  for (const raw of ["fast", "Fast", "FAST"]) {
+    assert.equal(normalizeServiceTierForModel(raw, modelServiceTiers({ serviceTiers: [{ id: "Priority" }] })), "Priority");
+  }
+  assert.equal(normalizeServiceTierForModel("PRIORITY", modern), "priority");
+  assert.equal(normalizeServiceTierForModel("FAST", modern), "fast");
+  assert.equal(normalizeServiceTierForModel("express_x", modern), "express_x");
+  assert.deepEqual(extractUpstreamServiceTier({}), { present: false, value: undefined });
+  assert.deepEqual(extractUpstreamServiceTier({ serviceTier: null }), { present: true, value: null });
+  for (const bad of [null, " fast", "fast ", "x\u0000y", "z\u007f", "x".repeat(257)]) assert.equal(isValidServiceTierString(bad), false);
+  const models = [
+    { id: "empty", ...modelServiceTiers({ serviceTiers: [], additionalSpeedTiers: ["fast"] }) },
+    { id: "old", ...modelServiceTiers({}) }, { id: "both", ...modern },
+  ];
+  for (const catalogComplete of [false, true]) {
+    const cat = { models, catalogComplete, configuredModel: "both" };
+    for (const id of ["empty", "old", "missing"]) {
+      const validate = (tier, scope) => validateSelection(cat, { serviceTier: tier, model: id }, { changedKeys: ["serviceTier"], scope });
+      assert.equal(validate("standard", "global").serviceTier, "default");
+      assert.equal(validate("", "session").serviceTier, "");
+      assert.throws(() => validate("priority", "global"), { statusCode: !catalogComplete && id === "missing" ? 503 : 400 });
+      if (id === "empty") assert.throws(() => validate("priority", "dispatch"));
+      else assert.equal(validate("priority", "dispatch").serviceTier, "priority");
+    }
+    assert.throws(() => validateSelection(cat, { model: "empty", effort: "", serviceTier: "bad" },
+      { changedKeys: ["effort", "serviceTier"], scope: "global" }));
+    assert.equal(validateSelection(cat, { serviceTier: "Express_X" }, { changedKeys: ["serviceTier"], scope: "global" }).serviceTier, "Express_X");
+  }
+});
+
+test("service tier preferences, dispatch precedence, wire omissions, and session isolation", () => withTierBridge(async cli => {
+  const health = cli("", "health");
+  assert.equal(health.capabilities.serviceTier, true);
+  assert.equal(cli("", "models", "--limit", "2").models.length, 2);
+  const { ticket } = cli("a", "panel");
+  const panel = (route, body) => bridgeRequest("/panel/" + route, body, ticket);
+  const catalog = (await panel("models", {})).data;
+  assert.equal(catalog.daemonInstanceId, health.instanceId);
+  assert.equal(catalog.catalogComplete, true);
+  assert.equal(catalog.serviceTiersKnown, true);
+  assert.equal(catalog.configuredServiceTier, "default");
+  assert.equal(catalog.models.find(m => m.id === "gpt-6.2-astra").serviceTiers[1].name, "Express");
+  const settings = patch => panel("settings", { patch });
+  assert.equal((await settings({ model: "gpt-6.2-astra", serviceTier: "Fast" })).data.serviceTier, "priority");
+  assert.equal(JSON.parse(fs.readFileSync(settingsFile)).serviceTier, "priority");
+  assert.equal((await settings({ serviceTier: "" })).data.serviceTier, "");
+  await panel("session-settings", { threadId: null, patch: { serviceTier: "FAST" } });
+  assert.deepEqual((await panel("session-settings", { threadId: null, patch: { serviceTier: "" } })).data.selection, {});
+  assert.equal((await settings({ serviceTier: "turbo_x" })).status, 200);
+  assert.equal((await settings({ effort: "", serviceTier: "bad" })).status, 400);
+  assert.equal((await panel("session-settings", { threadId: null, patch: { model: "mock-model" } })).status, 200);
+  const a = cli("a", "start");
+  assert.equal(a.effective.serviceTier, "default");
+  assert.equal(Object.hasOwn(rpcCalls("thread/start").at(-1), "serviceTier"), false);
+  const b = cli("b", "start");
+  assert.equal(b.effective.serviceTier, "turbo_x");
+  const mutations = () => ["thread/start", "thread/resume", "thread/fork", "turn/start", "turn/steer"].map(method => rpcCalls(method).length);
+  const baseline = mutations();
+  for (const action of ["start", "resume", "fork", "send", "steer"]) {
+    const invalid = await bridgeRequest("/" + action, { threadId: b.threadId, ownerConversationId: "b",
+      prompt: "must not dispatch", fallbackSend: true, serviceTier: "" });
+    assert.equal(invalid.status, 400, action);
+    assert.match(invalid.data.error, /Invalid serviceTier/);
+  }
+  assert.deepEqual(mutations(), baseline);
+  const before = rpcCalls("thread/start").length;
+  assert.throws(() => cli("a", "start", "--model", "mock-model", "--service-tier", "priority"));
+  assert.equal(rpcCalls("thread/start").length, before);
+  const tid = b.threadId;
+  assert.equal(cli("b", "send", tid, "--prompt", "inherit").effective.serviceTier, "turbo_x");
+  assert.equal(Object.hasOwn(rpcCalls("turn/start").at(-1), "serviceTier"), false);
+  const downgrade = cli("b", "send", tid, "--model", "mock-model", "--prompt", "switch");
+  assert.equal(rpcCalls("turn/start").at(-1).serviceTier, "default");
+  assert.equal(downgrade.serviceTierUnconfirmed, true);
+  assert.equal(downgrade.effective.serviceTier, null);
+  const req = cli("b", "send", tid, "--mode", "plan", "--service-tier", "standard", "--prompt", "change");
+  assert.equal(req.requested.serviceTier, "default");
+  const params = rpcCalls("turn/start").at(-1);
+  assert.equal(params.serviceTier, "default");
+  assert.equal(Object.hasOwn(params.collaborationMode.settings, "serviceTier"), false);
+  assert.equal(fs.readFileSync(rpcLog, "utf8").includes("serviceTierSource"), false);
+  const ticketB = cli("b", "panel", tid).ticket;
+  assert.equal((await bridgeRequest("/panel/scope", {}, ticketB)).data.currentServiceTier, null);
+  assert.equal(cli("", "status", tid).summary.serviceTier, null);
+  assert.equal(threadLog(tid).filter(r => r.kind === "supervisor_prompt").at(-1).serviceTierConfirmed, false);
+  fs.writeFileSync(settingsFile, JSON.stringify({ model: "mock-model", serviceTier: "obsolete" }));
+  assert.equal((await settings({ openDesktop: false })).status, 200);
+}));
+
+test("service tier constraint failures preserve the binding and report recoverable CLI errors", () => withTierBridge(async cli => {
+  const original = cli("a", "start", "--model", "gpt-6.2-sol", "--service-tier", "default");
+  const { ticket } = cli("a", "panel", original.threadId);
+  const prior = cli("b", "panel");
+  await bridgeRequest("/panel/session-settings", { threadId: null, patch: { model: "gpt-6.2-astra", serviceTier: "fast" } }, prior.ticket);
+  function cliError(...args) {
+    try { cli(...args); } catch (err) { return JSON.parse(err.stderr.toString().trim()); }
+    assert.fail("expected CLI error");
+  }
+  const startCount = rpcCalls("turn/start").length;
+  scriptRpc({ method: "thread/start", result: { thread: { id: "recover" }, model: "gpt-6.2-astra" } });
+  const failure = cliError("b", "start", "--prompt", "never sent");
+  assert.deepEqual([failure.code, failure.stage, failure.threadId, failure.bound, failure.requested.serviceTier, failure.effective.serviceTier],
+    ["CONSTRAINT_MISMATCH", "constraint_check", "recover", false, "priority", null]);
+  assert.equal(rpcCalls("turn/start").length, startCount);
+  const unbound = (await bridgeRequest("/panel/scope", {}, prior.ticket)).data;
+  assert.equal(unbound.currentThreadId, null);
+  assert.equal(unbound.selection.serviceTier, "priority");
+  assert.equal(cli("b", "send", failure.threadId, "--prompt", "recover").committed, true);
+  const id = original.threadId;
+  scriptRpc({ method: "turn/start", result: { turn: { id: "keep-active" } } });
+  cli("a", "send", id, "--prompt", "active");
+  for (const [requested, reported, effectiveTier, responseModel] of [
+    ["default", { serviceTier: "priority" }, "priority", "gpt-6.2-sol"],
+    ["default", { serviceTier: null }, null, "gpt-6.2-sol"],
+    ["priority", {}, null, "gpt-6.2-sol"],
+    ["priority", { serviceTier: "fast" }, "fast", "tier-collision"],
+  ]) {
+    scriptRpc({ method: "thread/resume", result: { thread: { id, source: "cli" }, model: responseModel, ...reported } });
+    const denied = cliError("a", "resume", id, "--service-tier", requested);
+    assert.equal(denied.stage, "constraint_check");
+    const scope = (await bridgeRequest("/panel/scope", {}, ticket)).data;
+    assert.deepEqual([scope.currentThreadId, scope.currentModel, scope.currentServiceTier], [id, responseModel, effectiveTier]);
+    const active = scope.liveStatus.threads.find(t => t.threadId === id);
+    assert.deepEqual([active.activeTurnId, active.activeTurnModel, active.activeTurnServiceTier], ["keep-active", "gpt-6.2-sol", "default"]);
+    const observed = threadLog(id).at(-1);
+    assert.deepEqual([observed.action, observed.serviceTier, observed.scopedSettingsFormat], ["resume_observed", effectiveTier, 2]);
+    assert.equal(Object.keys(observed).some(k => k.startsWith("turn")), false);
+  }
+  // A newer notification while resume is in flight owns the whole observed tuple on a rejected claim.
+  scriptRpc({ method: "thread/resume", notifications: [settingsNotice(id, { serviceTier: "priority" })],
+    result: { thread: { id, source: "cli" }, model: "gpt-6.2-sol", serviceTier: null } });
+  assert.equal(cliError("a", "resume", id, "--service-tier", "default").stage, "constraint_check");
+  const newer = (await bridgeRequest("/panel/scope", {}, ticket)).data;
+  assert.deepEqual([newer.currentModel, newer.currentServiceTier], ["tier-collision", "priority"]);
+  const foreign = await bridgeRequest("/resume", { ownerConversationId: "b", threadId: id, serviceTier: "default" });
+  assert.equal(foreign.status, 403);
+  scriptRpc({ method: "thread/fork", result: { thread: { id: "fork-refused" }, model: "mock-model", serviceTier: "priority" } });
+  const fork = cliError("a", "fork", id, "--model", "mock-model");
+  assert.equal(fork.requested.serviceTier, "default");
+  assert.equal(cli("", "status", "fork-refused").found, false);
+  assert.equal(fs.existsSync(path.join(stateDir, "logs", "fork-refused.jsonl")), false);
+  scriptRpc({ method: "thread/fork", result: { thread: { id: "fork-unknown" }, model: "tier-collision" } });
+  assert.equal(cli("a", "fork", id).effective.serviceTier, null);
+  scriptRpc({ method: "turn/start", error: { code: -32602, message: "unsupported tier" } });
+  const turnError = cliError("a", "start", "--model", "gpt-6.2-astra", "--service-tier", "priority", "--prompt", "rejected");
+  assert.equal(turnError.stage, "turn_start");
+  assert.equal(cli("", "status", turnError.threadId).summary.serviceTier, "priority");
+}));
+
+test("service tier notifications keep orthogonal thread and turn fields across reroutes, append and completion", () => withTierBridge(async cli => {
+  const a = "gpt-6.2-astra", b = "gpt-6.2-sol";
+  const { threadId: id } = cli("a", "start", "--model", a, "--effort", "high", "--service-tier", "priority");
+  const { ticket } = cli("a", "panel", id);
+  const send = async (turn, notifications, body = {}) => {
+    scriptRpc({ method: "turn/start", notifications, result: { turn: { id: turn } } });
+    const response = await bridgeRequest("/send", { ownerConversationId: "a", threadId: id, prompt: turn, ...body });
+    assert.equal(response.status, 200, JSON.stringify(response.data));
+    return response.data;
+  };
+  const first = await send("T", [turnNotice(id, "T", true), settingsNotice(id, { model: b, effort: "low" })]);
+  assert.deepEqual(first.turnEffective, { model: a, effort: "high", serviceTier: "priority" });
+  assert.deepEqual(first.effective, { model: b, effort: "low", serviceTier: null });
+  const second = await send("T", [settingsNotice(id, { model: b }, "T")]);
+  assert.deepEqual(second.turnEffective, { model: b, effort: null, serviceTier: null });
+  assert.deepEqual(second.effective, { model: b, effort: "low", serviceTier: null });
+  const row = threadLog(id).filter(r => r.kind === "thread_settings").at(-1);
+  assert.deepEqual([row.turnModel, row.turnEffort, row.turnServiceTier, row.scopedSettingsFormat], [b, null, null, 2]);
+  assert.ok(["model", "effort", "serviceTier"].every(k => !Object.hasOwn(row, k)));
+  await send("T", [settingsNotice(id, { model: a, effort: "high", serviceTier: "default" }, "T")]);
+  const cleared = await send("T", [settingsNotice(id, { model: b, effort: "low" }, "T")]);
+  assert.deepEqual(cleared.turnEffective, { model: b, effort: "low", serviceTier: null });
+  assert.deepEqual(cleared.turnEffective, cleared.effective);
+  await send("T", [settingsNotice(id, { serviceTier: "priority" }, "T")]);
+  const reroute = await send("T", [{ method: "model/rerouted", params: { threadId: id, turnId: "T", toModel: a } }]);
+  assert.equal(reroute.effective.serviceTier, "priority");
+  assert.equal(reroute.turnEffective.serviceTier, null);
+  assert.equal(threadLog(id).find(r => r.kind === "model_rerouted").serviceTierInvalidated, true);
+  const fresh = await send("T2", [turnNotice(id, "T", false), turnNotice(id, "T2", true),
+    settingsNotice(id, { effort: "high" }, "T2"), turnNotice(id, "T2", false)], { serviceTier: "default" });
+  assert.equal(fresh.turnEffective.effort, "high");
+  assert.equal(fresh.turnEffective.serviceTier, null);
+  assert.equal(fresh.effective.serviceTier, null);
+  assert.equal(threadLog(id).at(-1).turnConfigApplied, true);
+  const scope = (await bridgeRequest("/panel/scope", {}, ticket)).data;
+  assert.equal(Object.hasOwn(scope.liveStatus.threads[0], "activeTurnServiceTier"), false);
+  const unknown = "pre-existing";
+  scriptRpc({ method: "thread/resume", result: { thread: { id: unknown, source: "cli", status: { type: "active" } },
+    model: a, serviceTier: "priority" } });
+  cli("a", "resume", unknown);
+  scriptRpc({ method: "turn/start", result: { turn: { id: "T-existing" } } });
+  const appended = cli("a", "send", unknown, "--prompt", "append");
+  assert.equal(appended.effective.serviceTier, "priority");
+  assert.equal(appended.turnEffective.serviceTier, null);
+  assert.equal(threadLog(unknown).at(-1).turnConfigApplied, false);
+}));
+
+test("service tier races replan send and both fallback routes against the latest owner and idle epoch", () => withTierBridge(async cli => {
+  const { threadId: id } = cli("a", "start", "--model", "gpt-6.2-astra", "--service-tier", "priority");
+  const { ticket } = cli("a", "panel", id);
+  const selection = patch => bridgeRequest("/panel/session-settings", { threadId: id, patch }, ticket);
+  const dispatch = (route, extra) => bridgeRequest("/" + route, { threadId: id, ownerConversationId: "a", prompt: "test", ...extra });
+  const catalogStep = (...notifications) => ({ method: "config/read", notifications });
+  const set = (tier) => settingsNotice(id, { serviceTier: tier });
+  await selection({ model: "mock-model" });
+  const count = rpcCalls("turn/start").length;
+  scriptRpc(catalogStep(set("default")), catalogStep(set("priority")));
+  let out = await dispatch("send");
+  assert.deepEqual([out.status, out.data.code], [409, "THREAD_SETTINGS_CHANGED"]);
+  assert.equal(rpcCalls("turn/start").length, count);
+  assert.equal((await bridgeRequest("/panel/scope", {}, ticket)).data.selection.model, "mock-model");
+  // The first plan would downgrade priority; a catalog-time notification has already selected standard.
+  scriptRpc(catalogStep(set("default")));
+  out = await dispatch("send");
+  assert.equal(out.status, 200);
+  assert.equal(Object.hasOwn(rpcCalls("turn/start").at(-1), "serviceTier"), false);
+  await delay(60);
+  await selection({ serviceTier: "default" });
+  scriptRpc(catalogStep(turnNotice(id, "external", true)));
+  assert.equal((await dispatch("steer", { fallbackSend: true })).status, 409);
+  assert.equal(rpcCalls("turn/start").length, count + 1);
+  assert.equal((await dispatch("steer", { fallbackSend: true })).data.mode, "steered");
+  assert.equal((await bridgeRequest("/panel/scope", {}, ticket)).data.selection.serviceTier, "default");
+  const gone = { method: "turn/steer", notifications: [turnNotice(id, "external", false)],
+    error: { code: -32000, message: "No active turn" } };
+  scriptRpc(gone, catalogStep(set("default")), catalogStep(set("priority")));
+  out = await dispatch("steer", { fallbackSend: true });
+  assert.deepEqual([out.status, out.data.code], [409, "THREAD_SETTINGS_CHANGED"]);
+  scriptRpc(catalogStep(settingsNotice(id, { model: "gpt-6.2-astra" })));
+  out = await dispatch("steer", { fallbackSend: true });
+  assert.deepEqual([out.status, out.data.mode, out.data.requested.serviceTier], [200, "fallback_send", "default"]);
+  await delay(60);
+  assert.deepEqual((await bridgeRequest("/panel/scope", {}, ticket)).data.selection, {});
+  await selection({ serviceTier: "priority" });
+  const absent = await dispatch("send", { ownerConversationId: "another" });
+  assert.equal(absent.status, 200);
+  assert.equal(Object.hasOwn(rpcCalls("turn/start").at(-1), "serviceTier"), false);
+  assert.equal((await bridgeRequest("/panel/scope", {}, ticket)).data.selection.serviceTier, "priority");
+}));
+
+test("service tier disk fallback distinguishes legacy missing keys from explicit null after restart", () => withTierBridge(async (cli, restart) => {
+  const id = "legacy-selection";
+  const resume = { method: "thread/resume", result: { model: "gpt-6.2-sol", thread: { id, source: "cli" } } };
+  scriptRpc(resume);
+  cli("a", "resume", id);
+  const { ticket } = cli("a", "panel", id);
+  const scope = async t => (await bridgeRequest("/panel/scope", {}, t)).data;
+  const legacy = await scope(ticket);
+  assert.equal(Object.hasOwn(legacy.liveStatus.threads[0], "serviceTier"), false);
+  fs.appendFileSync(path.join(stateDir, "logs", id + ".jsonl"), JSON.stringify({
+    kind: "thread_settings", model: "gpt-6.2-sol", serviceTier: "priority", scopedSettingsFormat: 2,
+  }) + "\n");
+  assert.equal((await scope(ticket)).currentServiceTier, "priority");
+  const inherited = cli("a", "send", id, "--prompt", "inherit the recorded tier");
+  assert.equal(inherited.effective.serviceTier, "priority");
+  assert.equal(inherited.turnEffective.serviceTier, "priority");
+  assert.equal(Object.hasOwn(rpcCalls("turn/start").at(-1), "serviceTier"), false);
+  scriptRpc({ ...resume, result: { ...resume.result, serviceTier: null } });
+  cli("a", "resume", id);
+  let home = await scope(ticket);
+  assert.equal(home.liveStatus.threads[0].serviceTier, null);
+  assert.equal(home.currentServiceTier, null);
+  await restart();
+  assert.equal(cli("", "status", id).found, false);
+  home = await scope(cli("a", "panel").ticket);
+  assert.deepEqual([home.currentThreadId, home.currentServiceTier], [id, null]);
+  assert.equal(home.liveStatus.threads.length, 0);
+}));
+
+test("legacy tier evidence drives cross-model send and both fallback paths until explicitly invalidated", () => withTierBridge(async cli => {
+  for (const action of ["send", "idle-fallback", "finished-fallback", "invalidated"]) {
+    const id = "legacy-" + action;
+    const thread = { id, source: "cli" };
+    const model = "gpt-6.2-sol";
+    scriptRpc({ method: "thread/resume", result: { model, thread } });
+    cli("a", "resume", id);
+    fs.appendFileSync(path.join(stateDir, "logs", id + ".jsonl"), JSON.stringify({
+      kind: "thread_settings", scopedSettingsFormat: 2, model, serviceTier: "priority", serviceTierName: "Fast",
+    }) + "\n");
+    if (action === "invalidated") {
+      scriptRpc({ method: "thread/resume", result: { model, thread, serviceTier: null } });
+      cli("a", "resume", id);
+    }
+    if (action === "finished-fallback") {
+      scriptRpc({ method: "model/list", notifications: [turnNotice(id, "old", true)] });
+      cli("", "models");
+      scriptRpc({ method: "turn/steer", notifications: [turnNotice(id, "old", false)], error: { code: -32000, message: "No active turn" } });
+    }
+    const fallback = action.endsWith("fallback");
+    const response = await bridgeRequest(fallback ? "/steer" : "/send",
+      { ownerConversationId: "a", threadId: id, model: "mock-model", fallbackSend: fallback, prompt: "switch" });
+    assert.equal(response.status, 200, JSON.stringify(response.data));
+    const params = rpcCalls("turn/start").at(-1);
+    if (action === "invalidated") assert.equal(Object.hasOwn(params, "serviceTier"), false);
+    else assert.equal(params.serviceTier, "default", action);
+    assert.equal(response.data.effective.serviceTier, null);
+  }
+}));
+
+test("service tier timeouts invalidate only the thread, preserve pending sends, and never retry mutations", () => withTierBridge(async cli => {
+  const source = cli("a", "start", "--model", "gpt-6.2-sol", "--service-tier", "priority");
+  const resume = cli("b", "start", "--model", "gpt-6.2-astra", "--service-tier", "priority");
+  const { ticket } = cli("a", "panel");
+  const cTicket = cli("c", "panel").ticket;
+  await bridgeRequest("/panel/session-settings", { threadId: source.threadId, patch: { serviceTier: "default" } }, ticket);
+  await bridgeRequest("/panel/session-settings", { threadId: null, patch: { model: "gpt-6.2-sol", serviceTier: "priority" } }, cTicket);
+  const fallbacks = [];
+  for (const owner of ["idle-fallback", "ended-fallback"]) {
+    const { threadId } = cli(owner, "start", "--model", "gpt-6.2-sol", "--service-tier", "priority");
+    const { ticket } = cli(owner, "panel");
+    await bridgeRequest("/panel/session-settings", { threadId, patch: { serviceTier: "default" } }, ticket);
+    if (owner === "ended-fallback") {
+      scriptRpc({ method: "turn/start", result: { turn: { id: "active" } } });
+      cli(owner, "send", threadId, "--prompt", "active");
+      await bridgeRequest("/panel/session-settings", { threadId, patch: { serviceTier: "default" } }, ticket);
+    }
+    fallbacks.push({ owner, threadId, ticket });
+  }
+  const before = rpcCalls("turn/start").length;
+  // Wait for each real RPC to reach the fixture before starting the next timeout in parallel.
+  async function dropped(method, route, body, prefix = [], notifications = []) {
+    scriptRpc(...prefix, { method, drop: true, notifications });
+    const pending = bridgeRequest(route, body);
+    const deadline = performance.now() + 5000;
+    while (fs.readFileSync(tierScenarioFile, "utf8") !== "[]") {
+      assert.ok(performance.now() < deadline, method + " did not reach app-server");
+      await delay(10);
+    }
+    return { pending };
+  }
+  const a = await dropped("turn/start", "/send", { threadId: source.threadId, ownerConversationId: "a", prompt: "lost" },
+    [], [settingsNotice(source.threadId, { model: "gpt-6.2-sol" })]);
+  const b = await dropped("thread/resume", "/resume", { threadId: resume.threadId, ownerConversationId: "b", serviceTier: "default" });
+  const c = await dropped("turn/start", "/start", { ownerConversationId: "c", prompt: "lost first prompt" });
+  for (const f of fallbacks) {
+    const prefix = f.owner === "ended-fallback" ? [{ method: "turn/steer", notifications: [turnNotice(f.threadId, "active", false)],
+      error: { code: -32000, message: "No active turn" } }] : [];
+    const lost = await dropped("turn/start", "/steer", { threadId: f.threadId, ownerConversationId: f.owner, prompt: "lost", fallbackSend: true }, prefix);
+    f.pending = lost.pending;
+  }
+  const [sendErr, resumeErr, startErr] = await Promise.all([a.pending, b.pending, c.pending]);
+  for (const f of fallbacks) {
+    assert.match((await f.pending).data.error, /RPC timeout/);
+    assert.equal((await bridgeRequest("/panel/scope", {}, f.ticket)).data.selection.serviceTier, "default");
+  }
+  for (const response of [sendErr, resumeErr, startErr]) assert.match(response.data.error, /RPC timeout/);
+  assert.equal(startErr.data.stage, "turn_start");
+  assert.equal(rpcCalls("turn/start").length, before + 4);
+  for (const id of [source.threadId, resume.threadId, startErr.data.threadId]) {
+    assert.equal(cli("", "status", id).summary.serviceTier, null);
+    const rows = threadLog(id);
+    assert.equal(rows.some(r => r.kind === "supervisor_prompt"), false);
+    const last = rows.at(-1);
+    assert.deepEqual([last.action, last.scopedSettingsFormat, last.serviceTier, last.serviceTierName], ["rpc_outcome_unknown", 2, null, null]);
+    assert.equal(Object.hasOwn(last, "turnServiceTier"), false);
+  }
+  assert.equal((await bridgeRequest("/panel/scope", {}, ticket)).data.selection.serviceTier, "default");
+  assert.equal((await bridgeRequest("/panel/scope", {}, cTicket)).data.currentThreadId, startErr.data.threadId);
+  // Re-open the pending slot on disk: the successful binding consumed its pre-start snapshot.
+  const pendingFiles = fs.readdirSync(path.join(stateDir, "session-settings")).map(f => JSON.parse(fs.readFileSync(path.join(stateDir, "session-settings", f))));
+  assert.equal(pendingFiles.some(p => p.serviceTier === "priority"), false);
+}));
+
+test("service tier CLI validates before spawn and checks the connected Bridge before any business POST", async () => {
+  const dir = fs.mkdtempSync(path.join(temp, "tier-cli-"));
+  const flags = args => promisify(execFile)(process.execPath, [path.join(root, "skills/codex-supervisor/scripts/codex-ctl.mjs"), ...args],
+    { env: { ...process.env, CODEX_BRIDGE_STATE_DIR: dir }, windowsHide: true });
+  await assert.rejects(flags(["start", "--service-tier", " bad"]), /Invalid --service-tier/);
+  await assert.rejects(flags(["start", "--service-tier", ""]), /Invalid --service-tier/);
+  await assert.rejects(flags(["start", "--service-tier="]), /Invalid --service-tier/);
+  const { stdout: help } = await flags(["--help"]);
+  for (const cmd of ["start", "resume", "fork", "send", "steer"]) {
+    assert.ok(help.split("\n").find(line => line.startsWith("  " + cmd + " "))?.includes("[--service-tier ID]"), cmd);
+  }
+  await assert.rejects(flags(["steer", "tid", "--service-tier", "fast", "--prompt", "p"]), /requires --fallback-send/);
+  assert.equal(fs.existsSync(path.join(dir, "daemon.json")), false);
+  const calls = [];
+  const server = http.createServer((req, res) => {
+    calls.push([req.method, req.url]);
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ ok: true, instanceId: "old", capabilities: {} }));
+  });
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  try {
+    fs.writeFileSync(path.join(dir, "daemon.json"), JSON.stringify({ port: server.address().port, pid: process.pid, instanceId: "old", token: "test" }));
+    for (const args of [["start"], ["resume", "tid"], ["fork", "tid"], ["send", "tid", "--prompt", "p"],
+      ["steer", "tid", "--prompt", "p", "--fallback-send"]]) {
+      await assert.rejects(flags([...args, "--service-tier", "default"]), /codex-ctl\.mjs stop/);
+    }
+    assert.ok(calls.length >= 5 && calls.every(([method, url]) => method === "GET" && url === "/health"));
+  } finally {
+    await new Promise(resolve => server.close(resolve));
+  }
+});
+
+test("service tier start reports a binding warning, honors committed false, and caps catalog pagination", () => withTierBridge(async cli => {
+  const { ticket } = cli("a", "panel");
+  const set = await bridgeRequest("/panel/session-settings", { threadId: null,
+    patch: { model: "gpt-6.2-astra", serviceTier: "turbo_x" } }, ticket);
+  assert.equal(set.status, 200);
+  // Substitute a regular file for this isolated daemon's empty binding directory.
+  const bindingDir = path.join(stateDir, "bindings");
+  fs.rmdirSync(bindingDir);
+  fs.writeFileSync(bindingDir, "");
+  const out = cli("a", "start");
+  assert.ok(out.bindingWarning);
+  assert.equal(out.effective.serviceTier, "turbo_x");
+  fs.unlinkSync(bindingDir);
+  fs.mkdirSync(bindingDir);
+  assert.equal((await bridgeRequest("/panel/scope", {}, ticket)).data.selection.serviceTier, "turbo_x");
+  const id = "uncommitted-start";
+  scriptRpc({ method: "thread/start", result: { thread: { id }, model: "gpt-6.2-astra", serviceTier: "turbo_x" } },
+    { method: "turn/start", result: { turn: {} } });
+  const uncommitted = cli("a", "start", "--prompt", "missing turn");
+  assert.equal(uncommitted.committed, false);
+  assert.equal(uncommitted.turnEffective, null);
+  assert.equal(threadLog(id).at(-1).committed, false);
+  const row = { id: "page-model", serviceTiers: [], supportedReasoningEfforts: [] };
+  scriptRpc(...Array.from({ length: 5 }, (_, index) => ({ method: "model/list", result: { data: [row], nextCursor: "p" + index } })));
+  const cat = (await bridgeRequest("/panel/models", {}, ticket)).data;
+  assert.equal(cat.catalogComplete, false);
+  assert.equal(cat.models.length, 5);
+  assert.equal(cat.serviceTiersKnown, true);
+}));
+
+test("service tier pending turn survives the previous completion and only a matching report confirms it", () => withTierBridge(async cli => {
+  const { threadId: id } = cli("a", "start", "--model", "gpt-6.2-astra", "--service-tier", "priority");
+  const { ticket } = cli("a", "panel", id);
+  scriptRpc({ method: "turn/start", result: { turn: { id: "one" } } });
+  cli("a", "send", id, "--prompt", "running");
+  scriptRpc({ method: "turn/start", notifications: [turnNotice(id, "one", false), turnNotice(id, "two", true),
+    settingsNotice(id, { model: "gpt-6.2-astra" })],
+    result: { turn: { id: "two" } }, delayMs: 600 });
+  const pending = bridgeRequest("/send", { threadId: id, ownerConversationId: "a", prompt: "switch", serviceTier: "default" });
+  let live;
+  const deadline = performance.now() + 3000;
+  do {
+    live = (await bridgeRequest("/panel/scope", {}, ticket)).data.liveStatus.threads[0];
+    assert.ok(performance.now() < deadline, "new turn is not visible");
+    if (live.activeTurnId !== "two") await delay(10);
+  } while (live.activeTurnId !== "two");
+  assert.equal(live.serviceTier, "priority");
+  assert.equal(live.activeTurnServiceTier, null);
+  const switched = (await pending).data;
+  assert.equal(switched.effective.serviceTier, null);
+  assert.equal(switched.turnEffective.serviceTier, null);
+  scriptRpc({ method: "turn/start", notifications: [settingsNotice(id, { serviceTier: "fast" }, "two")], result: { turn: { id: "two" } } });
+  const same = cli("a", "send", id, "--prompt", "same");
+  assert.equal(same.turnEffective.serviceTier, "priority");
+  scriptRpc({ method: "turn/start", result: { turn: { id: "two" } } });
+  const append = cli("a", "send", id, "--service-tier", "default", "--prompt", "future setting only");
+  assert.equal(append.effective.serviceTier, null);
+  assert.equal(append.turnEffective.serviceTier, "priority");
+  assert.equal(threadLog(id).at(-1).turnConfigApplied, false);
+  // The thread has already moved to B. A notification can also change just the thread while the turn is ahead.
+  scriptRpc({ method: "turn/start", notifications: [
+    { method: "model/rerouted", params: { threadId: id, turnId: "two", toModel: "gpt-6.2-sol" } },
+    settingsNotice(id, { effort: "low", serviceTier: "priority" }, "two"),
+    settingsNotice(id, { model: "gpt-6.2-sol" }, "two"),
+  ], result: { turn: { id: "two" } } });
+  const split = cli("a", "send", id, "--prompt", "scope split");
+  assert.deepEqual(split.turnEffective, { model: "gpt-6.2-sol", effort: "low", serviceTier: "priority" });
+  assert.deepEqual(split.effective, { model: "gpt-6.2-sol", effort: null, serviceTier: null });
+  const row = threadLog(id).filter(r => r.kind === "thread_settings").at(-1);
+  assert.deepEqual([row.effort, row.serviceTier], [null, null]);
+  assert.ok(["turnModel", "turnEffort", "turnServiceTier"].every(k => !Object.hasOwn(row, k)));
+}));
+
+test("in-flight tier aliases follow the independently confirmed thread and turn models", () => withTierBridge(async cli => {
+  const a = "gpt-6.2-sol", b = "tier-collision";
+  for (const scenario of ["matched", "thread-only", "append", "unknown-active", "model-echo"]) {
+    const oldTurn = scenario === "append" || scenario === "unknown-active";
+    let id;
+    if (scenario === "unknown-active") {
+      id = "unknown-alias";
+      scriptRpc({ method: "thread/resume", result: { thread: { id, source: "cli", status: { type: "active" } }, model: a, serviceTier: "priority" } });
+      cli("a", "resume", id);
+    } else {
+      id = cli("a", "start", "--model", a, "--service-tier", "priority").threadId;
+    }
+    if (scenario === "append") {
+      scriptRpc({ method: "turn/start", result: { turn: { id: "T" } } });
+      cli("a", "send", id, "--prompt", "already active");
+    }
+    const fields = scenario === "model-echo" ? { model: a } : { serviceTier: "fast" };
+    const notifications = [turnNotice(id, "T", true), settingsNotice(id, fields, scenario === "thread-only" ? undefined : "T")];
+    if (scenario === "matched") notifications.push(turnNotice(id, "T", false));
+    scriptRpc({ method: "turn/start", notifications, result: { turn: { id: "T" } } });
+    const out = cli("a", "send", id, "--model", b, "--service-tier", "priority", "--prompt", scenario);
+    if (scenario === "model-echo") {
+      assert.deepEqual([out.effective.model, out.effective.serviceTier, out.turnEffective.model, out.turnEffective.serviceTier], [a, null, a, null]);
+      continue;
+    }
+    assert.deepEqual([out.effective.model, out.effective.serviceTier], [b, "fast"], scenario);
+    assert.equal(out.serviceTierUnconfirmed, true);
+    assert.equal(out.turnEffective.model, oldTurn ? a : b, scenario);
+    const turnTier = oldTurn ? "priority" : scenario === "thread-only" ? null : "fast";
+    assert.equal(out.turnEffective.serviceTier, turnTier, scenario);
+    const log = threadLog(id);
+    const corrected = log.filter(r => r.kind === "thread_settings").at(-1);
+    assert.deepEqual([corrected.scopedSettingsFormat, corrected.model, corrected.serviceTier], [2, b, "fast"]);
+    assert.equal(Object.hasOwn(corrected, "turnServiceTier"), scenario === "matched");
+    if (scenario === "matched") assert.deepEqual([corrected.turnId, corrected.turnModel, corrected.turnServiceTier], ["T", b, "fast"]);
+    assert.deepEqual(log.at(-1).turnEffective, out.turnEffective);
+  }
+}));
+
+test("a finishing turn cannot confirm an in-flight override for its successor", () => withTierBridge(async (cli, restart) => {
+  const source = "gpt-6.2-sol", collision = "tier-collision";
+  const cases = [
+    { owner: "same-model", target: source, expected: null },
+    { owner: "cross-model", target: collision, expected: null },
+    { owner: "thread-evidence", target: collision, threadReport: "default", expected: "default" },
+    { owner: "new-turn-evidence", target: collision, newTurnReport: "fast", expected: "fast" },
+  ];
+  for (const { owner, target, threadReport, newTurnReport, expected } of cases) {
+    const { threadId: id } = cli(owner, "start", "--model", source, "--service-tier", "default");
+    scriptRpc({ method: "turn/start", result: { turn: { id: "T1" } } });
+    cli(owner, "send", id, "--prompt", "first");
+    const notifications = [];
+    if (threadReport) notifications.push(settingsNotice(id, { serviceTier: threadReport }));
+    notifications.push(settingsNotice(id, { model: source, serviceTier: "fast" }, "T1"),
+      turnNotice(id, "T1", false), turnNotice(id, "T2", true));
+    if (newTurnReport) notifications.push(settingsNotice(id, { serviceTier: newTurnReport }, "T2"));
+    notifications.push(turnNotice(id, "T2", false));
+    scriptRpc({ method: "turn/start", notifications, result: { turn: { id: "T2" } } });
+    const next = cli(owner, "send", id, "--model", target, "--service-tier", "default", "--prompt", "second");
+    assert.deepEqual([next.effective.model, next.effective.serviceTier], [target, expected], owner);
+    assert.deepEqual([next.turnEffective.model, next.turnEffective.serviceTier], [target, newTurnReport ?? null], owner);
+    const log = threadLog(id);
+    assert.equal(log.find(r => r.kind === "thread_settings" && r.turnId === "T1").turnServiceTier, "priority");
+    assert.equal(log.at(-1).serviceTier, expected);
+    assert.equal(log.at(-1).turnConfigApplied, true);
+    const third = cli(owner, "send", id, "--prompt", "inherit");
+    assert.equal(third.turnEffective.serviceTier, expected);
+  }
+  await restart();
+  for (const { owner, expected } of cases) {
+    const { ticket } = cli(owner, "panel");
+    assert.equal((await bridgeRequest("/panel/scope", {}, ticket)).data.currentServiceTier, expected, owner);
+  }
+}));
+
+test("service tier auto-downgrade and response-model normalization fence admissions", () => withTierBridge(async cli => {
+  const model = "gpt-6.2-sol", collision = "tier-collision";
+  const { threadId: id } = cli("a", "start", "--model", model, "--service-tier", "priority");
+  const { ticket } = cli("a", "panel");
+  scriptRpc({ method: "config/read", notifications: [settingsNotice(id, { serviceTier: "default" })] },
+    { method: "thread/fork", result: { thread: { id: "independent-fork" }, model } });
+  const independent = cli("b", "fork", id);
+  assert.equal(independent.effective.serviceTier, null);
+  assert.equal(Object.hasOwn(rpcCalls("thread/fork").at(-1), "serviceTier"), false);
+  scriptRpc({ method: "model/list", notifications: [settingsNotice(id, { serviceTier: "priority" })] });
+  cli("", "models");
+  scriptRpc({ method: "thread/resume", result: { thread: { id, source: "cli" }, model: "mock-model" } });
+  const noDowngrade = await bridgeRequest("/resume", { threadId: id, ownerConversationId: "a", model: "mock-model" });
+  assert.equal(noDowngrade.status, 409);
+  assert.equal(rpcCalls("thread/resume").at(-1).serviceTier, "default");
+  assert.deepEqual([noDowngrade.data.requested.serviceTier, (await bridgeRequest("/panel/scope", {}, ticket)).data.currentServiceTier], ["default", null]);
+
+  for (const [route, newId] of [["/start", "collision-start"], ["/fork", "collision-fork"], ["/resume", "cold-root"]]) {
+    scriptRpc({ method: "thread" + route, result: { thread: { id: newId, source: "cli" }, model: collision, serviceTier: "fast" } });
+    const result = await bridgeRequest(route, { ownerConversationId: "a", model, serviceTier: "fast",
+      ...(route !== "/start" && { threadId: route === "/fork" ? id : newId }) });
+    assert.equal(result.status, 409);
+    assert.deepEqual([result.data.requested.serviceTier, result.data.effective.serviceTier], ["priority", "fast"]);
+    assert.equal(cli("", "status", newId).found, route === "/start");
+  }
+  const source = cli("a", "start", "--model", model, "--service-tier", "priority");
+  const moved = cli("a", "send", source.threadId, "--model", "gpt-6.2-astra", "--prompt", "cross-compatible");
+  assert.equal(Object.hasOwn(rpcCalls("turn/start").at(-1), "serviceTier"), false);
+  assert.equal(moved.effective.serviceTier, null);
+}));
+
+test("service tier disconnect invalidates sent mutations but a newer authoritative notification wins", () => withTierBridge(async (cli, restart) => {
+  const a = cli("a", "start", "--model", "gpt-6.2-sol", "--service-tier", "priority");
+  const b = cli("b", "start", "--model", "gpt-6.2-astra", "--service-tier", "priority");
+  scriptRpc({ method: "turn/start", drop: true, notifications: [settingsNotice(a.threadId, { serviceTier: "default" })] });
+  const pending = bridgeRequest("/send", { threadId: a.threadId, ownerConversationId: "a", serviceTier: "default", prompt: "no reply" });
+  const deadline = performance.now() + 4000;
+  while (!threadLog(a.threadId).some(r => r.kind === "thread_settings" && r.serviceTier === "default")) {
+    assert.ok(performance.now() < deadline);
+    await delay(10);
+  }
+  scriptRpc({ method: "thread/resume", disconnect: true });
+  const lost = await bridgeRequest("/resume", { threadId: b.threadId, ownerConversationId: "b", serviceTier: "default" });
+  assert.notEqual(lost.status, 200);
+  assert.notEqual((await pending).status, 200);
+  assert.equal(threadLog(a.threadId).some(r => r.action === "rpc_outcome_unknown"), false);
+  assert.equal(threadLog(b.threadId).at(-1).action, "rpc_outcome_unknown");
+  await delay(400);
+  await restart();
+  for (const [owner, expected] of [["a", "default"], ["b", null]]) {
+    const { ticket } = cli(owner, "panel");
+    assert.equal((await bridgeRequest("/panel/scope", {}, ticket)).data.currentServiceTier, expected);
+  }
+}));
 
 test("cold panels restore owned messages and history without loading Codex threads", () => withBridge(async (cli, restart) => {
   const cwd = path.join(root, "tests/fixtures");
@@ -697,7 +1330,7 @@ test("settings writers in separate processes wait and recover when a writer exit
     assert.deepEqual(await first.exit, [0, null]);
     assert.deepEqual(await second.exit, [0, null]);
     const file = path.join(preferenceDir, "settings.json");
-    assert.deepEqual(JSON.parse(fs.readFileSync(file)), { model: "first", effort: "high", openDesktop: false, ignoredUpdateVersion: "" });
+    assert.deepEqual(JSON.parse(fs.readFileSync(file)), { model: "first", effort: "high", serviceTier: "", openDesktop: false, ignoredUpdateVersion: "" });
 
     const crash = path.join(dir, "crash");
     const dead = writer({ model: "not-written" }, crash);
@@ -707,7 +1340,7 @@ test("settings writers in separate processes wait and recover when a writer exit
     dead.child.kill("SIGKILL");
     await dead.exit;
     assert.deepEqual(await next.exit, [0, null]);
-    assert.deepEqual(JSON.parse(fs.readFileSync(file)), { model: "first", effort: "high", openDesktop: true, ignoredUpdateVersion: "" });
+    assert.deepEqual(JSON.parse(fs.readFileSync(file)), { model: "first", effort: "high", serviceTier: "", openDesktop: true, ignoredUpdateVersion: "" });
   } finally {
     for (const { child, exit } of children) {
       if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
@@ -741,7 +1374,7 @@ test("global settings survive concurrent patches and corrupt settings do not blo
     result("save_settings", { ticket, patch: { effort: "low" } }),
   ]);
   fs.writeFileSync(settingsFile, JSON.stringify({ ...JSON.parse(fs.readFileSync(settingsFile)), previousOption: "old" }));
-  assert.deepEqual((await result("read_settings", { ticket })), { model: "global", effort: "low", openDesktop: false, ignoredUpdateVersion: "" });
+  assert.deepEqual((await result("read_settings", { ticket })), { model: "global", effort: "low", serviceTier: "", openDesktop: false, ignoredUpdateVersion: "" });
   fs.writeFileSync(settingsFile, "{malformed");
   const started = cli("a", "start", "--prompt", "plan_then_stay:working");
   cli("a", "steer", started.threadId, "--turn-id", started.turnId, "--prompt", "__complete_now__");

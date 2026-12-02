@@ -22,6 +22,8 @@ const OWNER_CONV_ID =
     ? process.env.ANTIGRAVITY_CONVERSATION_ID.trim()
     : null;
 
+import { isValidServiceTierString } from "../../../lib/service-tier.mjs";
+
 const BOOL_FLAGS = new Set(["ephemeral", "stdin", "fallback-send", "force", "help", "claim", "no-ack", "no-spawn"]);
 
 const ALLOWED_FLAGS = {
@@ -29,11 +31,11 @@ const ALLOWED_FLAGS = {
   panel: new Set(["no-spawn"]),
   models: new Set(["limit"]),
   threads: new Set(["limit", "cwd"]),
-  start: new Set(["cwd", "model", "sandbox", "approval", "effort", "mode", "name", "ephemeral", "prompt", "prompt-file", "stdin"]),
-  resume: new Set(["cwd", "model", "sandbox", "approval", "effort", "mode", "claim", "prompt", "prompt-file", "stdin"]),
-  fork: new Set(["cwd", "model", "sandbox", "approval", "effort", "mode", "name", "ephemeral", "prompt", "prompt-file", "stdin"]),
-  send: new Set(["cwd", "model", "approval", "effort", "mode", "prompt", "prompt-file", "stdin"]),
-  steer: new Set(["turn-id", "fallback-send", "prompt", "prompt-file", "stdin"]),
+  start: new Set(["cwd", "model", "sandbox", "approval", "effort", "service-tier", "mode", "name", "ephemeral", "prompt", "prompt-file", "stdin"]),
+  resume: new Set(["cwd", "model", "sandbox", "approval", "effort", "service-tier", "mode", "claim", "prompt", "prompt-file", "stdin"]),
+  fork: new Set(["cwd", "model", "sandbox", "approval", "effort", "service-tier", "mode", "name", "ephemeral", "prompt", "prompt-file", "stdin"]),
+  send: new Set(["cwd", "model", "approval", "effort", "service-tier", "mode", "prompt", "prompt-file", "stdin"]),
+  steer: new Set(["turn-id", "fallback-send", "service-tier", "prompt", "prompt-file", "stdin"]),
   interrupt: new Set(["turn-id"]),
   respond: new Set(["decision", "scope", "reason", "permissions", "answer", "answers"]),
   wait: new Set(["after", "timeout", "stall-timeout", "events", "force", "no-ack"]),
@@ -381,6 +383,14 @@ async function ensureDaemon() {
   );
 }
 
+function apiError(res) {
+  const details = {};
+  for (const key of ["code", "threadId", "stage", "bound", "requested", "effective"]) {
+    if (res.data && Object.hasOwn(res.data, key)) details[key] = res.data[key];
+  }
+  return Object.assign(new Error(res.data?.error || res.text || `HTTP ${res.status}`), { details });
+}
+
 async function api(state, method, route, body = undefined, timeoutMs = 1860_000) {
   const res = await httpRequestJson(state.port, method, route, {
     headers: { Authorization: `Bearer ${state.token}` },
@@ -388,8 +398,7 @@ async function api(state, method, route, body = undefined, timeoutMs = 1860_000)
     timeoutMs,
   });
   if (!res.ok) {
-    const msg = res.data?.error || res.text || `HTTP ${res.status}`;
-    throw new Error(msg);
+    throw apiError(res);
   }
   return res.data;
 }
@@ -401,8 +410,7 @@ async function apiStrict(state, method, route, body = undefined, timeoutMs = 186
     timeoutMs,
   });
   if (!res.ok) {
-    const msg = res.data?.error || res.text || `HTTP ${res.status}`;
-    throw new Error(msg);
+    throw apiError(res);
   }
   if (!res.jsonValid) {
     throw new Error(`Invalid JSON response from ${method} ${route}`);
@@ -418,13 +426,13 @@ Commands:
   panel [threadId]                        Grant panel access in the current conversation
   models [--limit N]                      List available Codex models
   threads [--limit N] [--cwd DIR]         List recent Codex threads
-  start [--cwd DIR] [--model M] [--sandbox danger-full-access|workspace-write|read-only]
+  start [--cwd DIR] [--model M] [--service-tier ID] [--sandbox danger-full-access|workspace-write|read-only]
         [--approval never|on-request|untrusted] [--effort low|medium|high|xhigh]
         [--mode plan|default] [--name TITLE] [--ephemeral] [--prompt TEXT | --prompt-file FILE | --stdin]
-  resume <threadId> [--cwd DIR] [--model M] [--sandbox ...] [--approval ...] [--mode plan|default] [--claim] [--prompt ...]
-  fork <threadId> [--cwd DIR] [--model M] [--sandbox ...] [--approval ...] [--mode plan|default] [--name TITLE] [--ephemeral] [--prompt ...]
-  send <threadId> [--model M] [--effort ...] [--mode plan|default] (--prompt TEXT | --prompt-file FILE | --stdin)
-  steer <threadId> [--turn-id ID] [--fallback-send] (--prompt TEXT | --prompt-file FILE | --stdin)
+  resume <threadId> [--cwd DIR] [--model M] [--service-tier ID] [--sandbox ...] [--approval ...] [--mode plan|default] [--claim] [--prompt ...]
+  fork <threadId> [--cwd DIR] [--model M] [--service-tier ID] [--sandbox ...] [--approval ...] [--mode plan|default] [--name TITLE] [--ephemeral] [--prompt ...]
+  send <threadId> [--model M] [--effort ...] [--service-tier ID] [--mode plan|default] (--prompt TEXT | --prompt-file FILE | --stdin)
+  steer <threadId> [--turn-id ID] [--fallback-send [--service-tier ID]] (--prompt TEXT | --prompt-file FILE | --stdin)
   interrupt <threadId> [--turn-id ID]     Request interruption of active turn
   respond <reqId> --decision accept|acceptForSession|decline|cancel [--scope turn|session]
           [--reason TEXT] [--permissions JSON] | --answer TEXT | --answers JSON
@@ -433,7 +441,10 @@ Commands:
   inbox ack <batchId>                     Explicitly acknowledge a leased inbox/wait batch
   status [threadId]                       Snapshot active thread(s) without blocking
   history <threadId> [--limit N]          Read compact recent turns from Codex thread
-  stop                                    Stop local bridge daemon`);
+  stop                                    Stop local bridge daemon
+
+  --service-tier ID persists for subsequent turns (default selects standard speed).
+  Supported by start, resume, fork, send, and steer with --fallback-send.`);
 }
 
 async function main() {
@@ -445,6 +456,11 @@ async function main() {
   }
 
   validateFlags(cmd, flags);
+  const serviceTier = flags["service-tier"];
+  if (serviceTier !== undefined) {
+    if (!isValidServiceTierString(serviceTier, { allowEmpty: false })) throw new Error("Invalid --service-tier value.");
+    if (cmd === "steer" && !flags["fallback-send"]) throw new Error("--service-tier requires --fallback-send with steer.");
+  }
 
   // Pre-validate arguments BEFORE spawning daemon
   let prompt;
@@ -586,6 +602,9 @@ async function main() {
   }
 
   const state = await ensureDaemon();
+  if (serviceTier !== undefined && (await fetchStrictHealthyDaemon(state)).capabilities?.serviceTier !== true) {
+    throw new Error("Running bridge daemon does not support --service-tier. Finish active tasks and run `codex-ctl.mjs stop` to upgrade.");
+  }
 
   if (cmd === "health") {
     const res = await httpRequestJson(state.port, "GET", "/health", { timeoutMs: 5000 });
@@ -622,6 +641,7 @@ async function main() {
       sandbox: flags.sandbox || "workspace-write",
       approvalPolicy: flags.approval || "on-request",
       effort: flags.effort,
+      serviceTier,
       mode: flags.mode,
       name: flags.name,
       ephemeral: Boolean(flags.ephemeral),
@@ -650,6 +670,7 @@ async function main() {
       sandbox: flags.sandbox,
       approvalPolicy: flags.approval,
       effort: flags.effort,
+      serviceTier,
       mode: flags.mode,
       prompt,
     });
@@ -669,6 +690,7 @@ async function main() {
       sandbox: flags.sandbox,
       approvalPolicy: flags.approval,
       effort: flags.effort,
+      serviceTier,
       mode: flags.mode,
       name: flags.name,
       ephemeral: flags.ephemeral !== undefined ? Boolean(flags.ephemeral) : undefined,
@@ -684,6 +706,7 @@ async function main() {
       threadId: positional[1],
       model: flags.model,
       effort: flags.effort,
+      serviceTier,
       mode: flags.mode,
       cwd: flags.cwd,
       approvalPolicy: flags.approval,
@@ -698,6 +721,7 @@ async function main() {
       ownerConversationId: OWNER_CONV_ID,
       threadId: positional[1],
       expectedTurnId: flags["turn-id"],
+      serviceTier,
       fallbackSend: Boolean(flags["fallback-send"]),
       prompt,
     });
@@ -780,6 +804,6 @@ async function main() {
 }
 
 main().catch((err) => {
-  console.error(JSON.stringify({ error: err.message || String(err) }));
+  console.error(JSON.stringify({ error: err.message || String(err), ...err.details }));
   process.exit(1);
 });
