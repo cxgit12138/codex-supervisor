@@ -36,65 +36,191 @@ function startPanel(call, openLink, openFile) {
   });
   const controls = panelControls(invoke, selectThread, refresh);
   const updateButton = $("update-button");
+  const openUpdateButton = $("open-update");
   const updateStatus = $("update-status");
   const dialog = $("update-dialog");
   const checkButton = $("check-update");
   const ignoreButton = $("ignore-update");
-  let availableUpdate, ignoredVersion, dialogVersion;
+  let latestUpdate = null, lastCheckIgnored = false, hasCheckedUpdates = false;
+  let ignoredVersion, dialogVersion, savingIgnoreVersion = null;
+  let dialogReturnTarget = null, dialogReturnVisitToken = 0;
+  let manualCheckInFlight = false, updateCheckSeq = 0, ignoredSeq = 0, prefsVisitToken = 0, dialogOpenToken = 0;
+  let authoritativePrefsEpoch = 0;
+  let prefsWaiters = [];
+
+  function resolvePrefsWaiters(ok) {
+    const remaining = [];
+    for (const w of prefsWaiters) {
+      if (!ok || w.parent !== scope || w.parent.signal.aborted) {
+        w.resolve(false);
+      } else if (authoritativePrefsEpoch > w.targetEpoch) {
+        w.resolve(true);
+      } else {
+        remaining.push(w);
+      }
+    }
+    prefsWaiters = remaining;
+  }
+
+  function waitForAuthoritativePrefs(parent, targetEpoch) {
+    if (authoritativePrefsEpoch > targetEpoch) return Promise.resolve(true);
+    if (scope !== parent || parent.signal.aborted) return Promise.resolve(false);
+    return new Promise(resolve => {
+      const done = ok => {
+        prefsWaiters = prefsWaiters.filter(w => w !== entry);
+        resolve(ok);
+      };
+      const entry = { parent, targetEpoch, resolve: done };
+      prefsWaiters.push(entry);
+      parent.signal.addEventListener("abort", () => done(false), { once: true });
+    });
+  }
+
+  function isUpdateIgnored(version = latestUpdate?.version) {
+    return Boolean(version && version === ignoredVersion);
+  }
+
+  function syncUpdateUi() {
+    const hasUpdate = Boolean(latestUpdate);
+    const ignored = hasUpdate ? isUpdateIgnored(latestUpdate.version) : lastCheckIgnored;
+    const available = hasUpdate && !ignored;
+    updateButton.hidden = !available;
+    if (openUpdateButton) openUpdateButton.hidden = !hasUpdate;
+    if (hasCheckedUpdates) {
+      updateStatus.textContent = available ? "发现 v" + latestUpdate.version :
+        ignored ? (hasUpdate ? "已忽略 v" + latestUpdate.version : "已忽略当前可用版本") : "当前已是最新版本";
+    }
+    if (dialog.open) syncIgnoreButton();
+  }
+
+  function syncIgnoreButton() {
+    const alreadyIgnored = isUpdateIgnored(dialogVersion);
+    const savingThis = Boolean(dialogVersion && dialogVersion === savingIgnoreVersion);
+    ignoreButton.disabled = alreadyIgnored || savingThis;
+    ignoreButton.textContent = alreadyIgnored ? "已忽略本版本" : savingThis ? "正在保存…" : "忽略本版本";
+  }
+
+  function openUpdateDialog(release = latestUpdate, returnTarget = null, returnVisitToken = 0) {
+    if (!release) return;
+    if (!dialog.open || dialogVersion !== release.version) dialogOpenToken++;
+    dialogVersion = release.version;
+    if (returnTarget) {
+      dialogReturnTarget = returnTarget;
+      dialogReturnVisitToken = returnVisitToken;
+    }
+    $("current-version").textContent = $("version").textContent;
+    $("latest-version").textContent = "v" + dialogVersion;
+    $("release-notes").href = release.notesUrl;
+    const download = $("download-zip");
+    download.hidden = !release.zipUrl;
+    if (release.zipUrl) download.href = release.zipUrl;
+    syncIgnoreButton();
+    $("ignore-status").textContent = "";
+    if (!dialog.open) dialog.showModal();
+  }
+
+  function refreshPreferences(parent = scope) {
+    const beforeEpoch = authoritativePrefsEpoch;
+    const settled = waitForAuthoritativePrefs(parent, beforeEpoch);
+    etag = undefined;
+    refresh();
+    return settled;
+  }
 
   async function checkUpdates(force = false) {
     const parent = scope;
-    if (checkButton.disabled) return;
-    checkButton.disabled = true;
-    if (force) updateStatus.textContent = "正在检查…";
+    if (force && manualCheckInFlight) return;
+    if (!force && manualCheckInFlight) return;
+    const seq = ++updateCheckSeq;
+    const startVisitToken = prefsVisitToken;
+    const startIgnoredSeq = ignoredSeq;
+    if (force) {
+      manualCheckInFlight = true;
+      checkButton.disabled = true;
+      updateStatus.textContent = "正在检查…";
+    }
     try {
       const result = await invoke("check_updates", { force });
-      if (scope !== parent || parent.signal.aborted) return;
-      const ignored = result.ignored || (result.next && result.next.version === ignoredVersion);
-      availableUpdate = ignored ? null : result.next;
-      updateButton.hidden = !availableUpdate;
-      updateStatus.textContent = availableUpdate ? "发现 v" + availableUpdate.version :
-        ignored ? "已忽略当前可用版本" : "当前已是最新版本";
+      if (scope !== parent || parent.signal.aborted || seq !== updateCheckSeq) return;
+      const release = result.release !== undefined ? (result.release || null) : (result.next || null);
+      const needsReconcile = ignoredSeq !== startIgnoredSeq
+        || Boolean(release && Boolean(result.ignored) !== isUpdateIgnored(release.version));
+      latestUpdate = release;
+      lastCheckIgnored = Boolean(result.ignored);
+      hasCheckedUpdates = true;
+      if (needsReconcile) {
+        // Keep last confirmed ignoredVersion until an authoritative read_panel snapshot lands.
+        syncUpdateUi();
+        const reconciled = await refreshPreferences(parent);
+        if (!reconciled || scope !== parent || parent.signal.aborted || seq !== updateCheckSeq) return;
+      }
+      syncUpdateUi();
+      if (force) {
+        manualCheckInFlight = false;
+        checkButton.disabled = false;
+      }
+      if (force && page === "prefs" && prefsVisitToken === startVisitToken && latestUpdate) {
+        openUpdateDialog(latestUpdate, checkButton, startVisitToken);
+      }
     } catch (error) {
-      if (scope === parent && !parent.signal.aborted) updateStatus.textContent = "检查更新失败。 " + error.message;
+      if (scope === parent && !parent.signal.aborted && seq === updateCheckSeq) {
+        updateStatus.textContent = "检查更新失败。 " + error.message;
+      }
     } finally {
-      if (scope === parent) checkButton.disabled = false;
+      if (scope === parent && force) {
+        manualCheckInFlight = false;
+        checkButton.disabled = false;
+      }
     }
   }
 
-  updateButton.onclick = () => {
-    dialogVersion = availableUpdate.version;
-    $("current-version").textContent = $("version").textContent;
-    $("latest-version").textContent = "v" + dialogVersion;
-    $("release-notes").href = availableUpdate.notesUrl;
-    const download = $("download-zip");
-    download.hidden = !availableUpdate.zipUrl;
-    if (availableUpdate.zipUrl) download.href = availableUpdate.zipUrl;
-    $("ignore-status").textContent = "";
-    dialog.showModal();
-  };
+  updateButton.onclick = () => openUpdateDialog(latestUpdate, updateButton, 0);
+  if (openUpdateButton) openUpdateButton.onclick = () => openUpdateDialog(latestUpdate, openUpdateButton, prefsVisitToken);
 
   ignoreButton.onclick = async () => {
     const parent = scope;
     const version = dialogVersion;
-    ignoreButton.disabled = true;
+    const openToken = dialogOpenToken;
+    const startIgnoredSeq = ignoredSeq;
+    if (!version || isUpdateIgnored(version) || savingIgnoreVersion === version) return;
+    savingIgnoreVersion = version;
+    syncIgnoreButton();
     try {
       await invoke("save_settings", { patch: { ignoredUpdateVersion: version } });
       if (scope !== parent || parent.signal.aborted) return;
-      ignoredVersion = version;
-      if (availableUpdate?.version === version) {
-        availableUpdate = null;
-        updateButton.hidden = true;
-        updateStatus.textContent = "已忽略 v" + version;
+      if (ignoredSeq === startIgnoredSeq) {
+        ignoredVersion = version;
+        ignoredSeq++;
       }
-      dialog.close();
+      syncUpdateUi();
+      if (dialog.open && dialogOpenToken === openToken && dialogVersion === version) {
+        dialog.close();
+      }
+      refreshPreferences();
     } catch (error) {
-      if (scope === parent && !parent.signal.aborted) $("ignore-status").textContent = error.message;
+      if (scope === parent && !parent.signal.aborted && dialog.open && dialogOpenToken === openToken && dialogVersion === version) {
+        $("ignore-status").textContent = error.message;
+      }
     } finally {
-      if (scope === parent) ignoreButton.disabled = false;
+      if (scope === parent) {
+        if (savingIgnoreVersion === version) savingIgnoreVersion = null;
+        syncIgnoreButton();
+      }
     }
   };
   dialog.onclick = event => { if (event.target === dialog) dialog.close(); };
+  dialog.addEventListener?.("close", () => {
+    if (dialog.open) return;
+    const target = dialogReturnTarget;
+    const visitToken = dialogReturnVisitToken;
+    dialogReturnTarget = null;
+    dialogReturnVisitToken = 0;
+    if (!target || typeof target.focus !== "function") return;
+    if (visitToken && (page !== "prefs" || prefsVisitToken !== visitToken)) return;
+    if (target.disabled || target.hidden) return;
+    if (typeof target.closest === "function" && target.closest("[hidden], .hidden")) return;
+    target.focus({ preventScroll: true });
+  });
   checkButton.onclick = () => checkUpdates(true);
   for (const id of ["release-notes", "download-zip"]) $(id).onclick = event => {
     const parent = scope;
@@ -108,6 +234,7 @@ function startPanel(call, openLink, openFile) {
 
   function show(next) {
     if (next !== "usage") clearTimeout(usageTimer);
+    if (next !== page) prefsVisitToken++;
     const enteringThread = next === "thread" && page !== next;
     page = next;
     const panel = $("panel");
@@ -181,12 +308,25 @@ function startPanel(call, openLink, openFile) {
         notice.hidden = true;
         nav.hidden = false;
         controls.update(state.home);
-        ignoredVersion = state.home.defaults?.ignoredUpdateVersion;
-        if (availableUpdate && availableUpdate.version === ignoredVersion) {
-          availableUpdate = null;
-          updateButton.hidden = true;
-          updateStatus.textContent = "已忽略 v" + ignoredVersion;
-          if (dialog.open) dialog.close();
+        const nextIgnored = state.home.defaults?.ignoredUpdateVersion ?? "";
+        const prevIgnored = ignoredVersion;
+        const ignoredChanged = prevIgnored !== undefined && nextIgnored !== prevIgnored;
+        if (nextIgnored !== prevIgnored) {
+          ignoredVersion = nextIgnored;
+          ignoredSeq++;
+        }
+        authoritativePrefsEpoch++;
+        resolvePrefsWaiters(true);
+        if (ignoredChanged) {
+          if (!latestUpdate && lastCheckIgnored && !nextIgnored) lastCheckIgnored = false;
+          syncUpdateUi();
+          if (dialog.open) {
+            if (dialogVersion && dialogVersion === ignoredVersion && prevIgnored !== dialogVersion) {
+              dialog.close();
+            } else {
+              syncIgnoreButton();
+            }
+          }
         }
         const bound = state.home.currentThreadId ?? state.home.current?.threadId ?? null;
         if (opening) {
@@ -237,16 +377,28 @@ function startPanel(call, openLink, openFile) {
   function clear() {
     cancelRequest();
     scope?.abort();
+    resolvePrefsWaiters(false);
     scope = new AbortController();
     usageRequest = undefined;
     clearTimeout(usageTimer);
     $("usage-data").hidden = true;
     for (const id of ["usage-status", "usage-periods", "usage-coverage", "heatmap", "day-detail"]) $(id).textContent = "";
-    availableUpdate = null;
-    ignoredVersion = undefined;
-    updateButton.hidden = true;
+    latestUpdate = null;
+    lastCheckIgnored = false;
+    hasCheckedUpdates = false;
+    ignoredVersion = dialogVersion = undefined;
+    savingIgnoreVersion = null;
+    dialogReturnTarget = null;
+    dialogReturnVisitToken = 0;
+    manualCheckInFlight = false;
+    updateCheckSeq++;
+    ignoredSeq++;
+    prefsVisitToken++;
+    dialogOpenToken++;
+    syncUpdateUi();
     updateStatus.textContent = "";
     checkButton.disabled = ignoreButton.disabled = false;
+    ignoreButton.textContent = "忽略本版本";
     if (dialog.open) dialog.close();
     ticket = undefined;
     selectedThreadId = initialTarget = null;

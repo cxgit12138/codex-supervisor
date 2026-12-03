@@ -1767,11 +1767,22 @@ test("real Chromium DOM & computed styles for 2-row header, drawer isolation, an
         messages: [{ id: "m1", side: "codex", text: "hello from real browser test" }],
       },
     };
-    const panelApi = startPanel(async (name) => {
+    const panelApi = startPanel(async (name, args) => {
       if (name === "connect_panel") return { ticket: "t1", threadId: "sub-1" };
       if (name === "read_panel") return structuredClone(window.__testMockState);
       if (name === "model_catalog") return { models: [], configuredModel: "", configuredEffort: "", configuredServiceTier: "", serviceTiersKnown: false, catalogComplete: false };
       if (name === "read_usage") return { days: {}, periods: {} };
+      if (name === "check_updates") {
+        const rel = window.__testUpdateRelease || null;
+        const ignored = Boolean(rel && rel.version === window.__testIgnoredVersion);
+        if (window.__testCheckDelay) return window.__testCheckDelay;
+        return { current: "1.5.0", next: (!ignored || args?.force) ? rel : null, ignored, release: rel };
+      }
+      if (name === "save_settings") {
+        window.__testIgnoredVersion = args?.patch?.ignoredUpdateVersion || "";
+        window.__testMockState.home.defaults.ignoredUpdateVersion = window.__testIgnoredVersion;
+        return { ignoredUpdateVersion: window.__testIgnoredVersion };
+      }
       return {};
     });
     window.__panelApi = panelApi;
@@ -2107,6 +2118,93 @@ test("real Chromium DOM & computed styles for 2-row header, drawer isolation, an
     assert.equal(unpinned719.isOpen, false);
     assert.equal(unpinned719.drawerInert, true);
     assert.equal(unpinned719.headerInert, false);
+
+    // 4. Real native <dialog> update UX in Settings: manual check opens dialog, #open-update visible & focusable,
+    //    real Escape closes & restores focus to #check-update, ignore + direct reopen disables ignore button, clear()/reset() closes open dialog & drops in-flight check
+    const updateOpen = await evalJs(`(async () => {
+      document.getElementById("prefs-nav").click();
+      const checkBtn = document.getElementById("check-update");
+      const openBtn = document.getElementById("open-update");
+      const dialog = document.getElementById("update-dialog");
+      const hiddenInitially = openBtn.hidden && getComputedStyle(openBtn).display === "none";
+
+      window.__testUpdateRelease = {
+        version: "1.5.1",
+        notesUrl: "https://github.com/cxgit12138/codex-supervisor/releases/tag/v1.5.1",
+        zipUrl: "https://github.com/cxgit12138/codex-supervisor/releases/download/v1.5.1/codex-supervisor.zip",
+      };
+      // Delay manual check across multiple render frames so Chromium runs disabled-element focus fixup
+      window.__testCheckDelay = new Promise(resolve => {
+        requestAnimationFrame(() => requestAnimationFrame(() => {
+          window.__testCheckDelay = null;
+          resolve({ current: "1.5.0", next: window.__testUpdateRelease, ignored: false, release: window.__testUpdateRelease });
+        }));
+      });
+      checkBtn.focus();
+      await checkBtn.onclick();
+      return {
+        hiddenInitially,
+        openedOnCheck: dialog.open,
+        openBtnVisible: !openBtn.hidden && getComputedStyle(openBtn).display !== "none" && openBtn.tabIndex >= 0,
+      };
+    })()`);
+    assert.equal(updateOpen.hiddenInitially, true);
+    assert.equal(updateOpen.openedOnCheck, true);
+    assert.equal(updateOpen.openBtnVisible, true);
+
+    await send("Input.dispatchKeyEvent", { type: "keyDown", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+    await send("Input.dispatchKeyEvent", { type: "keyUp", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+
+    const updateUx = await evalJs(`(async () => {
+      const checkBtn = document.getElementById("check-update");
+      const openBtn = document.getElementById("open-update");
+      const footerBtn = document.getElementById("update-button");
+      const dialog = document.getElementById("update-dialog");
+      const ignoreBtn = document.getElementById("ignore-update");
+
+      const closedOnEsc = !dialog.open;
+      const focusReturnedToCheck = document.activeElement === checkBtn;
+
+      openBtn.focus();
+      const openBtnFocused = document.activeElement === openBtn;
+      openBtn.click();
+      const reopened = dialog.open;
+
+      // Ignore version, then immediately reopen via #open-update
+      await ignoreBtn.onclick();
+      const afterIgnoreClosed = !dialog.open;
+      const footerHiddenAfterIgnore = footerBtn.hidden;
+      openBtn.click();
+      const reopenedAfterIgnore = dialog.open;
+      const ignoreDisabledAfterReopen = ignoreBtn.disabled && ignoreBtn.textContent === "已忽略本版本";
+
+      // Trigger an in-flight manual check while dialog is open, then reset() (clear())
+      let resolvePending;
+      window.__testCheckDelay = new Promise(r => { resolvePending = r; });
+      const pendingManual = checkBtn.onclick();
+      window.__panelApi.reset();
+      const closedOnReset = !dialog.open && openBtn.hidden;
+      resolvePending({ current: "1.5.0", next: window.__testUpdateRelease, ignored: false });
+      await pendingManual;
+      const stayedClosedAfterStale = !dialog.open;
+
+      return {
+        closedOnEsc, focusReturnedToCheck, openBtnFocused, reopened,
+        afterIgnoreClosed, footerHiddenAfterIgnore, reopenedAfterIgnore, ignoreDisabledAfterReopen,
+        closedOnReset, stayedClosedAfterStale,
+      };
+    })()`);
+
+    assert.equal(updateUx.closedOnEsc, true);
+    assert.equal(updateUx.focusReturnedToCheck, true);
+    assert.equal(updateUx.openBtnFocused, true);
+    assert.equal(updateUx.reopened, true);
+    assert.equal(updateUx.afterIgnoreClosed, true);
+    assert.equal(updateUx.footerHiddenAfterIgnore, true);
+    assert.equal(updateUx.reopenedAfterIgnore, true);
+    assert.equal(updateUx.ignoreDisabledAfterReopen, true);
+    assert.equal(updateUx.closedOnReset, true);
+    assert.equal(updateUx.stayedClosedAfterStale, true);
   } finally {
     try { ws?.close(); } catch {}
     try {
@@ -2117,4 +2215,343 @@ test("real Chromium DOM & computed styles for 2-row header, drawer isolation, an
     server.close();
     try { fs.rmSync(profileDir, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 }); } catch {}
   }
+});
+
+test("manual update check races, visit tokens, cross-conversation sync, and save guards", async () => {
+  const html = fs.readFileSync(path.join(root, "sidecars/codex_panel/index.html"), "utf8");
+  assert.match(html, /id="check-update"[^>]*>检查更新<\/button><button id="open-update" type="button" hidden>查看更新<\/button>/);
+
+  const elements = new Map();
+  const dialogCloseListeners = [];
+  let modalShows = 0;
+  let deferCloseEvents = false;
+  const queuedCloseEvents = [];
+  function flushCloseEvents() {
+    while (queuedCloseEvents.length) queuedCloseEvents.shift()();
+  }
+  function get(id) {
+    if (!elements.has(id)) {
+      const listeners = new Map();
+      const el = {
+        id, hidden: false, disabled: false, open: false, textContent: "", href: "", dataset: {},
+        style: {}, classList: { add() {}, remove() {}, toggle() {}, contains: () => false },
+        contains: () => false,
+        addEventListener(type, fn) {
+          listeners.set(type, fn);
+          if (id === "update-dialog" && type === "close") dialogCloseListeners.push(fn);
+        },
+        setAttribute() {}, removeAttribute() {},
+        focus() { documentMock.activeElement = this; },
+        showModal() { if (this.open) throw new Error("already open"); this.open = true; modalShows++; },
+        close() {
+          if (!this.open) return;
+          this.open = false;
+          const fire = () => listeners.get("close")?.();
+          if (id === "update-dialog" && deferCloseEvents) queuedCloseEvents.push(fire);
+          else fire();
+        },
+      };
+      elements.set(id, el);
+    }
+    return elements.get(id);
+  }
+  const documentMock = { getElementById: get, hidden: false, activeElement: null, addEventListener() {} };
+  get("version").textContent = "v1.5.0";
+  get("update-button").hidden = true;
+  get("open-update").hidden = true;
+
+  const relA = {
+    version: "1.5.1",
+    notesUrl: "https://github.com/cxgit12138/codex-supervisor/releases/tag/v1.5.1",
+    zipUrl: "https://github.com/cxgit12138/codex-supervisor/releases/download/v1.5.1/codex-supervisor.zip",
+  };
+  const relB = {
+    version: "1.5.2",
+    notesUrl: "https://github.com/cxgit12138/codex-supervisor/releases/tag/v1.5.2",
+    zipUrl: "https://github.com/cxgit12138/codex-supervisor/releases/download/v1.5.2/codex-supervisor.zip",
+  };
+  let savedIgnored = "";
+  let checkHandler;
+  let saveHandler;
+  let readHandler;
+  let refreshFn;
+  let scheduledTimers = [];
+  const checkCalls = [];
+  const saveCalls = [];
+  const readEtags = [];
+  const ctx = vm.createContext({
+    document: documentMock,
+    window: { addEventListener() {} },
+    AbortController,
+    clearTimeout(id) { scheduledTimers = scheduledTimers.filter(t => t.id !== id); },
+    setTimeout(fn) {
+      const id = scheduledTimers.length + 1;
+      scheduledTimers.push({ id, fn });
+      return id;
+    },
+    chatRenderer: (_select, refresh) => {
+      refreshFn = refresh;
+      return Object.assign(() => {}, { refreshLayout() {}, closeTransientDrawer() {} });
+    },
+    panelControls: () => ({ update() {}, reset() {}, loadModels() {}, draft() {} }),
+    renderUsage() {},
+  });
+  vm.runInContext(fs.readFileSync(path.join(root, "sidecars/codex_panel/view.js"), "utf8"), ctx);
+
+  const panel = ctx.startPanel(async (name, args = {}) => {
+    if (name === "connect_panel") return { ticket: "t1", threadId: null };
+    if (name === "read_panel") {
+      readEtags.push(args.etag ?? null);
+      if (readHandler) return readHandler(args);
+      const currentEtag = "etag-" + savedIgnored;
+      if (args.etag && args.etag === currentEtag) return { unchanged: true };
+      return {
+        activeThreadId: null, etag: currentEtag, sessions: [], active: null,
+        home: { currentThreadId: null, defaults: { ignoredUpdateVersion: savedIgnored } },
+      };
+    }
+    if (name === "save_settings") {
+      saveCalls.push(args.patch?.ignoredUpdateVersion);
+      if (saveHandler) return saveHandler(args);
+      savedIgnored = args.patch?.ignoredUpdateVersion || "";
+      return { ignoredUpdateVersion: savedIgnored };
+    }
+    if (name === "check_updates") {
+      checkCalls.push(Boolean(args.force));
+      if (checkHandler) return checkHandler(args);
+      const ignored = savedIgnored === relA.version;
+      return { current: "1.5.0", next: (!ignored || args.force) ? relA : null, ignored, release: relA };
+    }
+    return {};
+  });
+
+  // 0a. P1: Freshly opened panel with ignored version -> background response arrives FIRST, then cross-conv un-ignores -> silently reveals buttons
+  savedIgnored = "1.5.1";
+  checkHandler = () => Promise.resolve({ current: "1.5.0", next: null, ignored: true, release: relA });
+  panel.reset();
+  await new Promise(setImmediate);
+  await new Promise(setImmediate);
+  assert.equal(modalShows, 0);
+  assert.equal(get("update-button").hidden, true);
+  assert.equal(get("open-update").hidden, false);
+  assert.equal(get("update-status").textContent, "已忽略 v1.5.1");
+  savedIgnored = "";
+  await refreshFn();
+  assert.equal(modalShows, 0, "cross-conversation un-ignore must remain silent");
+  assert.equal(get("update-button").hidden, false);
+  assert.equal(get("open-update").hidden, false);
+  assert.equal(get("update-status").textContent, "发现 v1.5.1");
+
+  // 0b. P1: Freshly opened panel with ignored version -> cross-conv un-ignore poll arrives BEFORE delayed background check resolves
+  let resolveBgIgnored;
+  savedIgnored = "1.5.1";
+  checkHandler = () => new Promise(r => { resolveBgIgnored = r; });
+  panel.reset();
+  await new Promise(setImmediate);
+  await new Promise(setImmediate);
+  savedIgnored = "";
+  await refreshFn();
+  resolveBgIgnored({ current: "1.5.0", next: null, ignored: true, release: relA });
+  await new Promise(setImmediate);
+  await new Promise(setImmediate);
+  assert.equal(modalShows, 0, "delayed background check + reconcile must stay silent");
+  assert.equal(get("update-button").hidden, false);
+  assert.equal(get("open-update").hidden, false);
+  assert.equal(get("update-status").textContent, "发现 v1.5.1");
+
+  // 1. In-flight startup background check must NOT block manual check, and late background response must NOT overwrite manual result
+  let resolveBg;
+  checkCalls.length = 0;
+  savedIgnored = "";
+  checkHandler = (args) => {
+    if (!args.force) return new Promise(r => { resolveBg = r; });
+    return Promise.resolve({ current: "1.5.0", next: relA, ignored: false, release: relA });
+  };
+  panel.reset();
+  await new Promise(setImmediate);
+  await new Promise(setImmediate);
+  assert.deepEqual(checkCalls, [false]);
+  assert.equal(get("check-update").disabled, false, "background check must not disable manual button");
+  get("prefs-nav").onclick();
+  await get("check-update").onclick();
+  assert.deepEqual(checkCalls, [false, true]);
+  assert.equal(modalShows, 1);
+  assert.equal(get("update-dialog").open, true);
+  // Delayed background response saying no update arrives late -> must be discarded
+  resolveBg({ current: "1.5.0", next: null, ignored: false, release: null });
+  await new Promise(setImmediate);
+  assert.equal(get("update-button").hidden, false);
+  assert.equal(get("open-update").hidden, false);
+  assert.equal(get("update-status").textContent, "发现 v1.5.1");
+  get("update-dialog").close();
+  assert.equal(documentMock.activeElement, get("check-update"), "closing modal opened by manual check returns focus to #check-update");
+
+  // 2. Leaving Settings and returning before old manual check finishes must NOT pop dialog on second visit
+  let resolveVisit1;
+  checkHandler = () => new Promise(r => { resolveVisit1 = r; });
+  const visit1Check = get("check-update").onclick();
+  get("back").onclick(); // leave prefs -> home
+  get("prefs-nav").onclick(); // return to prefs (visit #2)
+  resolveVisit1({ current: "1.5.0", next: relA, ignored: false, release: relA });
+  await visit1Check;
+  assert.equal(modalShows, 1, "stale manual check from previous Settings visit must not auto-open modal");
+  assert.equal(get("open-update").hidden, false);
+
+  // 3. ABA transition (ignored A -> un-ignored A between polls during manual check) reconciles via etag-free refresh
+  savedIgnored = "";
+  await refreshFn();
+  readEtags.length = 0;
+  checkHandler = () => Promise.resolve({ current: "1.5.0", next: relA, ignored: true, release: relA });
+  await get("check-update").onclick();
+  await new Promise(setImmediate);
+  assert.equal(readEtags.includes(null), true, "mismatch between check_updates and local ignoredVersion must trigger etag-free reconcile");
+  assert.equal(get("update-button").hidden, false, "authoritative un-ignored server state must win after ABA check");
+  assert.equal(get("update-status").textContent, "发现 v1.5.1");
+  assert.equal(get("ignore-update").disabled, false);
+  get("update-dialog").close();
+
+  // 4. Late save_settings(A) ACK after poll already synced ignored=B must NOT revert ignoredVersion to A or get stuck on unchanged:true
+  let resolveSaveA;
+  saveCalls.length = 0;
+  saveHandler = () => new Promise(r => { resolveSaveA = r; });
+  get("open-update").onclick();
+  const savingA = get("ignore-update").onclick();
+  assert.equal(get("ignore-update").disabled, true);
+  // Close & reopen A while save is in-flight
+  get("update-dialog").close();
+  get("open-update").onclick();
+  assert.equal(get("ignore-update").disabled, true, "reopening dialog during in-flight save must stay disabled");
+  await get("ignore-update").onclick();
+  assert.equal(saveCalls.length, 1, "duplicate click during in-flight save must be ignored");
+  // Manual check discovers and opens B while A's save is still in-flight; meanwhile server has ignored B
+  get("update-dialog").close();
+  checkHandler = () => Promise.resolve({ current: "1.5.0", next: relB, ignored: false, release: relB });
+  await get("check-update").onclick();
+  assert.equal(get("update-dialog").open, true);
+  assert.equal(get("latest-version").textContent, "v1.5.2");
+  savedIgnored = "1.5.2";
+  await refreshFn();
+  assert.equal(get("update-dialog").open, false, "syncing ignore for B closes B dialog");
+  assert.equal(get("update-button").hidden, true);
+  // Now late A save ACK arrives -> server STILL has 1.5.2; must NOT revert to 1.5.1 and re-show B!
+  readEtags.length = 0;
+  resolveSaveA({ ignoredUpdateVersion: "1.5.1" });
+  await savingA;
+  await new Promise(setImmediate);
+  assert.equal(readEtags.includes(null), true, "save completion must trigger etag-free reconcile");
+  assert.equal(get("update-button").hidden, true, "late A save must not clobber authoritative ignored B and resurface B button");
+  assert.equal(get("update-status").textContent, "已忽略 v1.5.2");
+
+  // 5. Reverse ABA (ignored A -> un-ignored -> ignored A while manual check gets intermediate ignored:false):
+  //    reconcile BEFORE showModal keeps dialog open with disabled ignore button
+  savedIgnored = "1.5.1";
+  await refreshFn();
+  checkHandler = () => Promise.resolve({ current: "1.5.0", next: relA, ignored: false, release: relA });
+  await get("check-update").onclick();
+  assert.equal(get("update-dialog").open, true, "reverse ABA must keep newly opened dialog open after reconciling");
+  assert.equal(get("ignore-update").disabled, true);
+  assert.equal(get("ignore-update").textContent, "已忽略本版本");
+  get("update-dialog").close();
+
+  // 6. Manual check in-flight while user switches to usage and opens dialog from footer ->
+  //    when check returns ignored:true, already-open dialog's ignore button must disable immediately
+  savedIgnored = "";
+  await refreshFn();
+  checkHandler = () => Promise.resolve({ current: "1.5.0", next: relA, ignored: false, release: relA });
+  await get("check-update").onclick();
+  get("update-dialog").close();
+  let resolveUsageRace;
+  checkHandler = () => new Promise(r => { resolveUsageRace = r; });
+  const usageRaceCheck = get("check-update").onclick();
+  get("usage-nav").onclick();
+  get("update-button").onclick();
+  assert.equal(get("update-dialog").open, true);
+  assert.equal(get("ignore-update").disabled, false);
+  savedIgnored = "1.5.1";
+  resolveUsageRace({ current: "1.5.0", next: relA, ignored: true, release: relA });
+  await usageRaceCheck;
+  assert.equal(get("update-dialog").open, false, "authoritative cross-conversation ignore closes dialog opened from un-ignored footer");
+  assert.equal(get("update-button").hidden, true);
+  get("open-update").onclick();
+  assert.equal(get("update-dialog").open, true);
+  assert.equal(get("ignore-update").disabled, true, "reopening dialog reflects authoritative ignored state");
+  assert.equal(get("ignore-update").textContent, "已忽略本版本");
+  get("update-dialog").close();
+
+  // 7. Deferred async close event from A firing AFTER B already opened must NOT clobber B's focus return target
+  savedIgnored = "";
+  await refreshFn();
+  get("prefs-nav").onclick();
+  deferCloseEvents = true;
+  get("open-update").onclick();
+  get("update-dialog").close(); // queues async close event for A
+  checkHandler = () => Promise.resolve({ current: "1.5.0", next: relB, ignored: false, release: relB });
+  await get("check-update").onclick(); // opens B with returnTarget = #check-update BEFORE A's close fires
+  flushCloseEvents(); // fires stale A close while B is open -> must be skipped!
+  assert.equal(get("update-dialog").open, true);
+  deferCloseEvents = false;
+  get("update-dialog").close(); // closes B -> must return focus to #check-update (not #open-update!)
+  assert.equal(documentMock.activeElement, get("check-update"));
+
+  // 8. Calibration refresh superseded by manual "立即刷新" must wait for the successor snapshot before opening dialog
+  savedIgnored = "1.5.1";
+  await refreshFn();
+  let readAttempt = 0;
+  let resolveFirstRead, resolveSecondRead;
+  readHandler = () => {
+    readAttempt++;
+    if (readAttempt === 1) return new Promise(r => { resolveFirstRead = r; });
+    return new Promise(r => { resolveSecondRead = r; });
+  };
+  checkHandler = () => Promise.resolve({ current: "1.5.0", next: relA, ignored: false, release: relA });
+  const supersededCheck = get("check-update").onclick();
+  await new Promise(setImmediate);
+  await new Promise(setImmediate);
+  assert.equal(readAttempt, 1);
+  assert.equal(get("update-dialog").open, false, "dialog must wait for authoritative reconcile before opening");
+  // Supersede calibration read with a manual refresh
+  const manualRefresh = refreshFn();
+  resolveFirstRead({
+    activeThreadId: null, etag: "etag-stale", sessions: [], active: null,
+    home: { currentThreadId: null, defaults: { ignoredUpdateVersion: "" } },
+  });
+  await new Promise(setImmediate);
+  assert.equal(get("update-dialog").open, false, "superseded refresh must not prematurely open dialog");
+  resolveSecondRead({
+    activeThreadId: null, etag: "etag-1.5.1", sessions: [], active: null,
+    home: { currentThreadId: null, defaults: { ignoredUpdateVersion: "1.5.1" } },
+  });
+  await Promise.all([manualRefresh, supersededCheck]);
+  assert.equal(get("update-dialog").open, true);
+  assert.equal(get("ignore-update").disabled, true);
+  assert.equal(get("ignore-update").textContent, "已忽略本版本");
+  get("update-dialog").close();
+
+  // 9. Calibration refresh encountering PANEL_RETRYABLE must wait for retry before opening dialog
+  readHandler = null;
+  savedIgnored = "1.5.1";
+  await refreshFn();
+  let retryCount = 0;
+  scheduledTimers = [];
+  readHandler = () => {
+    retryCount++;
+    if (retryCount === 1) return Promise.reject(Object.assign(new Error("busy"), { code: "PANEL_RETRYABLE" }));
+    return Promise.resolve({
+      activeThreadId: null, etag: "etag-1.5.1", sessions: [], active: null,
+      home: { currentThreadId: null, defaults: { ignoredUpdateVersion: "1.5.1" } },
+    });
+  };
+  const retryCheck = get("check-update").onclick();
+  await new Promise(setImmediate);
+  await new Promise(setImmediate);
+  assert.equal(retryCount, 1);
+  assert.equal(get("update-dialog").open, false, "PANEL_RETRYABLE must delay auto-open until retry lands");
+  assert.ok(scheduledTimers.length > 0, "retry timer must be scheduled");
+  const retryTimer = scheduledTimers.pop();
+  await retryTimer.fn();
+  await retryCheck;
+  assert.equal(get("update-dialog").open, true);
+  assert.equal(get("ignore-update").disabled, true);
+  assert.equal(get("ignore-update").textContent, "已忽略本版本");
+  get("update-dialog").close();
 });

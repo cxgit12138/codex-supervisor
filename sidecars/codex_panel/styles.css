@@ -1394,8 +1394,10 @@ button.md-link-action { max-width: 100%; vertical-align: baseline; }
 #heatmap button[data-level="4"] { background: var(--tone-green); }
 
 .panel-footer { display: flex; flex: none; align-items: center; justify-content: flex-end; gap: 8px; padding: 7px 12px; border-top: 1px solid var(--cs-border); color: var(--cs-fg-muted); font: 11px var(--cs-mono); }
-#update-button, #check-update, #update-dialog button { color: var(--cs-fg); background: var(--cs-bg); border: 1px solid var(--cs-border); border-radius: 6px; padding: 4px 8px; font: inherit; cursor: pointer; }
-#update-button { color: var(--cs-primary); border-color: currentColor; }
+.update-actions { display: flex; align-items: center; gap: 8px; }
+#update-button, #check-update, #open-update, #update-dialog button { color: var(--cs-fg); background: var(--cs-bg); border: 1px solid var(--cs-border); border-radius: 6px; padding: 4px 8px; font: inherit; cursor: pointer; }
+#update-button, #open-update { color: var(--cs-primary); border-color: currentColor; }
+#update-dialog button:disabled { opacity: 0.55; cursor: default; }
 #update-dialog { width: min(390px, calc(100% - 24px)); border: 1px solid var(--cs-border); border-radius: 10px; padding: 14px; color: var(--cs-fg); background: var(--cs-surface); }
 #update-dialog::backdrop { background: #0008; }
 #update-dialog h2 { margin: 0; font-size: 15px; }

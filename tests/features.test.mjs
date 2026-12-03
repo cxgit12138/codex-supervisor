@@ -1542,11 +1542,19 @@ test("update checks select the highest stable semantic version across pages and 
     zipUrl: repositoryUrl + "/releases/download/v1.10.0/codex-supervisor.zip",
   });
   assert.deepEqual(await check({ ignoredVersion: "1.10.0" }), { current: pluginVersion, next: null, ignored: true });
+  assert.deepEqual(await check({ force: true, ignoredVersion: "1.10.0" }), {
+    current: pluginVersion,
+    next: {
+      version: "1.10.0", notesUrl: repositoryUrl + "/releases/tag/v1.10.0",
+      zipUrl: repositoryUrl + "/releases/download/v1.10.0/codex-supervisor.zip",
+    },
+    ignored: true,
+  });
   assert.equal((await check({ ignoredVersion: "1.9.0" })).next.version, "1.10.0");
-  assert.equal(requests, 2);
+  assert.equal(requests, 4);
   now += 16 * 60 * 1000;
   await Promise.all([check(), check({ force: true })]);
-  assert.equal(requests, 4);
+  assert.equal(requests, 6);
 });
 
 test("update checks recover from API failure and hide non-upgrades", async () => {

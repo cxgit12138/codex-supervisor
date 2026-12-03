@@ -808,7 +808,7 @@ export async function handleSidecarTool({ name, args = {}, conversationId = "" }
     const ignoredVersion = !live.offline
       ? (live.data?.ignoredUpdateVersion || "")
       : (getPreferences().settings().ignoredUpdateVersion || "");
-    return checkUpdate({ force: Boolean(args.force), ignoredVersion });
+    return checkUpdate({ force: Boolean(args.force), ignoredVersion, includeRelease: true });
   }
 
   throw Object.assign(new Error("未找到此面板操作。"), { statusCode: 404 });
