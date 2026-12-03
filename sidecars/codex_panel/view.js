@@ -110,6 +110,9 @@ function startPanel(call, openLink, openFile) {
     if (next !== "usage") clearTimeout(usageTimer);
     const enteringThread = next === "thread" && page !== next;
     page = next;
+    const panel = $("panel");
+    if (panel?.dataset) panel.dataset.page = next || "";
+    if (next !== "thread") render.closeTransientDrawer?.();
     for (const id of pages) $(id).hidden = id !== next;
     $("back").hidden = next === undefined || next === "home";
     if (enteringThread) render.refreshLayout?.(true);
@@ -255,12 +258,15 @@ function startPanel(call, openLink, openFile) {
     offsetHistory = [];
     lastNextOffset = 0;
     opening = true;
+    notice.hidden = false;
+    notice.textContent = "正在连接当前对话…";
+    if ($("session-drawer")?.contains?.(document.activeElement)) {
+      notice.focus?.({ preventScroll: true });
+    }
     render(empty, true);
     controls.reset();
     show();
     nav.hidden = true;
-    notice.hidden = false;
-    notice.textContent = "正在连接当前对话…";
   }
 
   function reset(nextTicket) {

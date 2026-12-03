@@ -11,6 +11,7 @@ import { createPanelAccess } from "../skills/codex-supervisor/scripts/panel-acce
 import { DatabaseSync } from "node:sqlite";
 import vm from "node:vm";
 import { fileURLToPath } from "node:url";
+import { gunzipSync } from "node:zlib";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const temp = fs.mkdtempSync(path.join(os.tmpdir(), "supervisor-sidecar-test-"));
@@ -503,10 +504,10 @@ test("model controls show loading, enable cached choices and apply a forced refr
 });
 
 // Drive the view and renderer together with controllable layout, frames, and panel responses.
-async function bubblePanel({ reducedMotion = true } = {}) {
+async function bubblePanel({ reducedMotion = true, connect = { ticket: "ticket", threadId: "t" }, innerWidth = 400 } = {}) {
   const elements = new Map(), frames = new Map();
-  let onResize, selectThread, frameId = 0, nextRead;
-  const layout = { width: 400, height: 300, bodyHeight: 600, contentHeight: 1800, hasLayout: true };
+  let onResize, selectThread, frameId = 0, nextRead, nextConnect = connect;
+  const layout = { width: innerWidth, height: 300, bodyHeight: 600, contentHeight: 1800, hasLayout: true };
   class Element {
     constructor(classes = "", text = "") {
       const names = new Set(classes.split(/\s+/));
@@ -561,8 +562,15 @@ async function bubblePanel({ reducedMotion = true } = {}) {
   const document = Object.assign(new Element(), {
     getElementById: get, documentElement: { getClientRects: () => layout.hasLayout ? [{}] : [] },
   });
+  const winListeners = new Map();
+  const win = {
+    innerWidth,
+    addEventListener(type, fn) { winListeners.set(type, fn); },
+    emit(type, ev = {}) { return winListeners.get(type)?.(ev); },
+    matchMedia: () => ({ matches: reducedMotion }),
+  };
   const ctx = vm.createContext({
-    document, HTMLElement: Element, window: { addEventListener() {}, matchMedia: () => ({ matches: reducedMotion }) },
+    document, HTMLElement: Element, window: win,
     AbortController, performance, clearTimeout() {}, setTimeout: () => 1,
     requestAnimationFrame(fn) { frames.set(++frameId, fn); return frameId; },
     cancelAnimationFrame(id) { frames.delete(id); },
@@ -575,7 +583,7 @@ async function bubblePanel({ reducedMotion = true } = {}) {
     renderUsage() {},
     panelControls(_invoke, select) {
       selectThread = select;
-      return { update() {}, reset() {}, loadModels() {} };
+      return { update() {}, reset() {}, loadModels() {}, draft() {} };
     },
   });
   for (const file of ["service-tier-ui.js", "app.js", "view.js"]) {
@@ -592,7 +600,7 @@ async function bubblePanel({ reducedMotion = true } = {}) {
   }
   nextRead = messages("first");
   const panel = ctx.startPanel(async name => {
-    if (name === "connect_panel") return { ticket: "ticket", threadId: "t" };
+    if (name === "connect_panel") return typeof nextConnect === "function" ? nextConnect() : nextConnect;
     if (name !== "read_panel") return {};
     const result = nextRead;
     nextRead = { unchanged: true };
@@ -608,19 +616,22 @@ async function bubblePanel({ reducedMotion = true } = {}) {
   flushFrames();
   const list = get("chat-list");
   return {
-    get, list, document, layout, flushFrames, frames,
+    get, list, document, win, layout, flushFrames, frames,
     resize(width, height) {
       Object.assign(layout, { width, height });
+      win.innerWidth = width;
       onResize([{ contentRect: { width, height } }]);
     },
     poll(result) {
       nextRead = result;
       return get("refresh-btn").emit("click");
     },
-    reset(result) {
+    reset(result, connectResult) {
       nextRead = result;
+      if (connectResult !== undefined) nextConnect = connectResult;
       panel.reset();
     },
+    showError(message) { panel.showError(message); },
     messages,
     showThread: () => selectThread("t"),
     button: index => list.children[index].querySelector(".bubble-expand-btn"),
@@ -1562,4 +1573,548 @@ test("per-field prompt commits override legacy aggregate flags without relabelin
   const appended = await buildPanelState({ threadId: id }, opts);
   assert.equal(appended.active.meta.lastModelSub, "B · effort:medium");
   assert.equal(appended.active.messages.at(-1).serviceTier, null);
+});
+
+test("compact two-row header states, modal isolation, and prototype-safe sandbox chips", async () => {
+  const html = fs.readFileSync(path.join(root, "sidecars/codex_panel/index.html"), "utf8");
+  const headerMatch = html.match(/<header id="panel-header" class="panel-header">([\s\S]*?)<\/header>/);
+  const topbarMatch = html.match(/<header class="topbar">([\s\S]*?)<\/header>/);
+  assert.ok(headerMatch && topbarMatch);
+  assert.match(headerMatch[1], /class="panel-brand"/);
+  assert.match(headerMatch[1], /class="session-row"/);
+  assert.match(headerMatch[1], /id="back"[^>]*aria-label="主页"[^>]*title="主页"/);
+  assert.match(headerMatch[1], /class="back-label">主页<\/span>/);
+  assert.match(topbarMatch[1], /id="meta-chips"[^>]*tabindex="0"/);
+  assert.ok(!topbarMatch[1].includes("session-row"), "session-row must live in panel-header so thread view stays two rows");
+
+  const panel = await bubblePanel({ innerWidth: 420 });
+  assert.equal(panel.get("panel").dataset.page, "thread");
+  assert.equal(panel.get("panel-nav").hidden, false);
+  assert.equal(panel.get("back").hidden, false);
+
+  // Known aliases, prototype-property names, and special characters in sandbox chips
+  for (const [raw, expectedTitle, expectedText] of [
+    ["danger-full-access", "danger-full-access", "full-access"],
+    ["workspace-write", "workspace-write", "workspace"],
+    ["read-only", "read-only", "read-only"],
+    ["constructor", "constructor", "constructor"],
+    ["__proto__", "__proto__", "__proto__"],
+    ["toString", "toString", "toString"],
+    ['custom"x&<b>', "custom&quot;x&amp;&lt;b&gt;", "custom&quot;x&amp;&lt;b&gt;"],
+  ]) {
+    const data = panel.messages("ok");
+    data.active.meta.sandbox = raw;
+    await panel.poll(data);
+    const chips = panel.get("meta-chips").innerHTML;
+    assert.ok(
+      chips.includes(`class="chip chip-sandbox" title="沙箱：${expectedTitle}"><span class="chip-text">${expectedText}</span></span>`),
+      `unexpected sandbox chip HTML for ${raw}: ${chips}`
+    );
+  }
+
+  // Modal drawer must isolate panel-header, chat-column, and panel-footer, and focus drawer BEFORE background aria-hidden
+  const order = [];
+  const headerEl = panel.get("panel-header");
+  const origSetAttr = headerEl.setAttribute.bind(headerEl);
+  headerEl.setAttribute = (name, value) => {
+    if (name === "aria-hidden" && value === "true") order.push("header-aria-hidden");
+    return origSetAttr(name, value);
+  };
+  const closeBtn = panel.get("drawer-close-btn");
+  const origCloseFocus = closeBtn.focus.bind(closeBtn);
+  closeBtn.focus = () => {
+    order.push("drawer-focus");
+    return origCloseFocus();
+  };
+  const trigger = panel.get("session-trigger");
+  trigger.focus();
+  panel.get("drawer-toggle-btn").emit("click");
+  assert.deepEqual(order, ["drawer-focus", "header-aria-hidden"], "focus must enter drawer before panel-header gets aria-hidden");
+  assert.equal(headerEl.inert, true);
+  assert.equal(headerEl.attributes.get("aria-hidden"), "true");
+  assert.equal(panel.get("chat-column").inert, true);
+  assert.equal(panel.get("panel-footer").inert, true);
+
+  // Leaving thread page programmatically clears transient unpinned drawer and releases isolation
+  panel.get("prefs-nav").onclick();
+  assert.equal(panel.get("panel").dataset.page, "prefs");
+  assert.equal(headerEl.inert, false);
+  assert.equal(headerEl.hasAttribute("aria-hidden"), false);
+  assert.equal(panel.get("session-drawer").classList.contains("is-open"), false);
+
+  // Check remaining page & lifecycle states: usage, home, connecting, error, draft
+  panel.get("usage-nav").onclick();
+  assert.equal(panel.get("panel").dataset.page, "usage");
+  assert.equal(panel.get("back").hidden, false);
+  assert.equal(panel.get("panel-nav").hidden, false);
+
+  panel.get("back").onclick();
+  assert.equal(panel.get("panel").dataset.page, "home");
+  assert.equal(panel.get("back").hidden, true);
+  assert.equal(panel.get("panel-nav").hidden, false);
+
+  // Returning to thread must not resurrect stale modal drawer
+  panel.showThread();
+  assert.equal(panel.get("panel").dataset.page, "thread");
+  assert.equal(panel.get("session-drawer").classList.contains("is-open"), false);
+
+  // Error state & reset while focus is inside drawer must move focus to #panel-notice BEFORE drawer gets aria-hidden
+  const drawerEl = panel.get("session-drawer");
+  drawerEl.append(closeBtn);
+  const noticeEl = panel.get("panel-notice");
+  const origDrawerSetAttr = drawerEl.setAttribute.bind(drawerEl);
+  const origNoticeFocus = noticeEl.focus.bind(noticeEl);
+  let exitOrder = [];
+  drawerEl.setAttribute = (name, value) => {
+    if (name === "aria-hidden" && value === "true") exitOrder.push("drawer-aria-hidden");
+    return origDrawerSetAttr(name, value);
+  };
+  noticeEl.focus = () => {
+    exitOrder.push("notice-focus");
+    return origNoticeFocus();
+  };
+
+  // Case A: showError() while modal drawer is open & focused
+  panel.get("drawer-toggle-btn").emit("click");
+  assert.equal(drawerEl.contains(panel.document.activeElement), true);
+  exitOrder = [];
+  panel.showError("bridge down");
+  assert.deepEqual(exitOrder, ["notice-focus", "drawer-aria-hidden"], "showError must focus #panel-notice before hiding drawer");
+  assert.equal(panel.document.activeElement, noticeEl);
+  assert.equal(panel.get("panel").dataset.page, "");
+  assert.equal(panel.get("panel-nav").hidden, true);
+  assert.equal(panel.get("back").hidden, true);
+  assert.equal(headerEl.inert, false);
+  assert.equal(headerEl.hasAttribute("aria-hidden"), false);
+
+  // Case B: reset() while modal drawer is open & focused
+  panel.showThread();
+  await panel.poll(panel.messages("again"));
+  panel.get("drawer-toggle-btn").emit("click");
+  assert.equal(drawerEl.contains(panel.document.activeElement), true);
+  exitOrder = [];
+  let resolveConnect;
+  panel.reset(panel.messages("next"), () => new Promise(resolve => { resolveConnect = resolve; }));
+  assert.deepEqual(exitOrder, ["notice-focus", "drawer-aria-hidden"], "reset must focus #panel-notice before hiding drawer");
+  assert.equal(panel.document.activeElement, noticeEl);
+  assert.equal(panel.get("panel").dataset.page, "");
+  assert.equal(panel.get("panel-nav").hidden, true);
+  assert.equal(panel.get("back").hidden, true);
+  // Draft state (!grant.ticket) switches to home without revealing nav
+  resolveConnect({ ticket: null });
+  await new Promise(setImmediate);
+  assert.equal(panel.get("panel").dataset.page, "home");
+  assert.equal(panel.get("panel-nav").hidden, true);
+  assert.equal(panel.get("back").hidden, true);
+});
+
+function findHeadlessBrowser() {
+  const candidates = process.platform === "win32"
+    ? [
+        "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe",
+        "C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe",
+        "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
+        "C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe",
+      ]
+    : process.platform === "darwin"
+      ? [
+          "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+          "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+        ]
+      : ["/usr/bin/chromium", "/usr/bin/chromium-browser", "/usr/bin/google-chrome", "/usr/bin/microsoft-edge"];
+  return candidates.find(p => fs.existsSync(p)) || null;
+}
+
+test("real Chromium DOM & computed styles for 2-row header, drawer isolation, and 719/720px pinned boundary", async t => {
+  const browserBin = findHeadlessBrowser();
+  if (!browserBin || typeof WebSocket !== "function") {
+    t.skip("no local headless Chromium/Edge binary available");
+    return;
+  }
+
+  const panelDir = path.join(root, "sidecars/codex_panel");
+  const rawHtml = fs.readFileSync(path.join(panelDir, "index.html"), "utf8");
+  const harnessScript = `
+    window.__testMockState = {
+      activeThreadId: "sub-1",
+      etag: "e1",
+      home: {
+        currentThreadId: "sub-1",
+        current: { threadId: "sub-1", name: "Very Long Subagent Thread Title That Must Ellipsize Cleanly At Narrow Widths", status: "running" },
+        recent: [],
+        defaults: { model: "gpt-6.2-sol", effort: "xhigh", serviceTier: "priority", openDesktop: false },
+        selection: { model: null, effort: null, serviceTier: null },
+      },
+      sessions: [
+        { threadId: "root-1", name: "Main Supervisor Thread", status: "idle", projectKey: "codex-supervisor", cwd: "D:/Desktop/pythonProject/codex-supervisor", isSubagent: false, updatedAt: new Date().toISOString() },
+        { threadId: "sub-1", name: "Very Long Subagent Thread Title That Must Ellipsize Cleanly At Narrow Widths", status: "running", projectKey: "codex-supervisor", cwd: "D:/Desktop/pythonProject/very-long-workspace-folder-name", isSubagent: true, parentThreadId: "root-1", rootParentThreadId: "root-1", updatedAt: new Date().toISOString() },
+      ],
+      active: {
+        meta: {
+          threadId: "sub-1",
+          name: "Very Long Subagent Thread Title That Must Ellipsize Cleanly At Narrow Widths",
+          status: "running",
+          cwd: "D:/Desktop/pythonProject/very-long-workspace-folder-name",
+          model: "gpt-6.2-sol-preview-2026",
+          serviceTier: "priority",
+          serviceTierName: "Fast",
+          sandbox: "danger-full-access",
+          isSubagent: true,
+          parentThreadId: "root-1",
+          rootParentThreadId: "root-1",
+        },
+        contentVersion: "v1",
+        messages: [{ id: "m1", side: "codex", text: "hello from real browser test" }],
+      },
+    };
+    const panelApi = startPanel(async (name) => {
+      if (name === "connect_panel") return { ticket: "t1", threadId: "sub-1" };
+      if (name === "read_panel") return structuredClone(window.__testMockState);
+      if (name === "model_catalog") return { models: [], configuredModel: "", configuredEffort: "", configuredServiceTier: "", serviceTiersKnown: false, catalogComplete: false };
+      if (name === "read_usage") return { days: {}, periods: {} };
+      return {};
+    });
+    window.__panelApi = panelApi;
+    panelApi.reset();
+  `;
+  const testHtml = rawHtml
+    .replace("<style><!-- STYLES --></style>", '<link rel="stylesheet" href="/styles.css">')
+    .replace("<!-- VERSION -->", "v1.5.1")
+    .replace("<!-- REPOSITORY -->", "https://example.invalid")
+    .replace("<script><!-- SCRIPTS --></script>", [
+      '<script src="/vendor/markdown-it.js"></script>',
+      '<script src="/reply.js"></script>',
+      '<script src="/service-tier-ui.js"></script>',
+      '<script src="/app.js"></script>',
+      '<script src="/controls.js"></script>',
+      '<script src="/view.js"></script>',
+      `<script>${harnessScript}</script>`,
+    ].join("\n"));
+
+  const server = http.createServer((req, res) => {
+    const pathname = new URL(req.url, "http://127.0.0.1").pathname;
+    if (pathname === "/") {
+      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+      res.end(testHtml);
+      return;
+    }
+    if (pathname === "/vendor/markdown-it.js") {
+      res.writeHead(200, { "Content-Type": "application/javascript; charset=utf-8" });
+      res.end(gunzipSync(fs.readFileSync(path.join(panelDir, "vendor/markdown-it-15.0.3.js.gz"))));
+      return;
+    }
+    const rel = pathname.replace(/^\/+/, "");
+    const target = path.resolve(panelDir, rel);
+    if (!target.startsWith(panelDir + path.sep) || !fs.existsSync(target)) {
+      res.writeHead(404);
+      res.end("not found");
+      return;
+    }
+    const ct = target.endsWith(".css") ? "text/css; charset=utf-8" : "application/javascript; charset=utf-8";
+    res.writeHead(200, { "Content-Type": ct });
+    res.end(fs.readFileSync(target));
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const { port } = server.address();
+  const profileDir = fs.mkdtempSync(path.join(temp, "cdp-profile-"));
+  const proc = spawn(browserBin, [
+    "--headless=new",
+    "--disable-gpu",
+    "--no-first-run",
+    "--no-default-browser-check",
+    "--force-device-scale-factor=1",
+    "--remote-debugging-port=0",
+    `--user-data-dir=${profileDir}`,
+    "about:blank",
+  ], { stdio: ["ignore", "ignore", "pipe"] });
+
+  let ws;
+  try {
+    const wsUrl = await new Promise((resolve, reject) => {
+      let stderr = "";
+      const timer = setTimeout(() => reject(new Error("timed out waiting for CDP endpoint: " + stderr)), 15_000);
+      proc.stderr.on("data", chunk => {
+        stderr += chunk.toString("utf8");
+        const m = stderr.match(/DevTools listening on (ws:\/\/[^\s]+)/);
+        if (m) { clearTimeout(timer); resolve(m[1]); }
+      });
+      proc.once("exit", code => { clearTimeout(timer); reject(new Error(`browser exited (${code}): ${stderr}`)); });
+    });
+
+    const cdpPort = new URL(wsUrl).port;
+    const targets = await fetch(`http://127.0.0.1:${cdpPort}/json/list`).then(r => r.json());
+    const pageTarget = targets.find(x => x.type === "page");
+    assert.ok(pageTarget?.webSocketDebuggerUrl, "page target websocket URL missing");
+
+    ws = new WebSocket(pageTarget.webSocketDebuggerUrl);
+    await new Promise((resolve, reject) => {
+      ws.addEventListener("open", resolve, { once: true });
+      ws.addEventListener("error", reject, { once: true });
+    });
+
+    let seq = 0;
+    const pending = new Map();
+    const events = new Map();
+    let wsClosedError = null;
+    const failAll = (reason) => {
+      const err = reason instanceof Error ? reason : new Error(String(reason));
+      wsClosedError = err;
+      for (const { reject, timer } of pending.values()) {
+        clearTimeout(timer);
+        reject(err);
+      }
+      pending.clear();
+      for (const waiters of events.values()) {
+        for (const w of waiters) {
+          clearTimeout(w.timer);
+          w.reject(err);
+        }
+        waiters.clear();
+      }
+      events.clear();
+    };
+    ws.addEventListener("close", () => failAll(new Error("CDP WebSocket closed unexpectedly")));
+    ws.addEventListener("error", () => failAll(new Error("CDP WebSocket errored")));
+    ws.addEventListener("message", ev => {
+      const msg = JSON.parse(String(ev.data));
+      if (msg.id && pending.has(msg.id)) {
+        const { resolve, reject, timer } = pending.get(msg.id);
+        clearTimeout(timer);
+        pending.delete(msg.id);
+        if (msg.error) reject(new Error(msg.error.message));
+        else resolve(msg.result);
+      } else if (msg.method && events.has(msg.method)) {
+        for (const w of [...events.get(msg.method)]) {
+          clearTimeout(w.timer);
+          events.get(msg.method).delete(w);
+          w.resolve(msg.params);
+        }
+      }
+    });
+    const waitEvent = (method, timeoutMs = 10_000) => new Promise((resolve, reject) => {
+      if (wsClosedError) return reject(wsClosedError);
+      const entry = { resolve, reject, timer: null };
+      entry.timer = setTimeout(() => {
+        events.get(method)?.delete(entry);
+        reject(new Error(`timed out waiting for CDP event ${method}`));
+      }, timeoutMs);
+      if (!events.has(method)) events.set(method, new Set());
+      events.get(method).add(entry);
+    });
+    const send = (method, params = {}, timeoutMs = 10_000) => new Promise((resolve, reject) => {
+      if (wsClosedError) return reject(wsClosedError);
+      const id = ++seq;
+      const timer = setTimeout(() => {
+        pending.delete(id);
+        reject(new Error(`CDP request ${method} timed out after ${timeoutMs}ms`));
+      }, timeoutMs);
+      pending.set(id, { resolve, reject, timer });
+      try {
+        ws.send(JSON.stringify({ id, method, params }));
+      } catch (err) {
+        clearTimeout(timer);
+        pending.delete(id);
+        reject(err);
+      }
+    });
+    const evalJs = async (expression) => {
+      const res = await send("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true });
+      if (res.exceptionDetails) throw new Error(res.exceptionDetails.text || "Runtime.evaluate exception");
+      return res.result?.value;
+    };
+    const setViewport = (width, height = 600) => send("Emulation.setDeviceMetricsOverride", {
+      width, height, deviceScaleFactor: 1, mobile: false,
+    });
+
+    await send("Page.enable");
+    await setViewport(320, 600);
+    await Promise.all([
+      waitEvent("Page.loadEventFired"),
+      send("Page.navigate", { url: `http://127.0.0.1:${port}/` }),
+    ]);
+
+    // Wait until thread view & chips have rendered
+    await evalJs(`new Promise((resolve, reject) => {
+      const start = Date.now();
+      (function check() {
+        const panel = document.getElementById("panel");
+        const chips = document.querySelectorAll("#meta-chips .chip");
+        if (panel?.dataset.page === "thread" && chips.length >= 4) return resolve(true);
+        if (Date.now() - start > 8000) return reject(new Error("panel did not finish rendering"));
+        setTimeout(check, 40);
+      })();
+    })`);
+
+    // 1. 320px subagent long title, 2-row compact layout, unclipped back button focus, scrollable chips & specificity
+    const narrow = await evalJs(`(() => {
+      const header = document.getElementById("panel-header");
+      const topbar = document.querySelector(".topbar");
+      const brand = document.querySelector(".panel-brand");
+      const row = document.querySelector(".session-row");
+      const backBtn = document.getElementById("back");
+      const backLabel = backBtn.querySelector(".back-label");
+      const metaLeft = document.querySelector(".meta-left");
+      const parentBtn = document.getElementById("parent-back-btn");
+      const metaChips = document.getElementById("meta-chips");
+      const wsChip = metaChips.querySelector(".chip-ws");
+      const modelChip = metaChips.querySelector('.chip[title="模型"]');
+      const wsText = wsChip.querySelector(".chip-text");
+      const triggerTitle = document.getElementById("session-trigger-title");
+
+      parentBtn.focus();
+      const parentFocused = document.activeElement === parentBtn;
+      const beforeLeft = parentBtn.getBoundingClientRect().left;
+      metaChips.scrollLeft = 80;
+      const afterLeft = parentBtn.getBoundingClientRect().left;
+
+      const headerRect = header.getBoundingClientRect();
+      const topbarRect = topbar.getBoundingClientRect();
+      return {
+        brandDisplay: getComputedStyle(brand).display,
+        rowDisplay: getComputedStyle(row).display,
+        backLabelDisplay: getComputedStyle(backLabel).display,
+        backWidth: Math.round(backBtn.getBoundingClientRect().width),
+        backHeight: Math.round(backBtn.getBoundingClientRect().height),
+        headerHeight: Math.round(headerRect.height),
+        topbarHeight: Math.round(topbarRect.height),
+        headerOverflowX: header.scrollWidth > header.clientWidth,
+        titleTruncated: triggerTitle.scrollWidth > triggerTitle.clientWidth,
+        metaLeftOverflowX: getComputedStyle(metaLeft).overflowX,
+        metaChipsOverflowX: getComputedStyle(metaChips).overflowX,
+        metaChipsTabIndex: metaChips.getAttribute("tabindex"),
+        metaChipsScrollable: metaChips.scrollWidth > metaChips.clientWidth,
+        parentFocused,
+        parentMovedOnScroll: beforeLeft !== afterLeft,
+        parentVisible: parentBtn.getBoundingClientRect().width > 20,
+        wsChipMaxWidth: getComputedStyle(wsChip).maxWidth,
+        modelChipMaxWidth: getComputedStyle(modelChip).maxWidth,
+        wsChipFlexShrink: getComputedStyle(wsChip).flexShrink,
+        wsTextEllipsis: getComputedStyle(wsText).textOverflow,
+      };
+    })()`);
+
+    assert.equal(narrow.brandDisplay, "none");
+    assert.equal(narrow.rowDisplay, "flex");
+    assert.equal(narrow.backLabelDisplay, "none");
+    assert.equal(narrow.backWidth, 28);
+    assert.equal(narrow.backHeight, 28);
+    assert.ok(narrow.headerHeight <= 42 && narrow.topbarHeight <= 36, `expected compact 2-row header, got ${narrow.headerHeight}+${narrow.topbarHeight}`);
+    assert.equal(narrow.headerOverflowX, false, "row 1 must not overflow horizontally at 320px");
+    assert.equal(narrow.titleTruncated, true, "long subagent title should ellipsize cleanly");
+    assert.equal(narrow.metaLeftOverflowX, "visible", "meta-left must not clip parent-back-btn focus ring");
+    assert.equal(narrow.metaChipsOverflowX, "auto", "only meta-chips should scroll horizontally");
+    assert.equal(narrow.metaChipsTabIndex, "0", "meta-chips scroll area must be keyboard reachable");
+    assert.equal(narrow.metaChipsScrollable, true);
+    assert.equal(narrow.parentFocused, true);
+    assert.equal(narrow.parentMovedOnScroll, false, "parent-back-btn must stay fixed while chips scroll");
+    assert.equal(narrow.parentVisible, true);
+    assert.equal(narrow.wsChipMaxWidth, "96px", ".chip.chip-ws 96px cap must override .chip 112px cap at <=480px");
+    assert.equal(narrow.modelChipMaxWidth, "112px");
+    assert.equal(narrow.wsChipFlexShrink, "0", "chips must not shrink into unreadable slivers");
+    assert.equal(narrow.wsTextEllipsis, "ellipsis");
+
+    // 2. Narrow viewport (<720px): modal isolation & Escape focus restoration for BOTH openers
+    await setViewport(420, 600);
+    const modalCheck = await evalJs(`(() => {
+      const header = document.getElementById("panel-header");
+      const chatCol = document.getElementById("chat-column");
+      const footer = document.getElementById("panel-footer");
+      const drawer = document.getElementById("session-drawer");
+      const trigger = document.getElementById("session-trigger");
+      const toggle = document.getElementById("drawer-toggle-btn");
+
+      trigger.focus();
+      trigger.click();
+      const openFromTrigger = {
+        headerInert: header.inert,
+        headerAriaHidden: header.getAttribute("aria-hidden"),
+        chatInert: chatCol.inert,
+        footerInert: footer.inert,
+        focusInDrawer: drawer.contains(document.activeElement),
+      };
+      drawer.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+      const afterEscTrigger = {
+        activeId: document.activeElement?.id,
+        headerInert: header.inert,
+        headerAriaHidden: header.getAttribute("aria-hidden"),
+      };
+
+      toggle.focus();
+      toggle.click();
+      const openFromToggle = { focusInDrawer: drawer.contains(document.activeElement) };
+      drawer.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+      const afterEscToggle = { activeId: document.activeElement?.id };
+      return { openFromTrigger, afterEscTrigger, openFromToggle, afterEscToggle };
+    })()`);
+
+    assert.equal(modalCheck.openFromTrigger.headerInert, true);
+    assert.equal(modalCheck.openFromTrigger.headerAriaHidden, "true");
+    assert.equal(modalCheck.openFromTrigger.chatInert, true);
+    assert.equal(modalCheck.openFromTrigger.footerInert, true);
+    assert.equal(modalCheck.openFromTrigger.focusInDrawer, true);
+    assert.equal(modalCheck.afterEscTrigger.activeId, "session-trigger");
+    assert.equal(modalCheck.afterEscTrigger.headerInert, false);
+    assert.equal(modalCheck.afterEscTrigger.headerAriaHidden, null);
+    assert.equal(modalCheck.openFromToggle.focusInDrawer, true);
+    assert.equal(modalCheck.afterEscToggle.activeId, "drawer-toggle-btn");
+
+    // 3. 720px pinned boundary (light & dark borders + header stays interactive) -> shrink to 719px
+    await setViewport(720, 600);
+    await evalJs(`window.dispatchEvent(new Event("resize"))`);
+    const pinned720 = await evalJs(`(() => {
+      const shell = document.getElementById("panel-shell");
+      const header = document.getElementById("panel-header");
+      const drawer = document.getElementById("session-drawer");
+      document.getElementById("drawer-toggle-btn").click();
+      document.getElementById("drawer-pin-btn").click();
+
+      document.documentElement.removeAttribute("data-theme");
+      const lightStyle = getComputedStyle(drawer);
+      const lightBorder = { w: lightStyle.borderTopWidth, s: lightStyle.borderTopStyle, c: lightStyle.borderTopColor };
+
+      document.documentElement.setAttribute("data-theme", "dark");
+      const darkStyle = getComputedStyle(drawer);
+      const darkBorder = { w: darkStyle.borderTopWidth, s: darkStyle.borderTopStyle, c: darkStyle.borderTopColor };
+
+      return {
+        isPinned: shell.classList.contains("is-pinned"),
+        headerInert: header.inert,
+        headerAriaHidden: header.getAttribute("aria-hidden"),
+        lightBorder,
+        darkBorder,
+      };
+    })()`);
+
+    assert.equal(pinned720.isPinned, true);
+    assert.equal(pinned720.headerInert, false, "pinned mode must keep top bar interactive");
+    assert.equal(pinned720.headerAriaHidden, null);
+    assert.equal(pinned720.lightBorder.w, "1px");
+    assert.equal(pinned720.lightBorder.s, "solid");
+    assert.equal(pinned720.darkBorder.w, "1px");
+    assert.equal(pinned720.darkBorder.s, "solid");
+    assert.notEqual(pinned720.lightBorder.c, pinned720.darkBorder.c, "light and dark pinned drawer top border colors should follow theme tokens");
+
+    await setViewport(719, 600);
+    await evalJs(`window.dispatchEvent(new Event("resize"))`);
+    const unpinned719 = await evalJs(`(() => ({
+      isPinned: document.getElementById("panel-shell").classList.contains("is-pinned"),
+      isOpen: document.getElementById("session-drawer").classList.contains("is-open"),
+      drawerInert: document.getElementById("session-drawer").inert,
+      headerInert: document.getElementById("panel-header").inert,
+    }))()`);
+    assert.equal(unpinned719.isPinned, false);
+    assert.equal(unpinned719.isOpen, false);
+    assert.equal(unpinned719.drawerInert, true);
+    assert.equal(unpinned719.headerInert, false);
+  } finally {
+    try { ws?.close(); } catch {}
+    try {
+      const exited = proc.exitCode !== null ? Promise.resolve() : once(proc, "exit");
+      proc.kill();
+      await Promise.race([exited, new Promise(r => setTimeout(r, 2000))]);
+    } catch {}
+    server.close();
+    try { fs.rmSync(profileDir, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 }); } catch {}
+  }
 });

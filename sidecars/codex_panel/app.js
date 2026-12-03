@@ -60,6 +60,11 @@ function chatRenderer(selectThread, refresh, replyActions, treeActions = {}) {
 
   const bubbleAnimCleanups = new WeakMap();
   let bubbleMeasurePending = false;
+  const SANDBOX_SHORT_LABELS = new Map([
+    ["danger-full-access", "full-access"],
+    ["workspace-write", "workspace"],
+    ["read-only", "read-only"],
+  ]);
 
   const esc = (s) =>
     String(s ?? "").replace(/[&<>"']/g, (c) => ({
@@ -134,9 +139,29 @@ function chatRenderer(selectThread, refresh, replyActions, treeActions = {}) {
     });
   }
 
+  function setModalBackgroundInert(modal) {
+    const panelHeader = $("panel-header");
+    const panelFooter = $("panel-footer");
+    const chatCol = $("chat-column");
+    if (panelHeader) {
+      panelHeader.inert = modal;
+      if (modal) panelHeader.setAttribute("aria-hidden", "true");
+      else panelHeader.removeAttribute("aria-hidden");
+    }
+    if (chatCol) {
+      chatCol.inert = modal;
+      if (modal) chatCol.setAttribute("aria-hidden", "true");
+      else chatCol.removeAttribute("aria-hidden");
+    }
+    if (panelFooter) {
+      panelFooter.inert = modal;
+      if (modal) panelFooter.setAttribute("aria-hidden", "true");
+      else panelFooter.removeAttribute("aria-hidden");
+    }
+  }
+
   function syncDrawerChrome() {
     const panelShell = $("panel-shell");
-    const chatCol = $("chat-column");
     const drawer = $("session-drawer");
     const backdrop = $("drawer-backdrop");
     const trig = $("session-trigger");
@@ -164,11 +189,7 @@ function chatRenderer(selectThread, refresh, replyActions, treeActions = {}) {
       backdrop.classList.toggle("is-open", modal);
       backdrop.setAttribute("aria-hidden", modal ? "false" : "true");
     }
-    if (chatCol) {
-      chatCol.inert = modal;
-      if (modal) chatCol.setAttribute("aria-hidden", "true");
-      else chatCol.removeAttribute("aria-hidden");
-    }
+    setModalBackgroundInert(modal);
     if (trig) trig.setAttribute("aria-expanded", open ? "true" : "false");
     if (toggleBtn) {
       toggleBtn.setAttribute("aria-expanded", open ? "true" : "false");
@@ -252,21 +273,45 @@ function chatRenderer(selectThread, refresh, replyActions, treeActions = {}) {
     state.lastDrawerOpener = openerEl || document.activeElement || $("drawer-toggle-btn");
     state.drawerOpen = true;
     refreshTreeRelativeTimes();
-    syncDrawerChrome();
+    // Reveal drawer and move focus into it BEFORE marking background header/chat inert + aria-hidden.
+    const drawer = $("session-drawer");
+    if (drawer) {
+      drawer.classList.add("is-open");
+      drawer.inert = false;
+      drawer.setAttribute("aria-hidden", "false");
+    }
     const targetId = resolveInitialTreeFocusNodeId();
-    if (targetId) {
-      focusTreeNodeById(targetId, true);
-    } else {
+    if (!targetId || !focusTreeNodeById(targetId, true)) {
       $("drawer-close-btn")?.focus({ preventScroll: true });
     }
+    if ($("panel-header")?.contains?.(document.activeElement)
+      || $("chat-column")?.contains?.(document.activeElement)
+      || $("panel-footer")?.contains?.(document.activeElement)) {
+      document.activeElement?.blur?.();
+    }
+    syncDrawerChrome();
+  }
+
+  function isRestoreTargetUsable(el) {
+    if (!el || typeof el.focus !== "function") return false;
+    if (typeof HTMLElement === "function" && !(el instanceof HTMLElement)) return false;
+    if (el.isConnected === false || el.disabled || el.hidden) return false;
+    if (typeof el.closest === "function" && el.closest(".hidden, [hidden], [inert]")) return false;
+    if (typeof getComputedStyle === "function") {
+      try {
+        const style = getComputedStyle(el);
+        if (style && (style.display === "none" || style.visibility === "hidden")) return false;
+      } catch {}
+    }
+    return true;
   }
 
   function restoreFocusAfterDrawerClose() {
     const opener = state.lastDrawerOpener;
     const toggleBtn = $("drawer-toggle-btn");
-    if (opener instanceof HTMLElement && opener.isConnected && !opener.disabled && !opener.closest(".hidden")) {
+    if (isRestoreTargetUsable(opener)) {
       opener.focus({ preventScroll: true });
-    } else if (toggleBtn && !toggleBtn.disabled) {
+    } else if (isRestoreTargetUsable(toggleBtn)) {
       toggleBtn.focus({ preventScroll: true });
     }
   }
@@ -276,12 +321,17 @@ function chatRenderer(selectThread, refresh, replyActions, treeActions = {}) {
       state.drawerPinned = false;
       try { localStorage.setItem("codex_panel_drawer_pinned", "0"); } catch {}
     }
-    const wasOpen = state.drawerOpen || $("session-drawer")?.classList.contains("is-open");
+    const drawer = $("session-drawer");
+    const wasOpen = state.drawerOpen || drawer?.classList.contains("is-open");
     state.drawerOpen = false;
-    syncDrawerChrome();
+    // Release background isolation first so opener is usable, then move focus out of drawer before hiding it.
+    setModalBackgroundInert(false);
     if (restoreFocus && wasOpen) {
       restoreFocusAfterDrawerClose();
+    } else if (drawer?.contains?.(document.activeElement)) {
+      document.activeElement?.blur?.();
     }
+    syncDrawerChrome();
   }
 
   function selectSession(threadId, closeOverlay = true) {
@@ -921,17 +971,21 @@ function chatRenderer(selectThread, refresh, replyActions, treeActions = {}) {
 
     const chipItems = [];
     if (status === "running" || status === "waiting_input") {
-      chipItems.push(`<span class="chip chip-live">${esc(statusLabel(status))}</span>`);
+      chipItems.push(`<span class="chip chip-live"><span class="chip-text">${esc(statusLabel(status))}</span></span>`);
     }
     if (meta.cwd) {
       chipItems.push(
-        `<span class="chip chip-ws" title="工作区：${esc(meta.cwd)}"><svg class="chip-ico" width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 4.5A1.5 1.5 0 0 1 3.5 3H6l1.5 1.8h5A1.5 1.5 0 0 1 14 6.3v5.2a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 2 11.5z"/></svg>${esc(basename(meta.cwd))}</span>`
+        `<span class="chip chip-ws" title="工作区：${esc(meta.cwd)}"><svg class="chip-ico" width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 4.5A1.5 1.5 0 0 1 3.5 3H6l1.5 1.8h5A1.5 1.5 0 0 1 14 6.3v5.2a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 2 11.5z"/></svg><span class="chip-text">${esc(basename(meta.cwd))}</span></span>`
       );
     }
-    if (meta.model) chipItems.push(`<span class="chip" title="模型">${esc(meta.model)}</span>`);
+    if (meta.model) chipItems.push(`<span class="chip" title="模型"><span class="chip-text">${esc(meta.model)}</span></span>`);
     const speed = globalThis.codexServiceTier.confirmed(meta);
     if (speed) chipItems.push(`<span class="chip chip-speed" title="线程速度档位：${esc(speed)}">${esc(speed)}</span>`);
-    if (meta.sandbox) chipItems.push(`<span class="chip" title="沙箱">${esc(meta.sandbox)}</span>`);
+    if (meta.sandbox) {
+      const rawSandbox = String(meta.sandbox);
+      const shortSandbox = SANDBOX_SHORT_LABELS.get(rawSandbox) ?? rawSandbox;
+      chipItems.push(`<span class="chip chip-sandbox" title="沙箱：${esc(rawSandbox)}"><span class="chip-text">${esc(shortSandbox)}</span></span>`);
+    }
     chips.innerHTML = chipItems.join("");
 
     const filtered = (active.messages || []).filter((m) => messageVisibleInMode(m, state.detailMode));
@@ -1354,10 +1408,13 @@ function chatRenderer(selectThread, refresh, replyActions, treeActions = {}) {
     if (!nowWide && wasPinned) {
       // Shrank below 720px while pinned -> close overlay gracefully instead of trapping screen
       state.drawerOpen = false;
-      syncDrawerChrome();
+      setModalBackgroundInert(false);
       if (hadDrawerFocus) {
-        $("drawer-toggle-btn")?.focus({ preventScroll: true });
+        const toggleBtn = $("drawer-toggle-btn");
+        if (isRestoreTargetUsable(toggleBtn)) toggleBtn.focus({ preventScroll: true });
+        else document.activeElement?.blur?.();
       }
+      syncDrawerChrome();
       return;
     }
     syncDrawerChrome();
@@ -1641,6 +1698,17 @@ function chatRenderer(selectThread, refresh, replyActions, treeActions = {}) {
       state.drawerOpen = false;
       state.lastDrawerOpener = null;
     }
+    if (!isDrawerVisible()) {
+      setModalBackgroundInert(false);
+      if (sessionDrawerEl?.contains?.(document.activeElement)) {
+        const noticeEl = $("panel-notice");
+        if (noticeEl && !noticeEl.hidden && typeof noticeEl.focus === "function") {
+          noticeEl.focus({ preventScroll: true });
+        } else {
+          document.activeElement?.blur?.();
+        }
+      }
+    }
     syncDrawerChrome();
     renderSessions(payload.sessions, payload.activeThreadId);
     renderPager(reset ? null : payload);
@@ -1650,6 +1718,16 @@ function chatRenderer(selectThread, refresh, replyActions, treeActions = {}) {
   render.refreshLayout = (force = false) => {
     if (force) bubbleMeasurePending = true;
     if (bubbleMeasurePending) syncChatLayout();
+  };
+  render.closeTransientDrawer = () => {
+    if (!state.drawerOpen) return;
+    state.drawerOpen = false;
+    state.lastDrawerOpener = null;
+    setModalBackgroundInert(false);
+    if (sessionDrawerEl?.contains?.(document.activeElement)) {
+      document.activeElement?.blur?.();
+    }
+    syncDrawerChrome();
   };
   return render;
 }
