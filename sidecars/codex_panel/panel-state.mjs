@@ -1,4 +1,5 @@
 // Read-only indexes and timelines for the supervisor panel.
+import { fallbackDisplayName, isValidServiceTierString, normalizeServiceTierForModel } from "../../lib/service-tier.mjs";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -375,16 +376,101 @@ function formatUserInputRequest(data) {
     .join("\n\n");
 }
 
-function formatModelSub(model, effort) {
-  return [model, effort ? `effort:${effort}` : null].filter(Boolean).join(" · ") || null;
+function tierName(selection, models) {
+  const id = selection?.serviceTier;
+  if (!id || id === "default") return null;
+  const model = models?.find(m => m.id === selection.model);
+  const canonical = normalizeServiceTierForModel(id, model);
+  return model?.serviceTiers?.find(t => t.id === canonical)?.name || selection.serviceTierName || fallbackDisplayName(id);
 }
 
-function resolveLiveModelSub(live, fallbackModel, fallbackEffort) {
-  const isRunningLive = live.status === "running" || live.status === "waiting_input";
-  if (isRunningLive && "activeTurnModel" in live && "activeTurnEffort" in live) {
-    return formatModelSub(live.activeTurnModel || null, live.activeTurnEffort || null);
+function formatModelSub(model, effort, speed) {
+  return [model, effort ? `effort:${effort}` : null, speed].filter(Boolean).join(" · ") || null;
+}
+
+function selectionSub(choice, models) {
+  return formatModelSub(choice?.model, choice?.effort,
+    choice?.serviceTier && choice.serviceTier !== "default" ? tierName(choice, models) : null);
+}
+
+function selectionState(model = null) {
+  return { thread: { model, effort: null }, turns: new Map(), hasExplicitEffortMeta: false,
+    hasPrompt: false, lastTurn: null };
+}
+
+// Read only fields recorded for this scope. A present null clears an earlier confirmation.
+function selectionFields(rec, turnScope = false) {
+  const fields = {};
+  const key = name => turnScope ? "turn" + name[0].toUpperCase() + name.slice(1) : name;
+  for (const name of ["model", "effort", "serviceTier"]) {
+    if (Object.hasOwn(rec, key(name))) fields[name] = rec[key(name)] || null;
   }
-  return formatModelSub(fallbackModel, fallbackEffort);
+  if (!turnScope && rec.serviceTierConfirmed === false) fields.serviceTier = null;
+  if (Object.hasOwn(fields, "serviceTier")) {
+    if (!isValidServiceTierString(fields.serviceTier, { allowEmpty: false })) fields.serviceTier = null;
+    fields.serviceTierName = fields.serviceTier ? rec[key("serviceTierName")] || null : null;
+  } else if (Object.hasOwn(rec, key("serviceTierName"))) {
+    fields.serviceTierName = rec[key("serviceTierName")] || null;
+  }
+  return fields;
+}
+
+function applySelectionLogRecord(state, rec) {
+  const { thread, turns } = state;
+  if (rec.kind === "supervisor_prompt") state.hasPrompt = true;
+  if (rec.committed === false) return;
+  if (rec.kind === "thread_meta") {
+    const fields = selectionFields(rec);
+    if (Object.hasOwn(fields, "effort")) state.hasExplicitEffortMeta = true;
+    else if (fields.model && thread.model && fields.model !== thread.model) fields.effort = null;
+    if (!fields.model) delete fields.model;
+    Object.assign(thread, fields);
+    return;
+  }
+  if (rec.kind === "thread_settings" || rec.kind === "model_rerouted") {
+    const fields = selectionFields(rec);
+    const scoped = rec.scopedSettingsFormat === 2;
+    if (!scoped && !fields.model) delete fields.model;
+    if (rec.kind === "thread_settings") Object.assign(thread, fields);
+    if (rec.turnId) {
+      const report = scoped ? selectionFields(rec, true) : fields;
+      if (rec.serviceTierInvalidated === true) Object.assign(report, { serviceTier: null, serviceTierName: null });
+      if (Object.keys(report).length) turns.set(rec.turnId, { ...turns.get(rec.turnId), ...report });
+    }
+    return;
+  }
+  if (rec.kind !== "supervisor_prompt") return;
+  const fields = selectionFields(rec);
+  if (!rec.appliedThreadFields) {
+    if (!fields.model) delete fields.model;
+    if (!rec.effort) {
+      if (rec.effortExplicit || (state.hasExplicitEffortMeta && Object.hasOwn(rec, "effort")) ||
+          (rec.model && thread.model && rec.model !== thread.model)) fields.effort = null;
+      else delete fields.effort;
+    }
+  }
+  const choice = { ...thread, ...fields };
+  if (rec.turnId && rec.turnConfigApplied !== false) {
+    const snapshot = rec.turnEffective ? selectionFields(rec.turnEffective) : {};
+    const reported = turns.get(rec.turnId);
+    if (snapshot.serviceTier) {
+      if (snapshot.serviceTier === reported?.serviceTier) snapshot.serviceTierName ||= reported.serviceTierName;
+      if (snapshot.serviceTier === choice.serviceTier && snapshot.model === choice.model) snapshot.serviceTierName ||= choice.serviceTierName;
+    }
+    turns.set(rec.turnId, { ...choice, ...reported, ...snapshot });
+    state.lastTurn = rec.turnId;
+  } else if (rec.turnId && rec.turnEffective) {
+    // An append can identify a pre-existing turn with only partial earlier reports.
+    // Fill its missing fields from that turn's snapshot, preserving every recorded field.
+    turns.set(rec.turnId, { ...selectionFields(rec.turnEffective), ...turns.get(rec.turnId) });
+    state.lastTurn = rec.turnId;
+  }
+  const applied = rec.appliedThreadFields;
+  for (const [key, value] of Object.entries(fields)) {
+    if (applied ? applied[key === "serviceTierName" ? "serviceTier" : key] : rec.threadConfigApplied !== false) {
+      thread[key] = value;
+    }
+  }
 }
 
 // ---------- Lightweight File-Version Index Cache (avoids full message parsing for non-active threads) ----------
@@ -439,13 +525,10 @@ function scanLogLightCached(filePath, st, threadId) {
   let subagentKind = null;
   let name = null;
   let cwd = null;
-  let model = null;
-  let effort = null;
-  let hasExplicitEffortMeta = false;
+  const selection = selectionState();
   let sandbox = null;
   let approvalPolicy = null;
   let status = "idle";
-  let lastModelSub = null;
   let firstCoreText = "";
   let coreCount = 0;
   let narrationCount = 0;
@@ -463,9 +546,9 @@ function scanLogLightCached(filePath, st, threadId) {
       continue;
     }
     const kind = rec.kind;
+    applySelectionLogRecord(selection, rec);
     if (kind === "thread_meta") {
       hasThreadMeta = true;
-      const prevModel = model;
       if (rec.classification === "ignored") {
         logClassification = "ignored";
         explicitRootVerified = false;
@@ -500,21 +583,11 @@ function scanLogLightCached(filePath, st, threadId) {
       if (rec.subagentKind) subagentKind = rec.subagentKind;
       if (rec.name) name = rec.name;
       if (rec.cwd) cwd = cleanPathPrefix(rec.cwd);
-      if (rec.model) model = rec.model;
-      if ("effort" in rec) {
-        hasExplicitEffortMeta = true;
-        effort = rec.effort || null;
-      } else if (rec.model && prevModel && rec.model !== prevModel) {
-        effort = null;
-      }
       if (rec.sandbox) sandbox = rec.sandbox;
       if (rec.approvalPolicy) approvalPolicy = rec.approvalPolicy;
-      if (model) lastModelSub = formatModelSub(model, effort);
       continue;
     }
     if (kind === "thread_settings") {
-      if (rec.model) model = rec.model;
-      if ("effort" in rec) effort = rec.effort;
       if (rec.cwd) cwd = cleanPathPrefix(rec.cwd);
       if (rec.sandbox) sandbox = rec.sandbox;
       if (rec.approvalPolicy) approvalPolicy = rec.approvalPolicy;
@@ -524,24 +597,6 @@ function scanLogLightCached(filePath, st, threadId) {
       hasSupervisorPrompt = true;
       coreCount += 1;
       if (!firstCoreText && rec.prompt) firstCoreText = String(rec.prompt);
-      if (rec.committed !== false) {
-        const prevModel = model;
-        const effModel = rec.model || model || null;
-        const modelChanged = Boolean(rec.model && prevModel && rec.model !== prevModel);
-        let effEffort;
-        if (rec.effort) effEffort = rec.effort;
-        else if (rec.effortExplicit === true) effEffort = null;
-        else if (hasExplicitEffortMeta && "effort" in rec) effEffort = null;
-        else if (modelChanged) effEffort = null;
-        else effEffort = effort;
-        if (rec.threadConfigApplied !== false) {
-          if (effModel) model = effModel;
-          effort = effEffort || null;
-        }
-        if (rec.turnConfigApplied !== false && effModel) {
-          lastModelSub = formatModelSub(effModel, effEffort);
-        }
-      }
       continue;
     }
     if (kind === "subagent_prompt") {
@@ -646,12 +701,11 @@ function scanLogLightCached(filePath, st, threadId) {
     name,
     fallbackSnippet: snippet ? `${snippet}${firstCoreText.length > 28 ? "…" : ""}` : null,
     cwd,
-    model,
-    effort,
+    ...selection.thread,
     sandbox,
     approvalPolicy,
     status,
-    lastModelSub: lastModelSub || formatModelSub(model, effort),
+    lastChoice: selection.turns.get(selection.lastTurn) || selection.thread,
     counts: { core: coreCount, narration: narrationCount, tool: toolCount },
     visibleCount: coreCount,
     displayCount: coreCount + narrationCount,
@@ -671,7 +725,7 @@ function pruneStaleLogIndexEntries(presentPaths) {
 }
 
 // ---------- Full Message Parser (invoked ONLY for the active selected thread) ----------
-export function parseThreadLogDisk(filePath, st, threadId, titleHint, dbFallback) {
+export function parseThreadLogDisk(filePath, st, threadId, titleHint, dbFallback, models) {
   const raw = fs.readFileSync(filePath, "utf8");
   const contentHash = crypto.createHash("sha256").update(raw).digest("hex").slice(0, 16);
   const lines = raw.split(/\r?\n/);
@@ -701,90 +755,20 @@ export function parseThreadLogDisk(filePath, st, threadId, titleHint, dbFallback
     size: st.size,
   };
 
-  // Pass 1: build authoritative per-turn (model, effort) map before rendering messages
-  const turnModelSub = new Map();
-  let currentModel = meta.model;
-  let currentEffort = null;
-  let hasExplicitEffortMeta = false;
-  let hasPromptRecords = false;
-  let lastModelSub = formatModelSub(meta.model, null);
-  const reportedTurns = new Map();
-  let lastConfiguredTurn;
-
+  // Pass 1 indexes reported turn settings even when notifications precede the prompt.
+  const selection = selectionState(meta.model);
   for (const rec of records) {
-    if (rec.kind === "thread_meta") {
-      const prevModel = currentModel;
-      if (rec.name) meta.name = rec.name;
-      if (rec.cwd) meta.cwd = rec.cwd;
-      if (rec.model) {
-        meta.model = rec.model;
-        currentModel = rec.model;
-      }
-      if ("effort" in rec) {
-        hasExplicitEffortMeta = true;
-        meta.effort = rec.effort || null;
-        currentEffort = meta.effort;
-      } else if (rec.model && prevModel && rec.model !== prevModel) {
-        meta.effort = null;
-        currentEffort = null;
-      }
+    applySelectionLogRecord(selection, rec);
+    if (rec.kind === "thread_meta" || rec.kind === "thread_settings") {
+      if (rec.kind === "thread_meta" && rec.name) meta.name = rec.name;
+      if (rec.cwd) meta.cwd = cleanPathPrefix(rec.cwd);
       if (rec.sandbox) meta.sandbox = rec.sandbox;
       if (rec.approvalPolicy) meta.approvalPolicy = rec.approvalPolicy;
-      if (currentModel) {
-        lastModelSub = formatModelSub(currentModel, currentEffort);
-      }
-    } else if (rec.kind === "thread_settings" || rec.kind === "model_rerouted") {
-      if (rec.kind === "thread_settings") {
-        if (rec.model) currentModel = meta.model = rec.model;
-        if ("effort" in rec) currentEffort = meta.effort = rec.effort;
-        if (rec.cwd) meta.cwd = rec.cwd;
-        if (rec.sandbox) meta.sandbox = rec.sandbox;
-        if (rec.approvalPolicy) meta.approvalPolicy = rec.approvalPolicy;
-      }
-      if (rec.turnId) {
-        const reported = reportedTurns.get(rec.turnId) || {};
-        if (rec.model) reported.model = rec.model;
-        if ("effort" in rec) reported.effort = rec.effort;
-        reportedTurns.set(rec.turnId, reported);
-      }
-    } else if (rec.kind === "supervisor_prompt") {
-      hasPromptRecords = true;
-      // Rejected/missing-turnId requests are still shown as user messages in Pass 2,
-      // but must NEVER mutate effective thread/turn model or effort state.
-      if (rec.committed === false) continue;
-      const prevModel = currentModel;
-      const effModel = rec.model || currentModel || meta.model || null;
-      const modelChanged = Boolean(rec.model && prevModel && rec.model !== prevModel);
-      let effEffort;
-      if (rec.effort) {
-        effEffort = rec.effort;
-      } else if (rec.effortExplicit === true) {
-        effEffort = null;
-      } else if (hasExplicitEffortMeta && "effort" in rec) {
-        effEffort = null;
-      } else if (modelChanged) {
-        effEffort = null;
-      } else {
-        effEffort = currentEffort;
-      }
-      if (rec.threadConfigApplied !== false) {
-        currentModel = effModel;
-        currentEffort = effEffort || null;
-        if (effModel) meta.model = effModel;
-        meta.effort = currentEffort;
-      }
-      const subStr = formatModelSub(effModel, effEffort);
-      if (rec.turnConfigApplied !== false) {
-        if (subStr) lastModelSub = subStr;
-        if (rec.turnId && !turnModelSub.has(rec.turnId)) {
-          turnModelSub.set(rec.turnId, { model: effModel, effort: effEffort });
-          lastConfiguredTurn = rec.turnId;
-        }
-      }
     }
   }
-
-  const promptlessFallbackSub = hasPromptRecords ? null : formatModelSub(meta.model, meta.effort);
+  Object.assign(meta, selection.thread, { serviceTier: selection.thread.serviceTier ?? null,
+    serviceTierName: tierName(selection.thread, models) });
+  const lastModelSub = selectionSub(selection.turns.get(selection.lastTurn) || selection.thread, models);
   const messages = [];
   let seq = 0;
   let lastFinalTextByTurn = new Map();
@@ -794,20 +778,16 @@ export function parseThreadLogDisk(filePath, st, threadId, titleHint, dbFallback
   let sawFileChangeDetail = false;
 
   // Never attribute unmapped/unknown turns in prompted logs to the latest turn's model/effort
-  const resolveModelSub = (turnId) => {
-    if (turnId && (turnModelSub.has(turnId) || reportedTurns.has(turnId))) {
-      const choice = { ...turnModelSub.get(turnId), ...reportedTurns.get(turnId) };
-      return formatModelSub(choice.model, choice.effort);
-    }
-    return promptlessFallbackSub;
-  };
-  if (lastConfiguredTurn) lastModelSub = resolveModelSub(lastConfiguredTurn);
+  const resolveModelSub = turnId => selectionSub(selection.turns.get(turnId), models) ||
+    (!selection.hasPrompt && !selection.turns.has(turnId) ? formatModelSub(meta.model, meta.effort) : null);
   const joinSub = (...parts) => parts.filter(Boolean).join(" · ") || null;
 
   // Pass 2: render timeline messages using the pre-built turn index
   for (const rec of records) {
     const kind = rec.kind;
     const ts = rec.ts || null;
+    const choice = selection.turns.get(rec.turnId);
+    const speed = { serviceTier: choice?.serviceTier ?? null, serviceTierName: tierName(choice, models) };
 
     if (kind === "thread_meta") {
       continue;
@@ -906,6 +886,7 @@ export function parseThreadLogDisk(filePath, st, threadId, titleHint, dbFallback
         side: "codex",
         badge: rec.waitForReply ? "阻塞请示 · 等我拍板" : "主动阶段汇报",
         tone: rec.waitForReply ? "amber" : "teal",
+        ...speed,
         sub: resolveModelSub(rec.turnId),
         ts,
         text: String(rec.message || ""),
@@ -930,6 +911,7 @@ export function parseThreadLogDisk(filePath, st, threadId, titleHint, dbFallback
         tier: isCommentary ? "narration" : "core",
         badge: isCommentary ? "过程说明" : "Codex 回复",
         tone: isCommentary ? "muted" : "indigo",
+        ...speed,
         sub: resolveModelSub(rec.turnId),
         ts,
         text: txt,
@@ -944,6 +926,7 @@ export function parseThreadLogDisk(filePath, st, threadId, titleHint, dbFallback
         tier: "core",
         badge: "请求审批",
         tone: "amber",
+        ...speed,
         sub: resolveModelSub(rec.turnId),
         ts,
         text: formatApprovalRequest(rec.data || {}),
@@ -958,6 +941,7 @@ export function parseThreadLogDisk(filePath, st, threadId, titleHint, dbFallback
         tier: "core",
         badge: "向监工提问",
         tone: "amber",
+        ...speed,
         sub: resolveModelSub(rec.turnId),
         ts,
         text: formatUserInputRequest(rec.data || {}),
@@ -976,6 +960,7 @@ export function parseThreadLogDisk(filePath, st, threadId, titleHint, dbFallback
           tier: "narration",
           badge: "更新计划",
           tone: "muted",
+          ...speed,
           sub: resolveModelSub(rec.turnId),
           ts,
           text: txt,
@@ -996,6 +981,7 @@ export function parseThreadLogDisk(filePath, st, threadId, titleHint, dbFallback
         tier: "tool",
         badge: "修改文件",
         tone: rec.status === "failed" ? "red" : "muted",
+        ...speed,
         sub: joinSub(resolveModelSub(rec.turnId), total ? `${total} 个文件` : rec.status || null),
         ts,
         text: fileLines || "应用文件补丁",
@@ -1014,6 +1000,7 @@ export function parseThreadLogDisk(filePath, st, threadId, titleHint, dbFallback
           tier: "tool",
           badge: "修改文件",
           tone: rec.data?.status === "failed" ? "red" : "muted",
+          ...speed,
           sub: joinSub(resolveModelSub(rec.turnId), `${files.length} 个文件`),
           ts,
           text: files.map((f) => `- \`${f}\``).join("\n"),
@@ -1064,6 +1051,7 @@ export function parseThreadLogDisk(filePath, st, threadId, titleHint, dbFallback
         tier: "tool",
         badge,
         tone: rec.exitCode && rec.exitCode !== 0 ? "red" : "muted",
+        ...speed,
         sub: joinSub(resolveModelSub(rec.turnId), exitStr, durStr),
         ts,
         text: bodyText,
@@ -1091,6 +1079,7 @@ export function parseThreadLogDisk(filePath, st, threadId, titleHint, dbFallback
         tier: "tool",
         badge,
         tone: rec.status === "failed" ? "red" : "muted",
+        ...speed,
         sub: joinSub(resolveModelSub(rec.turnId), rec.status, rec.durationMs ? `${rec.durationMs}ms` : ""),
         ts,
         text: bodyText,
@@ -1112,6 +1101,7 @@ export function parseThreadLogDisk(filePath, st, threadId, titleHint, dbFallback
           tier: "core",
           badge: "方案计划",
           tone: "indigo",
+          ...speed,
           sub: resolveModelSub(rec.turnId),
           ts,
           text: txt,
@@ -1153,6 +1143,7 @@ export function parseThreadLogDisk(filePath, st, threadId, titleHint, dbFallback
         side: "codex",
         badge: "执行出错",
         tone: "red",
+        ...speed,
         sub: resolveModelSub(rec.turnId),
         ts,
         text: errMsg,
@@ -1175,6 +1166,7 @@ export function parseThreadLogDisk(filePath, st, threadId, titleHint, dbFallback
           side: "codex",
           badge: "Codex 回复",
           tone: "indigo",
+          ...speed,
           sub: resolveModelSub(rec.turnId),
           ts,
           text: String(rec.data.lastMessage),
@@ -1196,7 +1188,7 @@ export function parseThreadLogDisk(filePath, st, threadId, titleHint, dbFallback
     contentHash,
     meta: {
       ...meta,
-      lastModelSub: lastModelSub || formatModelSub(meta.model, meta.effort),
+      lastModelSub,
       visibleCount: coreCount,
       displayCount: coreCount + narrationCount,
       processCount: narrationCount + toolCount,
@@ -1209,14 +1201,14 @@ export function parseThreadLogDisk(filePath, st, threadId, titleHint, dbFallback
   };
 }
 
-function parseActiveMessagesCached(filePath, threadId, titleHint, dbFallback) {
+function parseActiveMessagesCached(filePath, threadId, titleHint, dbFallback, models, nameDigest) {
   const st = fs.statSync(filePath);
-  const cacheKey = `${st.mtimeMs}|${st.size}|${titleHint || ""}|${dbFallback?.cwd || ""}|${dbFallback?.model || ""}`;
+  const cacheKey = `${st.mtimeMs}|${st.size}|${titleHint || ""}|${dbFallback?.cwd || ""}|${dbFallback?.model || ""}|${nameDigest}`;
   let base = parsedLogCache.get(filePath);
   if (!base || base.cacheKey !== cacheKey) {
     base = {
       cacheKey,
-      parsed: parseThreadLogDisk(filePath, st, threadId, titleHint, dbFallback),
+      parsed: parseThreadLogDisk(filePath, st, threadId, titleHint, dbFallback, models),
     };
     parsedLogCache.set(filePath, base);
     if (parsedLogCache.size > 40) {
@@ -1229,9 +1221,9 @@ function parseActiveMessagesCached(filePath, threadId, titleHint, dbFallback) {
 
 export function readLoggedThreadSelection(filePath, threadId) {
   const stat = fs.lstatSync(filePath, { throwIfNoEntry: false });
-  if (!stat?.isFile() || !stat.size) return { model: null, effort: null };
+  if (!stat?.isFile() || !stat.size) return { model: null, effort: null, serviceTier: null };
   const light = scanLogLightCached(filePath, stat, threadId);
-  return { model: light.model || null, effort: light.effort || null };
+  return { model: light.model || null, effort: light.effort || null, serviceTier: light.serviceTier ?? null };
 }
 
 export function readLoggedThreadModel(filePath, threadId) {
@@ -1277,6 +1269,8 @@ export function resetCachesForTest() {
  */
 export async function buildPanelState(data = {}, opts = {}) {
   const paths = getRuntimePaths();
+  const { models } = opts;
+  const daemonInstanceId = opts.home?.daemonInstanceId ?? null;
   const explicitNullThread = data.threadId === null;
   const requestedThread = typeof data.threadId === "string" ? data.threadId.trim() : "";
   const normalizedQuery = typeof data.query === "string" ? data.query.trim().toLowerCase() : "";
@@ -1440,9 +1434,18 @@ export async function buildPanelState(data = {}, opts = {}) {
     } else {
       effEffort = light?.effort || null;
     }
-    const lastModelSub = live
-      ? resolveLiveModelSub(live, liveModel, effEffort)
-      : (light?.lastModelSub || formatModelSub(liveModel, effEffort));
+    const tierSource = live && Object.hasOwn(live, "serviceTier") ? live : light;
+    const serviceTier = isValidServiceTierString(tierSource?.serviceTier, { allowEmpty: false }) ? tierSource.serviceTier : null;
+    const threadChoice = { model: liveModel, effort: effEffort, serviceTier,
+      serviceTierName: tierSource?.serviceTierName };
+    const running = live?.status === "running" || live?.status === "waiting_input";
+    const hasTurnConfig = live && ("activeTurnModel" in live || live.hasUnobservedActiveTurn);
+    const activeChoice = running ? {
+      model: hasTurnConfig ? live.activeTurnModel : liveModel,
+      effort: hasTurnConfig ? live.activeTurnEffort : effEffort,
+      serviceTier: live.activeTurnServiceTier, serviceTierName: live.activeTurnServiceTierName,
+    } : null;
+    const lastModelSub = selectionSub(live ? activeChoice || threadChoice : light?.lastChoice || threadChoice, models);
 
     const liveTs = live ? getStableLiveTimestamp(tid, live) : null;
     const mtimeMs = Math.max(light?.mtimeMs || 0, liveTs?.ms || 0);
@@ -1487,6 +1490,8 @@ export async function buildPanelState(data = {}, opts = {}) {
       projectName: proj.projectName,
       model: liveModel,
       effort: effEffort,
+      serviceTier: threadChoice.serviceTier,
+      serviceTierName: tierName(threadChoice, models),
       lastModelSub,
       sandbox: live?.sandbox || light?.sandbox || null,
       approvalPolicy: light?.approvalPolicy || null,
@@ -1796,7 +1801,9 @@ export async function buildPanelState(data = {}, opts = {}) {
     let parsed = null;
     if (logFile) {
       try {
-        parsed = parseActiveMessagesCached(logFile.filePath, activeId, titleMap.get(activeId) || null, dbRow);
+        const nameDigest = crypto.createHash("sha256").update(JSON.stringify((models || []).map(m =>
+          [m.id, m.serviceTiers?.map(t => [t.id, t.name])]))).digest("hex");
+        parsed = parseActiveMessagesCached(logFile.filePath, activeId, titleMap.get(activeId) || null, dbRow, models, nameDigest);
       } catch {
         parsed = null;
       }
@@ -1828,6 +1835,11 @@ export async function buildPanelState(data = {}, opts = {}) {
     );
 
     if (parsed) {
+      if (!live) {
+        mergedMeta.lastModelSub = parsed.meta.lastModelSub;
+        mergedMeta.serviceTier = parsed.meta.serviceTier;
+        mergedMeta.serviceTierName = parsed.meta.serviceTierName;
+      }
       // Keep counts in exact lockstep with full parsed result
       mergedMeta.counts = parsed.meta.counts;
       mergedMeta.visibleCount = parsed.meta.visibleCount;
@@ -1845,6 +1857,7 @@ export async function buildPanelState(data = {}, opts = {}) {
           m.badge || "",
           m.tone || "",
           m.sub || "",
+          m.serviceTier || "", m.serviceTierName || "",
           m.ts || "",
           m.text || "",
           m.detail || "",
@@ -1877,6 +1890,7 @@ export async function buildPanelState(data = {}, opts = {}) {
           currentEffort: opts.home.currentEffort ?? null,
         }
       : {}),
+    ...(Object.hasOwn(opts.home, "currentServiceTier") ? { currentServiceTier: opts.home.currentServiceTier ?? null } : {}),
     current: rootsMap.get(opts.home.currentThreadId) || null,
     recent: rootEntries.filter(({ root }) => root.threadId !== opts.home.currentThreadId).slice(0, 8).map(entry => entry.root),
     selection: opts.home.selection,
@@ -1884,7 +1898,7 @@ export async function buildPanelState(data = {}, opts = {}) {
   };
 
   // Step 6: Structured ETag covering tree identity/metadata, active message content, AND full draft text + draft itemIds
-  const treeSigRaw = JSON.stringify(
+  const treeSigRaw = JSON.stringify([daemonInstanceId || "",
     sessions.map((s) => [
       s.threadId,
       s.isSubagent ? 1 : 0,
@@ -1904,6 +1918,7 @@ export async function buildPanelState(data = {}, opts = {}) {
       s.cwd || "",
       s.model || "",
       s.effort || "",
+      s.serviceTier || "", s.serviceTierName || "",
       s.lastModelSub || "",
       s.sandbox || "",
       s.visibleCount || 0,
@@ -1911,12 +1926,13 @@ export async function buildPanelState(data = {}, opts = {}) {
       s.subagentCount || 0,
       s.activeSubagentCount || 0,
     ])
-  );
+  ]);
   const treeDigest = crypto.createHash("sha256").update(treeSigRaw).digest("hex").slice(0, 20);
   const draftSig = active?.inFlightDraft || "";
   const draftIdsSig = (active?.inFlightDraftItemIds || []).join(",");
   const etag = [
     Boolean(liveStatus) ? "1" : "0",
+    daemonInstanceId || "",
     treeDigest,
     activeId || "",
     active?.contentVersion || "",
@@ -1941,11 +1957,12 @@ export async function buildPanelState(data = {}, opts = {}) {
   ].join("|");
 
   if (data.etag && data.etag === etag) {
-    return { unchanged: true, etag, pageToken };
+    return { unchanged: true, etag, pageToken, daemonInstanceId };
   }
 
   return {
     etag,
+    daemonInstanceId,
     daemonOnline: Boolean(liveStatus),
     sessions,
     activeThreadId: activeId,

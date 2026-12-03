@@ -6,6 +6,9 @@ import { syncBuiltinESMExports } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import http from "node:http";
+import { createPanelAccess } from "../skills/codex-supervisor/scripts/panel-access.mjs";
+import { DatabaseSync } from "node:sqlite";
 import vm from "node:vm";
 import { fileURLToPath } from "node:url";
 
@@ -33,7 +36,7 @@ const {
   renderSidecarHtml,
   resetSidecarStateForTest,
 } = await import("../sidecars/codex_panel/main.mjs");
-const { resetCachesForTest } = await import("../sidecars/codex_panel/panel-state.mjs");
+const { resetCachesForTest, buildPanelState } = await import("../sidecars/codex_panel/panel-state.mjs");
 const catalogFile = path.join(stateDir, "model-catalog-cache.json");
 const discoveryFile = path.join(stateDir, "daemon.json");
 
@@ -66,13 +69,14 @@ async function waitUntil(predicate, message) {
   }
 }
 
-async function withMockBridge(run) {
+async function withMockBridge(run, extraEnv = {}) {
   const env = {
     ...process.env,
     CODEX_BRIDGE_STATE_DIR: stateDir,
     AGY_CONFIG_DIR: configDir,
     CODEX_HOME: codexHome,
     CODEX_BIN: process.execPath,
+    ...extraEnv,
   };
   let child = null;
   let done = null;
@@ -117,6 +121,9 @@ test.after(() => {
 
 test("sidecar HTML serves local assets without ext-apps or remote shim references", () => {
   const html = renderSidecarHtml();
+  assert.match(html, /id="session-config"[^]*?<select id="session-service-tier"[^]*?<\/div>/);
+  assert.match(html, /id="global-config"[^]*?<select id="service-tier-select"[^]*?<\/div>/);
+  for (const name of ["app", "controls"]) assert.ok(html.indexOf('src="/service-tier-ui.js"') >= 0 && html.indexOf('src="/service-tier-ui.js"') < html.indexOf('src="/' + name + '.js"'));
   assert.match(html, /<link rel="stylesheet" href="\/styles\.css">/);
   assert.match(html, /<script src="\/preload\.js"><\/script>/);
   assert.match(html, /<script src="\/vendor\/markdown-it\.js"><\/script>/);
@@ -172,7 +179,8 @@ test("API tool handler enforces trusted conversationId, strict args validation, 
   assert.match(renderSidecarHtml({ convToken: tokA }), /<meta name="cs-conv-token" content="/);
 });
 
-test("offline Home, history, usage and settings work with a cached catalog without starting Bridge", async () => {
+test("offline Home, history, usage and settings work with a cached catalog without starting Bridge", async t => {
+  const launches = trackCatalogBootstrap(t, { cwd: fixturesDir });
   resetSidecarStateForTest();
   resetCachesForTest();
   const logsDir = path.join(stateDir, "logs");
@@ -219,7 +227,11 @@ test("offline Home, history, usage and settings work with a cached catalog witho
   );
   const cachedCatalog = await handleSidecarTool({ name: "model_catalog", args: { ticket: conn.ticket }, conversationId: "conv-offline" });
   assert.equal(cachedCatalog.fromCache, true);
+  assert.deepEqual([cachedCatalog.configuredServiceTier, cachedCatalog.serviceTiersKnown, cachedCatalog.models[0].serviceTiersKnown],
+    ["", false, false]);
+  await new Promise(setImmediate);
   assert.equal(cachedCatalog.models[0].id, "gpt-5.4");
+  assert.equal(launches.callCount(), 0);
   assert.equal(fs.existsSync(discoveryFile), false);
 
   const usage = await handleSidecarTool({ name: "read_usage", args: { ticket: conn.ticket }, conversationId: "conv-offline" });
@@ -228,7 +240,7 @@ test("offline Home, history, usage and settings work with a cached catalog witho
 
   await assert.rejects(
     () => handleSidecarTool({ name: "save_settings", args: { ticket: conn.ticket, patch: { model: "gpt-5.4", effort: "xhigh" } }, conversationId: "conv-offline" }),
-    /不支持思考强度/
+    /不支持该思考强度/
   );
   const saved = await handleSidecarTool({ name: "save_settings", args: { ticket: conn.ticket, patch: { model: "gpt-5.4", effort: "high" } }, conversationId: "conv-offline" });
   assert.equal(saved.model, "gpt-5.4");
@@ -314,6 +326,10 @@ test("empty-cache catalog returns loading immediately and concurrent reads boots
     await waitUntil(() => fs.existsSync(catalogFile), "background bootstrap did not write the model cache");
     assert.equal(launches.callCount(), 1);
     const cached = JSON.parse(fs.readFileSync(catalogFile, "utf8"));
+    assert.equal(cached.schemaVersion, 2);
+    assert.equal(cached.serviceTiersKnown, true);
+    assert.equal(cached.catalogComplete, true);
+    assert.equal(cached.models[0].serviceTiersKnown, true);
     assert.equal(cached.models[0].id, "mock-model");
     assert.deepEqual(cached.models[0].supportedReasoningEfforts, ["low", "medium", "high"]);
     assert.equal(cached.configuredEffort, "medium");
@@ -401,6 +417,8 @@ test("sidecar seamlessly upgrades across mock Bridge start, restart (reusing sam
     // Live model_catalog updates cache with fromCache: false
     const liveCatalog = await handleSidecarTool({ name: "model_catalog", args: { ticket: conn.ticket }, conversationId: "conv-live" });
     assert.equal(liveCatalog.fromCache, false);
+    assert.equal(liveCatalog.daemonInstanceId, liveState.daemonInstanceId);
+    assert.equal(liveCatalog.bridgeSupportsServiceTier, true);
     assert.ok(liveCatalog.models.length > 0);
 
     // Restart Bridge (new port + new auth token + new ticket signing key) -> REUSE the SAME `conn.ticket`!
@@ -421,6 +439,7 @@ test("sidecar seamlessly upgrades across mock Bridge start, restart (reusing sam
       conversationId: "conv-live",
     });
     assert.equal(afterStop.daemonOnline, false);
+    assert.equal(afterStop.daemonInstanceId, null);
     assert.equal(afterStop.activeThreadId, started.threadId);
   });
 });
@@ -441,6 +460,7 @@ test("model controls show loading, enable cached choices and apply a forced refr
       constructor(text, value) { Object.assign(this, { text, value }); }
     },
   });
+  vm.runInContext(fs.readFileSync(path.join(root, "sidecars/codex_panel/service-tier-ui.js"), "utf8"), ctx);
   vm.runInContext(fs.readFileSync(path.join(root, "sidecars/codex_panel/controls.js"), "utf8"), ctx);
   let requests = 0;
   let receiveCatalog;
@@ -451,7 +471,7 @@ test("model controls show loading, enable cached choices and apply a forced refr
   controls.update({ defaults: { model: "", effort: "" }, selection: {}, recent: [] });
 
   const loading = controls.loadModels();
-  const selects = ["session-model", "session-effort", "model-select", "effort-select"].map(id => els.get(id));
+  const selects = ["session-model", "session-effort", "session-service-tier", "model-select", "effort-select", "service-tier-select"].map(id => els.get(id));
   assert.ok(selects.every(select => select.disabled && select.options[0].text === "正在加载模型列表…"));
   receiveCatalog({ models: [], fromCache: true, offline: true, loading: true });
   await loading;
@@ -467,7 +487,11 @@ test("model controls show loading, enable cached choices and apply a forced refr
   assert.equal(requests, 3);
   assert.equal(controls.needsOfflineRefresh(), false);
   assert.equal(controls.needsOnlineRefresh(), true);
-  assert.ok(selects.every(select => !select.disabled));
+  assert.ok(["session-model", "session-effort", "model-select", "effort-select"].every(id => !els.get(id).disabled));
+  for (const id of ["session-service-tier", "service-tier-select"]) {
+    assert.equal(els.get(id).disabled, true);
+    assert.match(els.get(id).options[0].text, /连接 Bridge 后加载/);
+  }
   assert.equal(els.get("session-model").options[1].value, "cached-model");
   assert.equal(els.get("effort-select").options[1].value, "medium");
 
@@ -554,7 +578,7 @@ async function bubblePanel({ reducedMotion = true } = {}) {
       return { update() {}, reset() {}, loadModels() {} };
     },
   });
-  for (const file of ["app.js", "view.js"]) {
+  for (const file of ["service-tier-ui.js", "app.js", "view.js"]) {
     vm.runInContext(fs.readFileSync(path.join(root, "sidecars/codex_panel", file), "utf8"), ctx);
   }
   function messages(...ids) {
@@ -768,6 +792,7 @@ test("view.js polls the loading catalog offline, refreshes when Bridge comes onl
   };
   const readCalls = [];
   const loadModelArgs = [];
+  const refreshedInstances = [];
   const scheduled = [];
   const renderedThreads = [];
   let phase = 0;
@@ -781,7 +806,8 @@ test("view.js polls the loading catalog offline, refreshes when Bridge comes onl
     chatRenderer: () => (state) => { if (state?.activeThreadId !== undefined) renderedThreads.push(state.activeThreadId); },
     panelControls: () => ({
       update() {},
-      loadModels(force) { loadModelArgs.push(Boolean(force)); },
+      loadModels(force, target) { loadModelArgs.push(Boolean(force)); if (target) refreshedInstances.push(target); },
+      needsOnlineRefresh(target) { return target !== refreshedInstances.at(-1); },
       needsOfflineRefresh() { return true; },
       reset() {},
       draft() {},
@@ -822,8 +848,9 @@ test("view.js polls the loading catalog offline, refreshes when Bridge comes onl
       }
       if (phase === 5) {
         // Unchanged poll after snapshot TTL carries fresh pageToken -> clicking next page uses refreshed token!
-        return { unchanged: true, etag: "e3", pageToken: "snap-p1-refreshed" };
+        return { unchanged: true, etag: "e3", daemonInstanceId: "new-instance", pageToken: "snap-p1-refreshed" };
       }
+      if (phase === 6) return { unchanged: true, etag: "e3", daemonInstanceId: "new-instance" };
       throw new Error("fatal test error");
     }
     return {};
@@ -847,6 +874,8 @@ test("view.js polls the loading catalog offline, refreshes when Bridge comes onl
 
   // An unchanged snapshot refreshes the page token, then a fatal error schedules a single reconnect.
   await scheduled.at(-1).fn();
+  await scheduled.at(-1).fn();
+  assert.deepEqual(refreshedInstances, ["new-instance"]);
   const beforeErrCount = scheduled.length;
   await scheduled.at(-1).fn();
   const afterErr = scheduled.slice(beforeErrCount);
@@ -946,4 +975,591 @@ test("sidecar transport.js respects standalone browser dark fallback, copies fil
   const linkRes = await capturedOpenLink("https://github.com/cxgit12138/codex-supervisor");
   assert.equal(linkRes.isError, false);
   assert.deepEqual(openedUrls, ["https://github.com/cxgit12138/codex-supervisor"]);
+});
+
+const sidecar = (name, args = {}) => handleSidecarTool({ conversationId: "tier-test", name, args });
+const discover = (instanceId, port) => fs.writeFileSync(discoveryFile, JSON.stringify({ instanceId, port, pid: process.pid, token: "test" }));
+const modelList = [
+  { id: "A", isDefault: true, serviceTiersKnown: true, serviceTiers: [{ id: "priority", name: "Fast", description: "Twice normal speed" }] },
+  { id: "B", serviceTiersKnown: true, serviceTiers: [] },
+  { id: "C", serviceTiersKnown: true, serviceTiers: [{ id: "priority", name: "Fast" }] },
+];
+const newCatalog = { models: modelList, schemaVersion: 2, configuredModel: "A", configuredServiceTier: "default",
+  catalogComplete: true, serviceTiersKnown: true, bridgeSupportsServiceTier: true };
+
+test("a healthy replacement can serve its catalog while the offline bootstrap is still pending", async t => {
+  resetSidecarStateForTest();
+  fs.rmSync(catalogFile, { force: true });
+  let finish;
+  const launch = t.mock.method(childProcess, "execFile", (_file, _args, _opts, callback) => { finish = callback; });
+  syncBuiltinESMExports();
+  t.mock.method(console, "warn", () => {});
+  t.after(async () => {
+    finish?.(new Error("earlier launch ended"));
+    await new Promise(setImmediate);
+    launch.mock.restore();
+    syncBuiltinESMExports();
+    fs.rmSync(discoveryFile, { force: true });
+  });
+  assert.equal((await sidecar("model_catalog")).loading, true);
+  await waitUntil(() => finish, "bootstrap did not start");
+  discover("healthy", 40001);
+  t.mock.method(globalThis, "fetch", async url => {
+    switch (new URL(url).pathname) {
+      case "/panel/grant": return Response.json({ ticket: "test" });
+      case "/panel/models": return Response.json({ ...newCatalog, daemonInstanceId: "healthy" });
+      case "/health": return Response.json({ instanceId: "healthy", capabilities: { serviceTier: true } });
+      default: assert.fail(String(url));
+    }
+  });
+  const catalog = await sidecar("model_catalog");
+  assert.deepEqual([catalog.daemonInstanceId, catalog.fromCache], ["healthy", false]);
+});
+
+test("catalog instance changes invalidate identical panels, including unchanged polling and retry cooldown", async t => {
+  resetSidecarStateForTest();
+  t.after(() => fs.rmSync(discoveryFile, { force: true }));
+  let id = "old", failures = 0, switchBeforeWrite = false;
+  const ticket = createPanelAccess(new Map(), new Map()).issue("tier-test");
+  t.mock.method(globalThis, "fetch", async url => {
+    const route = new URL(url).pathname;
+    if (route === "/panel/grant") return Response.json({ ticket });
+    if (route === "/panel/scope") return Response.json({ threadIds: [], liveStatus: { threads: [] },
+      globalReadSupported: true, catalogRevision: 0, ...(id === "old" ? {} : { daemonInstanceId: id }) });
+    if (route === "/panel/models" && id === "old") { failures++; return Response.json({}, { status: 500 }); }
+    if (route === "/panel/models") return Response.json({ ...newCatalog, daemonInstanceId: id });
+    if (route === "/health") {
+      if (switchBeforeWrite) discover("replacement", 40101);
+      return Response.json({ instanceId: id, capabilities: { serviceTier: true } });
+    }
+    assert.fail(route);
+  });
+  discover(id, 40001);
+  const a = await sidecar("read_panel", { threadId: null });
+  assert.equal(a.daemonInstanceId, "old:40001");
+  await assert.rejects(sidecar("model_catalog"));
+  await assert.rejects(sidecar("model_catalog"));
+  assert.equal(failures, 1);
+  id = "new";
+  discover(id, 40002);
+  const b = await sidecar("read_panel", { threadId: null, etag: a.etag });
+  assert.equal(b.unchanged, undefined);
+  assert.equal(b.daemonInstanceId, "new");
+  const next = await sidecar("read_panel", { threadId: null, etag: b.etag });
+  assert.deepEqual([next.unchanged, next.daemonInstanceId], [true, "new"]);
+  assert.equal((await sidecar("model_catalog")).bridgeSupportsServiceTier, true);
+  id = "transient";
+  discover(id, 40100);
+  switchBeforeWrite = true;
+  await assert.rejects(sidecar("model_catalog"), { code: "PANEL_RETRYABLE" });
+  assert.equal(JSON.parse(fs.readFileSync(catalogFile)).daemonInstanceId, "new", "discovery changed before the replacement catalog arrived");
+});
+
+test("offline global writer rechecks discovery under SQLite lock and releases it before online retry", async t => {
+  resetSidecarStateForTest();
+  t.after(() => fs.rmSync(discoveryFile, { force: true }));
+  fs.writeFileSync(catalogFile, JSON.stringify(newCatalog));
+  const settings = await sidecar("save_settings", { patch: { model: "A", effort: "", serviceTier: "fast" } });
+  const settingsDir = path.join(configDir, "codex-supervisor");
+  const stored = () => JSON.parse(fs.readFileSync(path.join(settingsDir, "settings.json")));
+  assert.equal(settings.serviceTier, "priority");
+  assert.equal(stored().serviceTier, "priority");
+  assert.equal((await sidecar("save_session", { threadId: null, patch: { model: "A", serviceTier: "fast" } })).selection.serviceTier, "priority");
+  await assert.rejects(sidecar("save_settings", { patch: { effort: "", serviceTier: "bad" } }), /速度档位/);
+  const lock = new DatabaseSync(path.join(settingsDir, "settings-writer.sqlite"));
+  lock.exec("BEGIN IMMEDIATE");
+  t.after(() => lock.close());
+  let observedBusy;
+  const busy = new Promise(resolve => { observedBusy = resolve; });
+  const exec = DatabaseSync.prototype.exec;
+  t.mock.method(DatabaseSync.prototype, "exec", function(sql) {
+    try { return exec.call(this, sql); } catch (err) {
+      if (err.errcode === 5) observedBusy();
+      throw err;
+    }
+  });
+  let posts = 0, modern = false;
+  t.mock.method(globalThis, "fetch", async url => {
+    // Acquiring the very same lock proves both grant and capability check run after release.
+    lock.exec("BEGIN IMMEDIATE");
+    lock.exec("ROLLBACK");
+    switch (new URL(url).pathname) {
+      case "/panel/grant": return Response.json({ ticket: "test-ticket" });
+      case "/health": return Response.json({ capabilities: { serviceTier: modern } });
+      case "/panel/settings": posts++; throw new Error("ambiguous timeout");
+      default: assert.fail(String(url));
+    }
+  });
+  const pending = sidecar("save_settings", { patch: { serviceTier: "default" } });
+  await busy;
+  discover("old", 40003);
+  lock.exec("ROLLBACK");
+  await assert.rejects(pending, /重启升级/);
+  await assert.rejects(sidecar("save_session", { threadId: null, patch: { serviceTier: "default" } }), /重启升级/);
+  assert.equal(posts, 0);
+  modern = true;
+  await assert.rejects(sidecar("save_settings", { patch: { serviceTier: "default" } }), /超时/);
+  assert.equal(posts, 1);
+  assert.equal(stored().serviceTier, "priority");
+});
+
+test("scope recheck distinguishes absent from null and detects replacement of an empty legacy scope", async t => {
+  resetSidecarStateForTest();
+  t.after(() => fs.rmSync(discoveryFile, { force: true }));
+  const ticket = createPanelAccess(new Map(), new Map()).issue("tier-test");
+  const legacy = stamp => fs.writeFileSync(discoveryFile, JSON.stringify({ port: 40010, pid: process.pid, startedAt: stamp, token: "test" }));
+  let reads = 0, modern = true;
+  t.mock.method(globalThis, "fetch", async url => {
+    const route = new URL(url).pathname;
+    if (route === "/panel/grant") return Response.json({ ticket });
+    assert.equal(route, "/panel/scope");
+    reads++;
+    if (!modern && reads === 1) legacy("after");
+    return Response.json({ threadIds: [], liveStatus: { threads: [] },
+      ...(modern ? { daemonInstanceId: "modern", globalReadSupported: true, catalogRevision: 1 } : {}),
+      ...(reads > 1 ? { currentServiceTier: null } : {}) });
+  });
+  discover("modern", 40010);
+  const result = await sidecar("read_panel", { threadId: null });
+  assert.equal(result.home.currentServiceTier, null);
+  assert.equal(reads, 3);
+  modern = false;
+  reads = 0;
+  legacy("before");
+  await assert.rejects(sidecar("read_panel", { threadId: null }), { code: "PANEL_RETRYABLE" });
+});
+
+test("catalog reauthorization and cache failures keep the connected instance's capabilities usable", async t => {
+  resetSidecarStateForTest();
+  t.after(() => fs.rmSync(discoveryFile, { force: true }));
+  const ticket = createPanelAccess(new Map(), new Map()).issue("tier-test");
+  const warnings = t.mock.method(console, "warn", () => {});
+  const exec = DatabaseSync.prototype.exec;
+  t.mock.method(DatabaseSync.prototype, "exec", function(sql) {
+    if (sql === "BEGIN IMMEDIATE") throw new Error("cache is read-only");
+    return exec.call(this, sql);
+  });
+  discover("A", 40010);
+  const requests = [];
+  t.mock.method(globalThis, "fetch", async url => {
+    const { pathname, port } = new URL(url);
+    if (pathname === "/panel/grant") return Response.json({ ticket });
+    if (pathname === "/health") return Response.json({ instanceId: "B", capabilities: { serviceTier: true } });
+    assert.equal(pathname, "/panel/models");
+    requests.push(port);
+    if (port === "40010") {
+      discover("B", 40011);
+      return Response.json({}, { status: 401 });
+    }
+    return Response.json({ ...newCatalog, daemonInstanceId: "B" });
+  });
+  await assert.rejects(sidecar("model_catalog"), { code: "PANEL_RETRYABLE" });
+  const catalog = await sidecar("model_catalog");
+  assert.deepEqual([catalog.daemonInstanceId, catalog.fromCache, catalog.bridgeSupportsServiceTier], ["B", false, true]);
+  assert.deepEqual(requests, ["40010", "40011"]);
+  assert.equal(warnings.mock.callCount(), 1);
+});
+
+test("two Sidecar processes serialize catalog writes and discard a delayed old instance under the disk lock", async t => {
+  let arrived, resume;
+  const delayed = new Promise(r => { arrived = r; });
+  const resumeOld = new Promise(r => { resume = r; });
+  const server = http.createServer(async (req, res) => {
+    const old = req.headers.authorization?.includes("Panel A");
+    if (req.url === "/panel/models" && old) { arrived(); await resumeOld; }
+    const body = req.url === "/health" ? { capabilities: { serviceTier: true } } :
+      req.url === "/panel/grant" ? { ticket: JSON.parse(fs.readFileSync(discoveryFile)).instanceId } :
+      { ...newCatalog, daemonInstanceId: old ? "A" : "B", configuredModel: old ? "A" : "B" };
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify(body));
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const port = server.address().port;
+  const children = [];
+  t.after(() => { resume(); server.closeAllConnections(); server.close();
+    for (const p of children) if (p.exitCode === null) p.kill();
+    fs.rmSync(discoveryFile, { force: true });
+  });
+  function writer(stale = false) {
+    const code = `
+      import { DatabaseSync } from "node:sqlite";
+      import { handleSidecarTool } from "./sidecars/codex_panel/main.mjs";
+      const exec = DatabaseSync.prototype.exec;
+      DatabaseSync.prototype.exec = function(sql) {
+        if (sql === "BEGIN IMMEDIATE") process.send("locking");
+        return exec.call(this, sql);
+      };
+      import assert from "node:assert/strict";
+      const request = handleSidecarTool({ name: "model_catalog", conversationId: "race" });
+      if (${stale}) await assert.rejects(request, { code: "PANEL_RETRYABLE" });
+      else await request;
+    `;
+    const child = spawn(process.execPath, ["--input-type=module", "-e", code], {
+      cwd: root, windowsHide: true, stdio: ["ignore", "ignore", "inherit", "ipc"],
+    });
+    children.push(child);
+    return { locking: once(child, "message"), done: once(child, "exit") };
+  }
+  discover("A", port);
+  const a = writer(true);
+  await delayed;
+  discover("B", port);
+  const b = writer();
+  assert.deepEqual(await b.done, [0, null]);
+  const lock = new DatabaseSync(path.join(stateDir, "catalog-writer.sqlite"));
+  try {
+    lock.exec("BEGIN IMMEDIATE");
+    resume();
+    assert.equal((await a.locking)[0], "locking");
+    // Even a stale discovery record cannot authorize replacing the catalog B committed during A's request.
+    discover("A", port);
+    assert.equal(JSON.parse(fs.readFileSync(catalogFile)).daemonInstanceId, "B");
+  } finally { lock.close(); }
+  assert.deepEqual(await a.done, [0, null]);
+  const cached = JSON.parse(fs.readFileSync(catalogFile));
+  assert.deepEqual([cached.daemonInstanceId, cached.configuredModel], ["B", "B"]);
+});
+
+test("catalog name changes refresh light rows and cached bubbles while live null dominates a lagging disk", async () => {
+  const id = "tier-names";
+  const file = path.join(stateDir, "logs", id + ".jsonl");
+  fs.writeFileSync(file, [
+    { kind: "thread_meta", model: "A", serviceTier: "fast" },
+    { kind: "supervisor_prompt", turnId: "T", prompt: "one" },
+    { kind: "agentMessage_full", phase: "commentary", turnId: "T", text: "reply" },
+  ].map(r => JSON.stringify(r)).join("\n"));
+  const opts = { models: modelList, home: { currentThreadId: id } };
+  const active = () => buildPanelState({ threadId: id }, opts);
+  const light = async () => (await buildPanelState({ threadId: null }, opts)).sessions.find(s => s.threadId === id);
+  assert.equal((await light()).serviceTierName, "Fast");
+  const first = await active();
+  assert.equal(first.active.messages.at(-1).tier, "narration");
+  assert.equal(first.active.messages.at(-1).serviceTier, "fast");
+  assert.equal(Object.hasOwn(first.home, "currentServiceTier"), false);
+  opts.models = [{ id: "A", serviceTiers: [{ id: "priority", name: "Updated" }] }];
+  assert.equal((await light()).serviceTierName, "Updated");
+  const renamed = await active();
+  assert.notEqual(first.etag, renamed.etag);
+  assert.match(renamed.active.messages.at(-1).sub, /Updated/);
+  opts.models[0].serviceTiers.push({ id: "fast", name: "Separate fast" });
+  assert.equal((await light()).serviceTierName, "Separate fast");
+  opts.models[0].serviceTiers.pop();
+  const thread = { threadId: id, status: "running", activeTurnId: "T", activeTurnModel: "C", activeTurnEffort: "low",
+    activeTurnServiceTier: null, model: "A" };
+  opts.liveStatusOverride = { threads: [thread] };
+  assert.equal((await active()).home.current.serviceTier, "fast");
+  thread.serviceTier = null;
+  opts.home.currentServiceTier = null;
+  const live = await active();
+  assert.deepEqual([live.home.currentServiceTier, live.home.current.serviceTier, live.active.meta.serviceTierName], [null, null, null]);
+  assert.equal(live.active.meta.lastModelSub, "C · effort:low");
+  assert.match(live.active.messages.at(-1).sub, /Updated/);
+});
+
+function speedControls(invoke, clock = Date) {
+  const html = renderSidecarHtml();
+  const elements = new Map();
+  for (const match of html.matchAll(/\bid="([^"]+)"/g)) elements.set(match[1], {
+    dataset: {}, classList: { add() {}, remove() {} }, options: [], add(o) { this.options.push(o); },
+    replaceChildren(...options) { this.options = options; },
+  });
+  const get = id => { assert.ok(elements.has(id), "missing element " + id); return elements.get(id); };
+  const ctx = vm.createContext({
+    document: { getElementById: get }, Date: clock, setTimeout: () => 1, clearTimeout() {},
+    Option: class { constructor(text, value) { Object.assign(this, { text, value }); } },
+  });
+  for (const name of ["service-tier-ui", "controls"]) {
+    vm.runInContext(fs.readFileSync(path.join(root, "sidecars/codex_panel", name + ".js"), "utf8"), ctx);
+  }
+  return { controls: ctx.panelControls(invoke, () => {}, () => {}), get };
+}
+
+test("six real Home and Settings selects preserve follow, explicit standard and thread ownership across saves", async () => {
+  const writes = [];
+  let selection = { serviceTier: "priority" }, delayed, finish;
+  const { controls, get } = speedControls(async (name, args) => {
+    if (name === "model_catalog") return newCatalog;
+    writes.push(JSON.parse(JSON.stringify(args)));
+    if (delayed) await new Promise(r => { finish = r; });
+    selection = { ...selection, ...args.patch };
+    return { selection };
+  });
+  const home = { currentThreadId: "T", currentModel: "A", currentServiceTier: "priority",
+    current: { threadId: "T", model: "A", serviceTier: "priority" }, recent: [],
+    defaults: { model: "A", serviceTier: "priority" }, selection };
+  controls.update(home);
+  await controls.loadModels();
+  const ids = ["session-model", "session-effort", "session-service-tier", "model-select", "effort-select", "service-tier-select"];
+  assert.ok(ids.every(id => get(id).onchange && !get(id).disabled));
+  const change = (id, value) => { const input = get(id); input.value = value; return input.onchange({ target: input }); };
+  const tier = get("session-service-tier");
+  assert.equal(get("service-tier-select").options[0].text, "跟随 Codex（标准）");
+  assert.equal(tier.options.find(o => o.value === "priority").title, "Twice normal speed");
+  assert.equal(tier.options[0].text, "跟随当前（Fast）");
+  await change("session-model", "B");
+  assert.deepEqual(writes.at(-1), { threadId: "T", patch: { model: "B", serviceTier: "" } });
+  assert.equal(tier.value, "");
+  assert.equal(tier.options[0].text, "跟随切换（将自动降为标准）");
+  await change("session-model", "A");
+  assert.deepEqual(writes.at(-1).patch, { model: "A" });
+  assert.equal(tier.options[0].text, "跟随当前（Fast）");
+  await change("session-service-tier", "default");
+  assert.deepEqual(writes.at(-1).patch, { serviceTier: "default" });
+  const historical = '<unlisted "tier">';
+  controls.update({ ...home, selection: { serviceTier: historical }, currentModel: null, currentServiceTier: null });
+  assert.equal(tier.value, historical);
+  assert.equal(tier.options.at(-1).text, `未知档位（${historical}） · 等待读取当前线程模型`);
+  assert.equal(tier.title, "等待读取当前线程模型");
+  assert.equal(tier.disabled, true);
+  assert.equal(get("sync-badge").textContent, "已切换同步");
+  controls.update(home);
+  delayed = true;
+  const saving = change("session-service-tier", "priority");
+  assert.ok(ids.every(id => get(id).disabled));
+  controls.update({ ...home, current: null, currentThreadId: "new", selection: {} });
+  finish();
+  await saving;
+  assert.equal(tier.value, "");
+  controls.reset();
+  controls.draft();
+  assert.ok(ids.every(id => get(id).disabled && get(id).options[0].text === "对话开始后可选"));
+});
+
+test("catalog requests coalesce by target, discard stale results and bypass another instance's cooldown", async () => {
+  const pending = [];
+  const { controls, get } = speedControls(() => new Promise((resolve, reject) => pending.push({ resolve, reject })));
+  controls.update({ defaults: {}, selection: {}, recent: [] });
+  const a = controls.loadModels(true, "old");
+  await controls.loadModels(true, "new");
+  await controls.loadModels(true, "new");
+  pending[0].resolve({ ...newCatalog, daemonInstanceId: "old", bridgeSupportsServiceTier: false });
+  await a;
+  assert.equal(pending.length, 2);
+  assert.equal(get("session-service-tier").disabled, true);
+  pending[1].reject(new Error("catalog failed"));
+  await new Promise(setImmediate);
+  await controls.loadModels(true, "new");
+  assert.equal(pending.length, 2);
+  const next = controls.loadModels(true, "next");
+  pending[2].resolve({ ...newCatalog, daemonInstanceId: "next" });
+  await next;
+  assert.equal(get("session-service-tier").disabled, false);
+  assert.equal(controls.needsOnlineRefresh("next"), false);
+  const failed = controls.loadModels(true, "failed");
+  pending[3].reject(new Error("unreachable"));
+  await failed;
+  assert.equal(get("session-service-tier").disabled, true);
+  assert.equal(controls.needsOnlineRefresh("next"), true);
+  await controls.loadModels(true, "next");
+  assert.equal(get("session-service-tier").disabled, false, "returning to the cached live instance unlocks its controls");
+  const stale = controls.loadModels(true, "stale");
+  controls.reset();
+  pending[4].resolve({ ...newCatalog, daemonInstanceId: "stale" });
+  await stale;
+  assert.equal(controls.needsOnlineRefresh("stale"), true);
+});
+
+test("legacy, cached and live catalogs explain tier availability and render aliases without rewriting preferences", async () => {
+  let catalog = { ...newCatalog, fromCache: true, serviceTiersKnown: false };
+  const home = { currentThreadId: "T", currentModel: "A", currentServiceTier: null,
+    defaults: { serviceTier: "fast" }, selection: { serviceTier: "fast" }, recent: [] };
+  const { controls, get } = speedControls(async name => { assert.equal(name, "model_catalog"); return catalog; });
+  controls.update(home);
+  const fields = [get("session-service-tier"), get("service-tier-select")];
+  await controls.loadModels();
+  for (const el of fields) {
+    assert.ok(el.disabled);
+    assert.match(el.title, /连接 Bridge 后加载/);
+  }
+  catalog = { ...newCatalog, daemonInstanceId: "old", bridgeSupportsServiceTier: false };
+  await controls.loadModels(true, "old");
+  for (const el of fields) {
+    assert.ok(el.disabled);
+    assert.match(el.options.at(-1).text, /重启 Bridge 升级/);
+    assert.match(el.title, /重启 Bridge 升级/);
+  }
+  catalog = { ...newCatalog, daemonInstanceId: "modern" };
+  await controls.loadModels(true, "modern");
+  for (const el of fields) {
+    assert.ok(!el.disabled);
+    assert.equal(el.value, "priority");
+    assert.equal(el.options.filter(o => ["priority", "fast"].includes(o.value)).length, 1);
+    assert.equal(el.title, "");
+  }
+  assert.deepEqual([home.selection.serviceTier, home.defaults.serviceTier], ["fast", "fast"]);
+  assert.equal(fields[0].options[0].text, "跟随当前（未确认）");
+  catalog = { ...newCatalog, daemonInstanceId: "collision", models: [{ ...modelList[0],
+    serviceTiers: [...modelList[0].serviceTiers, { id: "fast", name: "Separate fast" }] }] };
+  await controls.loadModels(true, "collision");
+  assert.ok(fields.every(el => el.value === "fast"));
+  controls.update({ ...home, selection: { serviceTier: "<legacy>" } });
+  assert.equal(fields[0].options.at(-1).text, "未知档位（<legacy>）");
+  assert.equal(fields[0].value, "<legacy>");
+  controls.update({ ...home, currentThreadId: null, currentModel: null, selection: { model: "B" } });
+  assert.equal(fields[0].value, "");
+  assert.equal(fields[0].options[0].text, "跟随 Codex（所选模型未声明全局档位）");
+});
+
+test("unchanged polls renew the failed instance catalog after cooldown while model and effort stay editable", async () => {
+  let now = 10000, reads = 0;
+  const writes = [];
+  const { controls, get } = speedControls(async (name, args) => {
+    if (name === "model_catalog") {
+      reads++;
+      if (reads === 2) throw new Error("new instance unavailable");
+      return { ...newCatalog, daemonInstanceId: reads === 1 ? "A" : "B" };
+    }
+    writes.push(JSON.parse(JSON.stringify(args.patch)));
+    return { selection: args.patch };
+  }, { now: () => now });
+  controls.update({ currentThreadId: "T", currentModel: "A", defaults: {}, selection: { effort: "high", serviceTier: "priority" }, recent: [] });
+  await controls.loadModels(true, "A");
+  const poll = async () => { if (controls.needsOnlineRefresh("B")) await controls.loadModels(true, "B"); };
+  await poll();
+  for (const id of ["session-model", "session-effort", "model-select", "effort-select"]) assert.ok(!get(id).disabled);
+  for (const id of ["session-service-tier", "service-tier-select"]) {
+    assert.ok(get(id).disabled);
+    assert.match(get(id).title, /自动重试/);
+  }
+  const picker = get("session-model");
+  picker.value = "B";
+  await picker.onchange({ target: picker });
+  assert.deepEqual(writes, [{ model: "B" }], "never clear another setting using the old instance's catalog");
+  now += 29999;
+  await poll();
+  assert.equal(reads, 2);
+  now++;
+  await poll();
+  assert.equal(reads, 3);
+  assert.ok(!get("session-service-tier").disabled);
+  await poll();
+  assert.equal(reads, 3);
+});
+
+test("delayed session and global saves cannot overwrite a replacement Bridge's Home for the same thread", async () => {
+  for (const id of ["session-service-tier", "service-tier-select"]) {
+    let instance = "A", finish;
+    const { controls, get } = speedControls(async name => {
+      if (name === "model_catalog") return { ...newCatalog, daemonInstanceId: instance };
+      return new Promise(r => { finish = r; });
+    });
+    const home = { currentThreadId: "T", currentModel: "A", defaults: {}, selection: {}, recent: [] };
+    controls.update(home);
+    await controls.loadModels(true, instance);
+    const input = get(id);
+    input.value = "priority";
+    const saving = input.onchange({ target: input });
+    instance = "B";
+    await controls.loadModels(true, instance);
+    controls.update({ ...home, defaults: { serviceTier: "default" }, selection: { serviceTier: "default" } });
+    finish({ serviceTier: "priority", selection: { serviceTier: "priority" } });
+    await saving;
+    assert.equal(input.value, "default");
+    assert.ok(!input.disabled);
+  }
+});
+
+test("thread chip escapes catalog labels, limits long names and hides standard or unknown speed", async () => {
+  const panel = await bubblePanel();
+  const label = 'x"><img src=x>' + "long".repeat(80);
+  for (const id of ["turbo_x", "default", null]) {
+    const data = panel.messages("reply");
+    Object.assign(data.active.meta, { serviceTier: id, serviceTierName: label });
+    await panel.poll(data);
+    const chips = panel.get("meta-chips").innerHTML;
+    if (id === "turbo_x") {
+      assert.match(chips, /class="chip chip-speed" title="线程速度档位：x&quot;&gt;&lt;img/);
+      assert.match(chips, /&lt;img/);
+      assert.ok(!chips.includes("<img"));
+    } else assert.ok(!chips.includes("chip-speed"));
+  }
+  const css = fs.readFileSync(path.join(root, "sidecars/codex_panel/styles.css"), "utf8");
+  assert.match(css, /\.chip-speed\s*\{[^}]*max-width:[^}]*text-overflow:\s*ellipsis/);
+  assert.match(css, /\.chip-speed\s*\{[^}]*color:\s*var\(--cs-primary\)/);
+});
+
+test("native Sidecar serves every referenced local stylesheet and script over HTTP", async t => {
+  const socket = http.createServer();
+  socket.listen(0, "127.0.0.1");
+  await once(socket, "listening");
+  const port = socket.address().port;
+  await new Promise(r => socket.close(r));
+  const child = spawn(process.execPath, [path.join(root, "sidecars/codex_panel/main.mjs")], {
+    windowsHide: true, stdio: ["ignore", "pipe", "inherit"],
+    env: { ...process.env, ANTIGRAVITY_SIDECAR_WEB_PORT: String(port) },
+  });
+  const exit = once(child, "exit");
+  t.after(async () => { if (child.exitCode === null) child.kill(); await exit; });
+  await Promise.race([once(child.stdout, "data"), exit.then(() => { throw Error("Sidecar exited before listening"); })]);
+  const base = "http://127.0.0.1:" + port;
+  const html = await (await fetch(base)).text();
+  const urls = [...html.matchAll(/(?:href|src)="(\/[^"]+)"/g)].map(m => m[1]);
+  assert.ok(urls.includes("/service-tier-ui.js"));
+  for (const url of urls) {
+    const res = await fetch(base + url);
+    assert.equal(res.status, 200, url);
+    if (url === "/service-tier-ui.js") assert.match(await res.text(), /globalThis\.codexServiceTier/);
+  }
+});
+
+test("a previewed downgrade does not leak into a dispatch whose CLI model supports Fast", async () => {
+  const rpcLog = path.join(temp, "preview-rpc.jsonl");
+  await withMockBridge(async cli => {
+    const owner = "tier-preview";
+    const invoke = (name, args) => handleSidecarTool({ conversationId: owner, name, args });
+    await invoke("save_settings", { patch: { model: "gpt-6.2-sol", effort: "", serviceTier: "fast" } });
+    const { threadId } = cli(owner, "start");
+    const panel = await invoke("read_panel", { threadId });
+    const { controls, get } = speedControls(invoke);
+    controls.update({ ...panel.home, recent: [] });
+    await controls.loadModels();
+    const picker = get("session-model");
+    picker.value = "mock-model";
+    await picker.onchange({ target: picker });
+    const next = await invoke("read_panel", { threadId });
+    assert.deepEqual(next.home.selection, { model: "mock-model" });
+    assert.equal(get("session-service-tier").options[0].text, "跟随切换（将自动降为标准）");
+    const sent = cli(owner, "send", threadId, "--model", "gpt-6.2-astra", "--prompt", "continue");
+    assert.equal(sent.committed, true);
+    const rpc = fs.readFileSync(rpcLog, "utf8").trim().split("\n").map(JSON.parse).filter(r => r.method === "turn/start").at(-1);
+    assert.equal(rpc.params.model, "gpt-6.2-astra");
+    assert.ok(!Object.hasOwn(rpc.params, "serviceTier"), "only the final target controls automatic downgrade");
+  }, { MOCK_PANEL_RPC_LOG: rpcLog });
+});
+
+test("per-field prompt commits override legacy aggregate flags without relabeling same-turn history", async () => {
+  const id = "tier-prompt-flags";
+  const file = path.join(stateDir, "logs", id + ".jsonl");
+  const rows = [
+    { kind: "thread_meta", model: "A", effort: "high", serviceTier: "priority" },
+    { kind: "supervisor_prompt", turnId: "T", prompt: "first" },
+    { kind: "agentMessage_full", turnId: "T", text: "original" },
+    { kind: "supervisor_prompt", turnId: "T", prompt: "append", model: "B", effort: "low",
+      serviceTier: "priority", serviceTierConfirmed: false, threadConfigApplied: false,
+      appliedThreadFields: { serviceTier: true }, turnConfigApplied: false },
+    { kind: "supervisor_prompt", prompt: "rejected", committed: false, model: "C", serviceTier: "fast" },
+    { kind: "supervisor_prompt", prompt: "unchanged", turnConfigApplied: false, threadConfigApplied: true,
+      model: "C", serviceTier: "default", appliedThreadFields: {} },
+  ];
+  fs.writeFileSync(file, rows.map(r => JSON.stringify(r)).join("\n"));
+  const opts = { models: modelList, home: { currentThreadId: id } };
+  const light = await buildPanelState({ threadId: null }, opts);
+  const cold = await buildPanelState({ threadId: id }, opts);
+  for (const meta of [light.home.current, cold.active.meta]) {
+    assert.deepEqual([meta.model, meta.effort, meta.serviceTier], ["A", "high", null]);
+  }
+  const oldTurn = cold.active.messages.find(m => m.text === "original");
+  assert.deepEqual([oldTurn.tier, oldTurn.serviceTier, oldTurn.sub], ["core", "priority", "A · effort:high · Fast"]);
+  assert.ok(cold.active.messages.some(m => m.text === "rejected"));
+  const partial = [
+    { kind: "thread_settings", scopedSettingsFormat: 2, turnId: "existing", turnEffort: "medium" },
+    { kind: "supervisor_prompt", turnId: "existing", turnConfigApplied: false, appliedThreadFields: {},
+      turnEffective: { model: "B", effort: "medium", serviceTier: null } },
+    { kind: "agentMessage_full", turnId: "existing", text: "next" },
+  ];
+  fs.appendFileSync(file, "\n" + partial.map(r => JSON.stringify(r)).join("\n"));
+  const appended = await buildPanelState({ threadId: id }, opts);
+  assert.equal(appended.active.meta.lastModelSub, "B · effort:medium");
+  assert.equal(appended.active.messages.at(-1).serviceTier, null);
 });

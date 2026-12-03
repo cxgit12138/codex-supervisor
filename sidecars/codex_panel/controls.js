@@ -6,7 +6,15 @@ function panelControls(invoke, selectThread, refresh) {
   const sessionEffort = $("session-effort");
   const modelSelect = $("model-select");
   const effortSelect = $("effort-select");
-  const modelControls = [sessionModel, sessionEffort, modelSelect, effortSelect];
+  const sessionTier = $("session-service-tier");
+  const globalTier = $("service-tier-select");
+  const bindings = new Map([
+    [sessionModel, { scope: "session", field: "model" }], [modelSelect, { scope: "global", field: "model" }],
+    [sessionEffort, { scope: "session", field: "effort" }], [effortSelect, { scope: "global", field: "effort" }],
+    [sessionTier, { scope: "session", field: "serviceTier" }], [globalTier, { scope: "global", field: "serviceTier" }],
+  ]);
+  const modelControls = [...bindings.keys()];
+  const speed = globalThis.codexServiceTier;
   const desktop = $("open-desktop");
   const card = $("current-card");
   const recent = $("recent");
@@ -14,7 +22,9 @@ function panelControls(invoke, selectThread, refresh) {
   const unboundText = unbound.textContent;
   const workspace = thread => thread.projectName || "";
   let home, catalog, loading, saving, generation = 0, recentKey, pendingForce = false;
-  let beamTimer;
+  let beamTimer, pendingTargetInstanceId, inFlightTargetInstanceId, targetInstanceId;
+  let settingsContext = 0;
+  const retryAt = new Map();
 
   function beam(box) {
     clearTimeout(beamTimer);
@@ -25,23 +35,48 @@ function panelControls(invoke, selectThread, refresh) {
     beamTimer = setTimeout(() => box.classList.remove("beam"), 550);
   }
 
-  function options(select, choices, value, follow) {
-    const key = JSON.stringify([choices, value, follow]);
+  function options(select, choices, value, follow, unknownLabel = value) {
+    const key = JSON.stringify([choices, value, follow, unknownLabel]);
     if (select.dataset.options === key && select.value === value) return;
     select.dataset.options = key;
-    select.replaceChildren(new Option(follow, ""), ...choices.map(([id, label]) => new Option(label, id)));
-    if (value && !choices.some(([id]) => id === value)) select.add(new Option(value, value));
+    const option = (label, id, description) => Object.assign(new Option(label, id), { title: description || label });
+    select.replaceChildren(option(follow, ""), ...choices.map(([id, label, description]) => option(label, id, description)));
+    if (value && !choices.some(([id]) => id === value)) select.add(option(unknownLabel, value));
     select.value = value;
   }
 
+  function definition(model) {
+    return catalog.models.find(item => model ? item.id === model : item.isDefault);
+  }
+
   function efforts(model) {
-    const definition = model ? catalog.models.find(item => item.id === model) : catalog.models.find(item => item.isDefault);
-    return definition?.supportedReasoningEfforts || [];
+    return definition(model)?.supportedReasoningEfforts || [];
+  }
+
+  function awaitingLiveCatalog() {
+    return Boolean(targetInstanceId && (catalog?.fromCache || catalog?.daemonInstanceId !== targetInstanceId));
+  }
+
+  function tierOptions(select, model, raw, follow, unavailable) {
+    const value = speed.canonical(raw, model);
+    select.title = unavailable || "";
+    select.disabled = Boolean(unavailable);
+    const choices = [["default", "标准"], ...(model?.serviceTiers || []).map(t => [t.id, t.name, t.description])];
+    const unknown = `未知档位（${value}）`;
+    if (unavailable) {
+      const selected = choices.find(([id]) => id === value)?.[1] || unknown;
+      options(select, [], value, unavailable, selected + " · " + unavailable);
+    } else {
+      options(select, choices, value, follow, unknown);
+    }
   }
 
   function draw() {
     const hasModels = Array.isArray(catalog?.models) && catalog.models.length > 0;
-    for (const select of modelControls) select.disabled = !home || !hasModels || saving;
+    for (const select of modelControls) {
+      select.disabled = !home || !hasModels || saving;
+      select.title = "";
+    }
     desktop.disabled = !home || saving;
     if (!home) return;
     const { current, currentThreadId, currentModel, currentEffort, defaults, selection } = home;
@@ -49,15 +84,15 @@ function panelControls(invoke, selectThread, refresh) {
     const boundModel = hasAuthoritativeBound ? (currentModel || "") : (current?.model || "");
     const boundEffort = hasAuthoritativeBound ? (currentEffort || "") : (current?.effort || "");
     desktop.checked = defaults.openDesktop;
-    const pending = Boolean(selection.model || selection.effort);
+    const pending = Boolean(selection.model || selection.effort || selection.serviceTier);
     $("sync-badge").textContent = pending ? "已切换同步" : currentThreadId ? "同步自 Codex" : "跟随默认";
     if (!hasModels) {
-      const message = (catalog ? catalog.loading : loading) ? "正在加载模型列表…" : "模型列表暂不可用";
+      const message = loading || catalog?.loading ? "正在加载模型列表…" : "模型列表暂不可用，将自动重试";
       for (const select of modelControls) options(select, [], "", message);
       return;
     }
     if (saving) return;
-    const models = catalog.models.map(item => [item.id, item.displayName]);
+    const models = catalog.models.map(item => [item.id, item.displayName || item.id]);
     const fallbackModel = defaults.model || catalog.configuredModel;
     const fallbackEffort = defaults.effort || catalog.configuredEffort;
     const model = selection.model || boundModel || "";
@@ -70,45 +105,103 @@ function panelControls(invoke, selectThread, refresh) {
     sessionEffort.disabled = missingBoundModel;
     options(modelSelect, models, defaults.model, "跟随 Codex");
     options(effortSelect, levels(fallbackModel), defaults.effort, "跟随 Codex");
+    const globalDef = definition(fallbackModel);
+    const sessionDef = definition(model || fallbackModel);
+    const currentTier = Object.hasOwn(home, "currentServiceTier") ? home.currentServiceTier : current?.serviceTier;
+    const codexTier = def => catalog.configuredServiceTier || def?.defaultServiceTier || "default";
+    const globalTierId = speed.canonical(defaults.serviceTier, sessionDef);
+    let followTier = follow(speed.label(globalTierId || codexTier(sessionDef), sessionDef));
+    if (currentThreadId) {
+      const confirmedName = currentTier && currentTier !== "default" && current?.serviceTier === currentTier && current.serviceTierName;
+      const currentName = confirmedName || speed.label(currentTier, definition(boundModel));
+      followTier = selection.model && selection.model !== boundModel && speed.unsupported(currentTier, sessionDef)
+        ? "跟随切换（将自动降为标准）"
+        : "跟随当前（" + currentName + "）";
+    } else if (selection.model && globalTierId && globalTierId !== "default" &&
+        !sessionDef?.serviceTiers?.some(tier => tier.id === globalTierId)) {
+      followTier = "跟随 Codex（所选模型未声明全局档位）";
+    }
+    let unavailable = "";
+    if (awaitingLiveCatalog()) {
+      unavailable = Date.now() < (retryAt.get(targetInstanceId) || 0)
+        ? "当前 Bridge 目录加载失败，稍后自动重试" : "正在加载当前 Bridge 的速度档位…";
+      for (const select of [sessionModel, sessionEffort, modelSelect, effortSelect]) {
+        select.title = "显示上次加载的目录，保存时由当前 Bridge 校验";
+      }
+    } else if (catalog.fromCache && !catalog.serviceTiersKnown) {
+      unavailable = "连接 Bridge 后加载速度档位";
+    } else if (!catalog.fromCache && catalog.bridgeSupportsServiceTier === false) {
+      unavailable = "请重启 Bridge 升级后选择速度档位";
+    }
+    tierOptions(sessionTier, sessionDef, selection.serviceTier, followTier,
+      unavailable || (missingBoundModel ? "等待读取当前线程模型" : ""));
+    tierOptions(globalTier, globalDef, defaults.serviceTier, "跟随 Codex（" + speed.label(codexTier(globalDef), globalDef) + "）", unavailable);
   }
 
-  async function loadModels(force = false) {
+  async function loadModels(force = false, target) {
+    if (target !== undefined && target !== targetInstanceId) {
+      targetInstanceId = target;
+      settingsContext++;
+      draw();
+    }
+    const wanted = targetInstanceId;
     if (loading) {
-      if (force) pendingForce = true;
+      if (force) {
+        pendingForce = true;
+        pendingTargetInstanceId = wanted;
+      }
       return;
     }
-    if (catalog && !(force && (catalog.fromCache || catalog.offline))) return;
+    if (catalog && !(force && (catalog.fromCache || catalog.offline || wanted !== catalog.daemonInstanceId))) return;
+    if (Date.now() < (retryAt.get(wanted) || 0)) return;
     const since = generation;
     loading = true;
+    inFlightTargetInstanceId = wanted;
     draw();
     try {
       const next = await invoke("model_catalog", {});
-      if (since === generation) catalog = next;
+      if (since !== generation || wanted !== targetInstanceId) return;
+      if (wanted && (next.daemonInstanceId !== wanted || next.fromCache)) {
+        if (!next.loading) retryAt.set(wanted, Date.now() + 30000);
+        return;
+      }
+      catalog = next;
+      retryAt.delete(wanted);
     } catch (err) {
-      if (since === generation) $("settings-feedback").textContent = err.message;
+      if (since === generation && wanted === targetInstanceId && err.code !== "PANEL_RETRYABLE") {
+        retryAt.set(wanted, Date.now() + 30000);
+      }
     } finally {
       if (since === generation) {
         loading = false;
+        inFlightTargetInstanceId = undefined;
         draw();
         if (pendingForce) {
+          const queued = pendingTargetInstanceId;
           pendingForce = false;
-          if (!catalog || catalog.fromCache || catalog.offline) loadModels(true);
+          pendingTargetInstanceId = undefined;
+          loadModels(true, queued);
         }
       }
     }
   }
-  function needsOnlineRefresh() {
-    return !catalog || Boolean(catalog.fromCache || catalog.offline);
+  function needsOnlineRefresh(target) {
+    if (target !== undefined && target !== targetInstanceId) return true;
+    if (loading && target !== undefined) return target !== (pendingForce ? pendingTargetInstanceId : inFlightTargetInstanceId);
+    if (Date.now() < (retryAt.get(target) || 0)) return false;
+    return !catalog || Boolean(catalog.fromCache || catalog.offline || (target && target !== catalog.daemonInstanceId));
   }
   function needsOfflineRefresh() {
-    return !catalog || Boolean(catalog.offline && !catalog.models?.length);
+    return !catalog || Boolean(catalog.offline && !catalog.models?.length) ||
+      (targetInstanceId === null && !catalog.fromCache);
   }
 
   function update(next) {
     const { current, currentThreadId } = next;
-    const boundId = currentThreadId ?? current?.threadId ?? null;
-    if (current && home?.current?.threadId === current.threadId && current.model && home.current.model !== current.model) beam(sessionBox);
-    home = next;
+    const boundId = Object.hasOwn(next, "currentThreadId") ? currentThreadId : current?.threadId ?? null;
+    if (boundId !== home?.currentThreadId) settingsContext++;
+    if (current && home?.current?.threadId === current.threadId && (home.current.model !== current.model || home.current.serviceTier !== current.serviceTier)) beam(sessionBox);
+    home = { ...next, currentThreadId: boundId };
     card.hidden = !current;
     unbound.hidden = Boolean(current);
     unbound.textContent = boundId && !current ? "当前会话记录暂不可用" : unboundText;
@@ -116,7 +209,7 @@ function panelControls(invoke, selectThread, refresh) {
     $("binding-badge").textContent = boundId ? "已绑定" : "待派单";
     $("current-dot").className = "dot dot-" + (current?.status || "idle");
     $("current-name").textContent = current?.name || "";
-    $("current-meta").textContent = current ? [workspace(current), current.model, current.effort].filter(Boolean).join(" · ") : "";
+    $("current-meta").textContent = current ? [workspace(current), current.model, current.effort, speed.confirmed(current)].filter(Boolean).join(" · ") : "";
 
     const key = JSON.stringify(next.recent.map(({ threadId, status, name, cwd }) => [threadId, status, name, cwd]));
     if (key !== recentKey) {
@@ -148,37 +241,50 @@ function panelControls(invoke, selectThread, refresh) {
     unbound.hidden = false;
     unbound.textContent = "发送第一条消息后，面板会自动连接到这个对话。";
     $("session-hint").hidden = true;
-    for (const select of [sessionModel, sessionEffort]) options(select, [], "", "对话开始后可选");
+    for (const select of modelControls) {
+      select.disabled = true;
+      options(select, [], "", "对话开始后可选");
+    }
     recent.textContent = "暂无监管会话";
   }
 
   async function save(event) {
     const input = event.target;
-    const session = input === sessionModel || input === sessionEffort;
-    const changingModel = input === sessionModel || input === modelSelect;
+    if (!home || saving || input.disabled) return;
+    const binding = bindings.get(input);
+    const session = binding?.scope === "session";
+    const changingModel = binding?.field === "model";
     const status = $(session ? "session-feedback" : "settings-feedback");
     const patch = input === desktop ? { openDesktop: input.checked } :
-      changingModel ? { model: input.value } : { effort: input.value };
-    if (changingModel) {
+      { [binding.field]: input.value };
+    if (changingModel && !awaitingLiveCatalog()) {
       const selection = session ? home.selection : home.defaults;
       const boundModel = home.currentModel !== undefined ? (home.currentModel || "") : (home.current?.model || "");
       const fallback = session ? boundModel || home.defaults.model || catalog.configuredModel : catalog.configuredModel;
+      if (speed.unsupported(selection.serviceTier, definition(input.value || fallback))) patch.serviceTier = "";
       if (selection.effort && !efforts(input.value || fallback).includes(selection.effort)) patch.effort = "";
     }
-    const threadId = home.currentThreadId ?? home.current?.threadId ?? null;
+    const threadId = home.currentThreadId ?? null;
     const since = generation;
+    const context = settingsContext;
+    const savedHome = home;
     saving = true;
     draw();
     try {
       const result = await invoke(session ? "save_session" : "save_settings", session ? { threadId, patch } : { patch });
-      if (since !== generation) return;
-      if (session && (home.current?.threadId ?? null) === threadId) home.selection = result.selection;
-      else if (!session) home.defaults = result;
+      if (since !== generation || context !== settingsContext || (home.currentThreadId ?? null) !== threadId) return;
+      if (home !== savedHome) {
+        // A newer poll already rendered Home. Let the next read reconcile this acknowledgement.
+        refresh();
+        return;
+      }
+      if (session) home.selection = result.selection;
+      else home.defaults = result;
       status.textContent = session ? "已保存，下一轮生效" : "已保存";
-      if (changingModel) beam(session ? sessionBox : globalBox);
+      if (binding) beam(session ? sessionBox : globalBox);
       refresh();
     } catch (err) {
-      if (since === generation) status.textContent = err.message;
+      if (since === generation && context === settingsContext && (home.currentThreadId ?? null) === threadId) status.textContent = err.message;
     } finally {
       if (since === generation) {
         saving = false;
@@ -188,10 +294,12 @@ function panelControls(invoke, selectThread, refresh) {
   }
 
   card.onclick = () => selectThread(home.current.threadId);
-  for (const input of [sessionModel, sessionEffort, modelSelect, effortSelect, desktop]) input.onchange = save;
+  for (const input of [...modelControls, desktop]) input.onchange = save;
   function reset() {
     generation++;
     home = catalog = recentKey = undefined;
+    targetInstanceId = pendingTargetInstanceId = inFlightTargetInstanceId = undefined;
+    retryAt.clear();
     loading = saving = pendingForce = false;
     clearTimeout(beamTimer);
     for (const box of [sessionBox, globalBox]) box.classList.remove("beam");

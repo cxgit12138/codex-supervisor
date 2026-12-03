@@ -290,6 +290,16 @@ html, body {
   outline-offset: 1px;
 }
 
+.chip.chip-speed {
+  display: inline-block;
+  max-width: 14ch;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--cs-primary);
+  background: var(--cs-sup-bg);
+  border-color: var(--cs-sup-border);
+}
 .meta-chips {
   display: flex;
   align-items: center;

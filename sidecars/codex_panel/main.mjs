@@ -11,6 +11,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { gunzipSync } from "node:zlib";
 import { buildPanelState, readLoggedThreadSelection } from "./panel-state.mjs";
 import { secureDirectory, verifyAncestorsClean } from "../../lib/fs-security.mjs";
+import { validateSelection, isValidServiceTierString } from "../../lib/service-tier.mjs";
 import { createPreferences } from "../../lib/preferences.mjs";
 import { loadThreadOwners, threadIdPattern } from "../../lib/thread-ownership.mjs";
 import { readUsage } from "../../lib/usage.mjs";
@@ -25,6 +26,10 @@ const checkUpdate = createUpdateChecker();
 const NO_STORE = { "Cache-Control": "no-store" };
 const CONVERSATION_ID_RE = /^[A-Za-z0-9_.:-]{1,128}$/;
 const CATALOG_RETRY_MS = 30_000;
+const { DatabaseSync } = await import("node:sqlite").catch(() => ({}));
+const onlineRetryAt = new Map();
+const emptyCatalog = { models: [], configuredModel: "", configuredEffort: "", configuredServiceTier: "",
+  serviceTiersKnown: false, catalogComplete: false, daemonInstanceId: null, bridgeSupportsServiceTier: false };
 let catalogBootstrap;
 let catalogRetryAt = 0;
 
@@ -162,34 +167,95 @@ function readCachedModelCatalog() {
     if (!entry || entry.isSymbolicLink() || !entry.isFile()) return null;
     const raw = JSON.parse(fs.readFileSync(file, "utf8").replace(/^\uFEFF/, ""));
     if (!raw || typeof raw !== "object" || !Array.isArray(raw.models) || raw.models.length === 0) return null;
-    return {
-      configuredModel: typeof raw.configuredModel === "string" ? raw.configuredModel : "",
-      configuredEffort: typeof raw.configuredEffort === "string" ? raw.configuredEffort : "",
-      models: raw.models,
-    };
+    return catalogFields(raw, raw.schemaVersion === 2);
   } catch {
     return null;
   }
 }
 
-function saveCachedModelCatalog(catalog) {
-  if (!catalog || typeof catalog !== "object" || !Array.isArray(catalog.models) || catalog.models.length === 0) return;
+function catalogFields(raw, modern) {
+  return {
+    schemaVersion: 2,
+    configuredModel: typeof raw.configuredModel === "string" ? raw.configuredModel : "",
+    configuredEffort: typeof raw.configuredEffort === "string" ? raw.configuredEffort : "",
+    configuredServiceTier: modern && isValidServiceTierString(raw.configuredServiceTier) ? raw.configuredServiceTier : "",
+    serviceTiersKnown: modern && raw.serviceTiersKnown === true,
+    catalogComplete: modern && raw.catalogComplete === true,
+    bridgeSupportsServiceTier: modern && raw.bridgeSupportsServiceTier === true,
+    daemonInstanceId: modern && typeof raw.daemonInstanceId === "string" ? raw.daemonInstanceId : null,
+    models: raw.models.map(m => ({ ...m, serviceTiersKnown: modern && m.serviceTiersKnown === true,
+      serviceTiers: modern && Array.isArray(m.serviceTiers) ? m.serviceTiers : [] })),
+  };
+}
+
+function endpointId(daemon) {
+  if (!daemon) return null;
+  const identity = daemon.instanceId || [daemon.pid, daemon.startedAt].filter(Boolean).join("-");
+  return `${identity}:${daemon.port}`;
+}
+
+function instanceChanged() {
+  return Object.assign(new Error("Bridge 实例已切换，请重试。"), { statusCode: 409, code: "PANEL_RETRYABLE" });
+}
+
+function checkCatalogInstance(catalog, daemon, priorDiskId) {
+  const current = readDaemonInfo();
+  if (!isDaemonAlive(current) || endpointId(current) !== endpointId(daemon)) throw instanceChanged();
+  const diskId = readCachedModelCatalog()?.daemonInstanceId;
+  if (diskId && diskId !== priorDiskId && diskId !== catalog.daemonInstanceId) throw instanceChanged();
+}
+
+function saveCachedModelCatalog(catalog, daemon, priorDiskId) {
+  if (!catalog.models.length || !DatabaseSync) return checkCatalogInstance(catalog, daemon, priorDiskId);
+  const lock = path.join(ensureRootHardened(getStateDir()), "catalog-writer.sqlite");
+  const entry = fs.lstatSync(lock, { throwIfNoEntry: false });
+  if (entry && !entry.isFile()) throw new Error("目录缓存锁不是普通文件。");
+  const db = new DatabaseSync(lock, { timeout: 5000 });
   try {
-    const file = getCatalogCachePath();
-    const entry = fs.lstatSync(file, { throwIfNoEntry: false });
-    if (entry && (entry.isSymbolicLink() || !entry.isFile())) return;
-    writeJsonAtomic(file, {
-      configuredModel: typeof catalog.configuredModel === "string" ? catalog.configuredModel : "",
-      configuredEffort: typeof catalog.configuredEffort === "string" ? catalog.configuredEffort : "",
-      models: catalog.models,
-      updatedAt: new Date().toISOString(),
-    });
-  } catch {}
+    db.exec("BEGIN IMMEDIATE");
+    checkCatalogInstance(catalog, daemon, priorDiskId);
+    writeJsonAtomic(getCatalogCachePath(), { ...catalog, updatedAt: new Date().toISOString() });
+    db.exec("COMMIT");
+  } finally {
+    db.close();
+  }
+}
+
+async function bridgeTierCapability(daemon) {
+  const response = await fetch(`http://127.0.0.1:${daemon.port}/health`, {
+    redirect: "error", signal: AbortSignal.timeout(4000),
+  });
+  if (!response.ok) throw new Error("无法读取 Bridge 能力。");
+  const health = await response.json();
+  if (daemon.instanceId && health.instanceId && health.instanceId !== daemon.instanceId) {
+    throw instanceChanged();
+  }
+  return health.capabilities?.serviceTier === true;
+}
+
+async function fetchOnlineCatalog(owner, explicitTicket, requestDaemon = readDaemonInfo()) {
+  const priorDiskId = readCachedModelCatalog()?.daemonInstanceId;
+  const live = await callLivePanel(owner, "models", {}, { allowOffline: true, timeoutMs: 8000, explicitTicket, requestDaemon });
+  if (live.offline) return null;
+  const { data, daemon } = live;
+  if (daemon.instanceId && data.daemonInstanceId && daemon.instanceId !== data.daemonInstanceId) {
+    throw instanceChanged();
+  }
+  const catalog = catalogFields({ ...data, daemonInstanceId: data.daemonInstanceId || endpointId(daemon),
+    bridgeSupportsServiceTier: await bridgeTierCapability(daemon) }, true);
+  try {
+    saveCachedModelCatalog(catalog, daemon, priorDiskId);
+  } catch (err) {
+    if (err.code === "PANEL_RETRYABLE") throw err;
+    checkCatalogInstance(catalog, daemon, priorDiskId);
+    console.warn("[codex-supervisor sidecar] could not cache live model catalog:", err.message);
+  }
+  return { ...catalog, fromCache: false };
 }
 
 function offlineModelCatalog(owner) {
   const cached = readCachedModelCatalog();
-  if (cached) return { ...cached, fromCache: true };
+  if (cached) return { ...cached, fromCache: true, ...(catalogBootstrap ? { loading: true } : {}) };
   if (owner && !catalogBootstrap && Date.now() >= catalogRetryAt) {
     // Defer even the spawn until after returning the cold catalog response.
     catalogBootstrap = new Promise(resolve => setImmediate(resolve)).then(async () => {
@@ -201,8 +267,7 @@ function offlineModelCatalog(owner) {
           else resolve();
         });
       });
-      const live = await callLivePanel(owner, "models", {}, { allowOffline: false, timeoutMs: 8000 });
-      saveCachedModelCatalog(live.data);
+      if (!await fetchOnlineCatalog(owner)) throw new Error("Bridge 未就绪。");
     }).catch(err => {
       catalogRetryAt = Date.now() + CATALOG_RETRY_MS;
       console.warn("[codex-supervisor sidecar] model catalog startup failed:", err.message);
@@ -210,19 +275,7 @@ function offlineModelCatalog(owner) {
       catalogBootstrap = undefined;
     });
   }
-  return { configuredModel: "", configuredEffort: "", models: [], offline: true, fromCache: true, loading: Boolean(owner && catalogBootstrap) };
-}
-
-function validateEffortAgainstCatalog(catalog, { model, effort }) {
-  if (!effort || !catalog || !Array.isArray(catalog.models) || catalog.models.length === 0) return;
-  const targetModel = model || catalog.configuredModel;
-  const def = targetModel
-    ? catalog.models.find(item => item.id === targetModel)
-    : catalog.models.find(item => item.isDefault);
-  if (!def || !Array.isArray(def.supportedReasoningEfforts)) return;
-  if (!def.supportedReasoningEfforts.includes(effort)) {
-    throw Object.assign(new Error(`模型 ${def.id} 不支持思考强度 ${effort}。`), { statusCode: 400 });
-  }
+  return { ...emptyCatalog, offline: true, fromCache: true, loading: Boolean(owner && catalogBootstrap) };
 }
 
 function hasNonEmptyLog(logsDir, threadId) {
@@ -269,6 +322,7 @@ function readOfflineHome(owner) {
       currentThreadId: null,
       currentModel: null,
       currentEffort: null,
+      currentServiceTier: null,
       selection: {},
       defaults,
     };
@@ -291,6 +345,7 @@ function readOfflineHome(owner) {
     currentThreadId,
     currentModel: boundSel.model,
     currentEffort: boundSel.effort,
+    currentServiceTier: boundSel.serviceTier ?? null,
     selection: preferences.selection(owner, currentThreadId),
     defaults,
   };
@@ -327,7 +382,7 @@ const ticketCache = new Map();
 let cachedInstanceKey = "";
 
 function ticketCacheKey(daemon, owner) {
-  const inst = `${daemon.instanceId || ""}:${daemon.port}`;
+  const inst = endpointId(daemon);
   if (inst !== cachedInstanceKey) {
     ticketCache.clear();
     cachedInstanceKey = inst;
@@ -383,18 +438,25 @@ async function issueLiveTicket(daemon, owner) {
   return { offline: false, ticket: res.payload.ticket };
 }
 
+async function panelPost(daemon, route, body, ticket, timeoutMs) {
+  if (body.patch?.serviceTier && !await bridgeTierCapability(daemon)) {
+    throw Object.assign(new Error("当前 Bridge 不支持速度档位，请重启升级 Bridge。"), { statusCode: 409 });
+  }
+  return rawBridgePost(daemon, `/panel/${route}`, body, `Panel ${ticket}`, timeoutMs);
+}
+
 async function callLiveWithExplicitTicket(
   ticket,
   route,
   body = {},
-  { allowOffline = false, isWrite = false, timeoutMs = 4500 } = {}
+  { allowOffline = false, isWrite = false, timeoutMs = 4500, requestDaemon = readDaemonInfo() } = {}
 ) {
-  const daemon = readDaemonInfo();
+  const daemon = requestDaemon;
   if (!daemon) {
     if (allowOffline) return { offline: true, notSent: true };
     throw Object.assign(new Error("监管 Bridge 未启动。"), { statusCode: 503, code: "ENOENT" });
   }
-  const res = await rawBridgePost(daemon, `/panel/${route}`, body, `Panel ${ticket}`, timeoutMs);
+  const res = await panelPost(daemon, route, body, ticket, timeoutMs);
   if (res.offline) {
     if (isWrite && !res.notSent) {
       throw Object.assign(new Error("Bridge 响应超时，请刷新确认设置是否已保存。"), { statusCode: 504 });
@@ -411,24 +473,24 @@ async function callLiveWithExplicitTicket(
   if (route === "scope" && !Array.isArray(res.payload?.threadIds)) {
     throw Object.assign(new Error("面板授权响应无效。"), { statusCode: 502 });
   }
-  return { offline: false, ticket, data: res.payload };
+  return { offline: false, ticket, daemon, data: res.payload };
 }
 
 async function callLivePanel(
   owner,
   route,
   body = {},
-  { allowOffline = true, isWrite = false, timeoutMs = 4500, explicitTicket } = {}
+  { allowOffline = true, isWrite = false, timeoutMs = 4500, explicitTicket, requestDaemon = readDaemonInfo() } = {}
 ) {
   // Explicit raw Bridge tickets (non-managed handles) are verified strictly and NEVER silently re-issued
   if (explicitTicket !== undefined && !isManagedHandle(explicitTicket)) {
     verifyTicketOwner(explicitTicket, owner);
-    return callLiveWithExplicitTicket(explicitTicket, route, body, { allowOffline, isWrite, timeoutMs });
+    return callLiveWithExplicitTicket(explicitTicket, route, body, { allowOffline, isWrite, timeoutMs, requestDaemon });
   }
   if (explicitTicket !== undefined && isManagedHandle(explicitTicket)) {
     verifyTicketOwner(explicitTicket, owner);
   }
-  let currentDaemon = readDaemonInfo();
+  let currentDaemon = requestDaemon;
   if (!currentDaemon) {
     if (allowOffline) return { offline: true, notSent: true };
     throw Object.assign(new Error("监管 Bridge 未启动。"), { statusCode: 503, code: "ENOENT" });
@@ -450,7 +512,7 @@ async function callLivePanel(
       }
       ticket = issued.ticket;
     }
-    const res = await rawBridgePost(currentDaemon, `/panel/${route}`, body, `Panel ${ticket}`, timeoutMs);
+    const res = await panelPost(currentDaemon, route, body, ticket, timeoutMs);
     if (res.offline) {
       ticketCache.delete(key);
       if (priorAuthErr) throw priorAuthErr;
@@ -469,6 +531,7 @@ async function callLivePanel(
       // Never downgrade a live Bridge 401/403 rejection into an offline fallback
       const freshDaemon = readDaemonInfo();
       if (!freshDaemon) throw priorAuthErr;
+      if (route === "models" && endpointId(freshDaemon) !== endpointId(requestDaemon)) throw instanceChanged();
       currentDaemon = freshDaemon;
       key = ticketCacheKey(currentDaemon, owner);
       const reissued = await issueLiveTicket(currentDaemon, owner);
@@ -485,7 +548,7 @@ async function callLivePanel(
     if (route === "scope" && !Array.isArray(res.payload?.threadIds)) {
       throw Object.assign(new Error("面板授权响应无效。"), { statusCode: 502 });
     }
-    return { offline: false, ticket, data: res.payload };
+    return { offline: false, ticket, daemon: currentDaemon, data: res.payload };
   }
   if (priorAuthErr) throw priorAuthErr;
   return { offline: true, notSent: true };
@@ -496,6 +559,8 @@ const scopeSig = sc => JSON.stringify([
   sc.currentThreadId ?? null,
   sc.currentModel ?? null,
   sc.currentEffort ?? null,
+  Object.hasOwn(sc, "currentServiceTier"), sc.currentServiceTier ?? null,
+  sc.daemonInstanceId ?? "",
   sc.selection ?? null,
   sc.defaults ?? null,
 ]);
@@ -507,6 +572,7 @@ export function resetSidecarStateForTest() {
   cachedPrefsDir = "";
   cachedPrefs = null;
   catalogRetryAt = 0;
+  onlineRetryAt.clear();
 }
 
 export async function handleSidecarTool({ name, args = {}, conversationId = "" } = {}) {
@@ -529,6 +595,9 @@ export async function handleSidecarTool({ name, args = {}, conversationId = "" }
   }
   const owner = typeof conversationId === "string" && conversationId.trim() ? conversationId.trim() : null;
   const explicitTicket = args.ticket;
+  if (args.patch && Object.hasOwn(args.patch, "serviceTier") && !isValidServiceTierString(args.patch.serviceTier)) {
+    throw Object.assign(new Error("速度档位格式无效。"), { statusCode: 400 });
+  }
 
   if (name === "connect_panel") {
     if (explicitTicket !== undefined) {
@@ -582,11 +651,11 @@ export async function handleSidecarTool({ name, args = {}, conversationId = "" }
           offset: args.offset,
           pageToken: args.pageToken,
         },
-        { home: offlineHome }
+        { home: offlineHome, models: readCachedModelCatalog()?.models }
       );
     }
 
-    let scope = live.data;
+    let scope = { ...live.data, daemonInstanceId: live.data.daemonInstanceId || endpointId(live.daemon) };
     const globalRead = scope.globalReadSupported === true && Number.isInteger(scope.catalogRevision);
     if (!globalRead) {
       const options = { rootIds: scope.threadIds, liveStatusOverride: scope.liveStatus };
@@ -604,15 +673,14 @@ export async function handleSidecarTool({ name, args = {}, conversationId = "" }
             offset: args.offset,
             pageToken: args.pageToken,
           },
-          { ...options, home: scope }
+          { ...options, home: scope, models: readCachedModelCatalog()?.models }
         );
       }
-      if (Array.isArray(scope.threadIds) && scope.threadIds.length) {
-        const recheck = await callLivePanel(owner, "scope", {}, { allowOffline: false, explicitTicket: live.ticket });
-        const latest = new Set(recheck.data.threadIds || []);
-        if (scope.threadIds.some(id => !latest.has(id))) {
-          throw Object.assign(new Error("监管会话归属已变更，请重新连接面板。"), { statusCode: 409 });
-        }
+      const recheck = await callLivePanel(owner, "scope", {}, { allowOffline: false, explicitTicket: live.ticket });
+      if (scope.daemonInstanceId !== (recheck.data.daemonInstanceId || endpointId(recheck.daemon))) throw instanceChanged();
+      const latest = new Set(recheck.data.threadIds || []);
+      if (scope.threadIds.some(id => !latest.has(id))) {
+        throw Object.assign(new Error("监管会话归属已变更，请重新连接面板。"), { statusCode: 409 });
       }
       return state;
     }
@@ -633,14 +701,16 @@ export async function handleSidecarTool({ name, args = {}, conversationId = "" }
             offset: args.offset,
             pageToken: args.pageToken,
           },
-          { ...options, home: scope }
+          { ...options, home: scope, models: readCachedModelCatalog()?.models }
         );
       }
       const recheck = await callLivePanel(owner, "scope", {}, { allowOffline: true, explicitTicket: live.ticket });
       if (recheck.offline) {
         throw Object.assign(new Error("面板状态正在更新，请稍候重试。"), { statusCode: 409, code: "PANEL_RETRYABLE" });
       }
-      const latest = recheck.data;
+      const latest = { ...recheck.data, daemonInstanceId: recheck.data.daemonInstanceId || endpointId(recheck.daemon) };
+      if (scope.daemonInstanceId !== latest.daemonInstanceId || latest.globalReadSupported !== true ||
+          !Number.isInteger(latest.catalogRevision)) throw instanceChanged();
       const changed = name === "read_usage"
         ? latest.catalogRevision !== scope.catalogRevision
         : scopeSig(latest) !== scopeSig(scope);
@@ -654,32 +724,47 @@ export async function handleSidecarTool({ name, args = {}, conversationId = "" }
 
   if (name === "model_catalog") {
     const bootstrapOwner = explicitTicket === undefined || isManagedHandle(explicitTicket) ? owner : null;
-    if (bootstrapOwner && (catalogBootstrap || !isDaemonAlive(readDaemonInfo()))) {
+    const requestDaemon = readDaemonInfo();
+    if (bootstrapOwner && !isDaemonAlive(requestDaemon)) {
       return offlineModelCatalog(bootstrapOwner);
     }
-    const live = await callLivePanel(owner, "models", {}, { allowOffline: true, timeoutMs: 8000, explicitTicket });
-    if (!live.offline) {
-      saveCachedModelCatalog(live.data);
-      return { ...live.data, fromCache: false };
+    const id = endpointId(requestDaemon);
+    if (Date.now() < (onlineRetryAt.get(id) || 0)) {
+      throw Object.assign(new Error("模型目录刷新失败，请稍后重试。"), { statusCode: 503 });
     }
-    return offlineModelCatalog(bootstrapOwner);
+    try {
+      const catalog = await fetchOnlineCatalog(owner, explicitTicket, requestDaemon);
+      if (catalog) return catalog;
+      onlineRetryAt.set(id, Date.now() + CATALOG_RETRY_MS);
+      return offlineModelCatalog(bootstrapOwner);
+    } catch (err) {
+      if (err.code !== "PANEL_RETRYABLE" && ![401, 403].includes(err.statusCode)) onlineRetryAt.set(id, Date.now() + CATALOG_RETRY_MS);
+      throw err;
+    }
   }
 
   if (name === "read_settings" || name === "save_settings") {
     const isWrite = name === "save_settings";
-    const patch = isWrite ? args.patch : undefined;
-    const live = await callLivePanel(owner, "settings", isWrite ? { patch } : {}, {
-      allowOffline: Boolean(owner),
-      isWrite,
-      explicitTicket,
-    });
-    if (!live.offline) return live.data;
-    const preferences = getPreferences();
-    if (!isWrite) return preferences.settings();
-    const cached = readCachedModelCatalog();
-    return preferences.saveSettings(patch, value => {
-      validateEffortAgainstCatalog(cached, { model: value.model, effort: value.effort });
-    });
+    const { patch } = args;
+    const cameOnline = new Error("Bridge 已上线");
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const live = await callLivePanel(owner, "settings", isWrite ? { patch } : {}, {
+        allowOffline: Boolean(owner), isWrite, explicitTicket,
+      });
+      if (!live.offline) return live.data;
+      const preferences = getPreferences();
+      if (!isWrite) return preferences.settings();
+      try {
+        return await preferences.saveSettings(patch, value => {
+          if (isDaemonAlive(readDaemonInfo())) throw cameOnline;
+          return validateSelection(readCachedModelCatalog() || emptyCatalog, value,
+            { changedKeys: Object.keys(patch), scope: "global" });
+        });
+      } catch (err) {
+        if (err !== cameOnline) throw err;
+      }
+    }
+    throw Object.assign(new Error("Bridge 状态正在切换，请重试。"), { statusCode: 409 });
   }
 
   if (name === "save_session") {
@@ -708,12 +793,9 @@ export async function handleSidecarTool({ name, args = {}, conversationId = "" }
           throw Object.assign(new Error("当前会话已切换，请刷新后重试。"), { statusCode: 403 });
         }
         const cached = readCachedModelCatalog();
-        const selection = preferences.saveSelection(owner, offlineHome.currentThreadId, args.patch, ({ model, effort }) => {
-          validateEffortAgainstCatalog(cached, {
-            model: model || offlineHome.currentModel || preferences.settings().model,
-            effort,
-          });
-        });
+        const selection = preferences.saveSelection(owner, offlineHome.currentThreadId, args.patch, value =>
+          validateSelection(cached || emptyCatalog, value, { changedKeys: Object.keys(args.patch), scope: "session",
+            boundModel: offlineHome.currentModel, defaults: offlineHome.defaults }));
         return { selection };
       });
       if (!bridgeCameOnline) return result;
@@ -838,6 +920,7 @@ export function renderSidecarHtml({ convToken = "" } = {}) {
     '<script src="/preload.js"></script>',
     '<script src="/vendor/markdown-it.js"></script>',
     '<script src="/reply.js"></script>',
+    '<script src="/service-tier-ui.js"></script>',
     '<script src="/app.js"></script>',
     '<script src="/controls.js"></script>',
     '<script src="/view.js"></script>',
@@ -879,6 +962,7 @@ async function startServer() {
   const staticRoutes = new Map([
     ["/styles.css", [path.join(__dirname, "styles.css"), "text/css; charset=utf-8"]],
     ["/reply.js", [path.join(__dirname, "reply.js"), "application/javascript; charset=utf-8"]],
+    ["/service-tier-ui.js", [path.join(__dirname, "service-tier-ui.js"), "application/javascript; charset=utf-8"]],
     ["/app.js", [path.join(__dirname, "app.js"), "application/javascript; charset=utf-8"]],
     ["/controls.js", [path.join(__dirname, "controls.js"), "application/javascript; charset=utf-8"]],
     ["/view.js", [path.join(__dirname, "view.js"), "application/javascript; charset=utf-8"]],

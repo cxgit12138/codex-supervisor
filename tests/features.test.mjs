@@ -196,6 +196,7 @@ test("home controls follow the bound model and clear previous conversation data"
   const context = vm.createContext({
     document: { getElementById, createElement: element }, Option: class {}, clearTimeout, setTimeout() {},
   });
+  vm.runInContext(fs.readFileSync(path.join(root, "sidecars/codex_panel/service-tier-ui.js"), "utf8"), context);
   vm.runInContext(fs.readFileSync(path.join(root, "sidecars/codex_panel/controls.js"), "utf8"), context);
   const models = [
     { id: "gpt-6.2-sol", supportedReasoningEfforts: ["max"] },
@@ -289,6 +290,23 @@ async function bridgeRequest(route, body, ticket) {
 function threadLog(tid) {
   return fs.readFileSync(path.join(stateDir, "logs", tid + ".jsonl"), "utf8").trim().split("\n").map(line => JSON.parse(line));
 }
+async function assertReplayedTurn(id, result) {
+  const { buildPanelState, parseThreadLogDisk } = await import("../sidecars/codex_panel/panel-state.mjs");
+  const rows = threadLog(id);
+  const file = path.join(temp, "replay-comparison.jsonl");
+  // Add a displayable event to this copy so the actual JSONL can be checked at bubble scope.
+  fs.writeFileSync(file, [...rows, { kind: "agentMessage_full", turnId: result.turnId, text: "reply" }].map(r => JSON.stringify(r)).join("\n"));
+  const parsed = parseThreadLogDisk(file, fs.statSync(file), id);
+  const bubble = parsed.messages.at(-1);
+  const { model, effort, serviceTier } = result.turnEffective;
+  assert.equal(bubble.serviceTier, serviceTier);
+  const label = serviceTier && serviceTier !== "default" ? (serviceTier === "priority" ? "Fast" : serviceTier) : null;
+  assert.equal(bubble.sub, [model, effort && "effort:" + effort, label].filter(Boolean).join(" · ") || null);
+  const cold = await buildPanelState({ threadId: id });
+  assert.deepEqual([cold.active.meta.model, cold.active.meta.effort, cold.active.meta.serviceTier],
+    [result.effective.model, result.effective.effort, result.effective.serviceTier]);
+}
+
 function settingsNotice(threadId, threadSettings, turnId) {
   return { method: "thread/settings/updated", params: { threadId, threadSettings, turnId } };
 }
@@ -428,6 +446,9 @@ test("service tier constraint failures preserve the binding and report recoverab
     const active = scope.liveStatus.threads.find(t => t.threadId === id);
     assert.deepEqual([active.activeTurnId, active.activeTurnModel, active.activeTurnServiceTier], ["keep-active", "gpt-6.2-sol", "default"]);
     const observed = threadLog(id).at(-1);
+    const { buildPanelState } = await import("../sidecars/codex_panel/panel-state.mjs");
+    const replay = await buildPanelState({ threadId: id });
+    assert.deepEqual([replay.active.meta.model, replay.active.meta.serviceTier], [responseModel, effectiveTier]);
     assert.deepEqual([observed.action, observed.serviceTier, observed.scopedSettingsFormat], ["resume_observed", effectiveTier, 2]);
     assert.equal(Object.keys(observed).some(k => k.startsWith("turn")), false);
   }
@@ -460,6 +481,7 @@ test("service tier notifications keep orthogonal thread and turn fields across r
     scriptRpc({ method: "turn/start", notifications, result: { turn: { id: turn } } });
     const response = await bridgeRequest("/send", { ownerConversationId: "a", threadId: id, prompt: turn, ...body });
     assert.equal(response.status, 200, JSON.stringify(response.data));
+    await assertReplayedTurn(id, response.data);
     return response.data;
   };
   const first = await send("T", [turnNotice(id, "T", true), settingsNotice(id, { model: b, effort: "low" })]);
@@ -496,6 +518,7 @@ test("service tier notifications keep orthogonal thread and turn fields across r
   const appended = cli("a", "send", unknown, "--prompt", "append");
   assert.equal(appended.effective.serviceTier, "priority");
   assert.equal(appended.turnEffective.serviceTier, null);
+  await assertReplayedTurn(unknown, appended);
   assert.equal(threadLog(unknown).at(-1).turnConfigApplied, false);
 }));
 
@@ -554,7 +577,13 @@ test("service tier disk fallback distinguishes legacy missing keys from explicit
   fs.appendFileSync(path.join(stateDir, "logs", id + ".jsonl"), JSON.stringify({
     kind: "thread_settings", model: "gpt-6.2-sol", serviceTier: "priority", scopedSettingsFormat: 2,
   }) + "\n");
+  const checkHome = async (ticket, expected) => {
+    const panel = await result("read_panel", { ticket, threadId: id });
+    assert.deepEqual([panel.home.currentServiceTier, panel.home.current.serviceTier, panel.active.meta.serviceTier],
+      [expected, expected, expected]);
+  };
   assert.equal((await scope(ticket)).currentServiceTier, "priority");
+  await checkHome(ticket, "priority");
   const inherited = cli("a", "send", id, "--prompt", "inherit the recorded tier");
   assert.equal(inherited.effective.serviceTier, "priority");
   assert.equal(inherited.turnEffective.serviceTier, "priority");
@@ -563,10 +592,13 @@ test("service tier disk fallback distinguishes legacy missing keys from explicit
   cli("a", "resume", id);
   let home = await scope(ticket);
   assert.equal(home.liveStatus.threads[0].serviceTier, null);
+  await checkHome(ticket, null);
   assert.equal(home.currentServiceTier, null);
   await restart();
   assert.equal(cli("", "status", id).found, false);
-  home = await scope(cli("a", "panel").ticket);
+  const coldTicket = cli("a", "panel").ticket;
+  await checkHome(coldTicket, null);
+  home = await scope(coldTicket);
   assert.deepEqual([home.currentThreadId, home.currentServiceTier], [id, null]);
   assert.equal(home.liveStatus.threads.length, 0);
 }));
@@ -657,6 +689,8 @@ test("service tier timeouts invalidate only the thread, preserve pending sends, 
     const last = rows.at(-1);
     assert.deepEqual([last.action, last.scopedSettingsFormat, last.serviceTier, last.serviceTierName], ["rpc_outcome_unknown", 2, null, null]);
     assert.equal(Object.hasOwn(last, "turnServiceTier"), false);
+    const { buildPanelState } = await import("../sidecars/codex_panel/panel-state.mjs");
+    assert.equal((await buildPanelState({ threadId: id })).active.meta.serviceTier, null);
   }
   assert.equal((await bridgeRequest("/panel/scope", {}, ticket)).data.selection.serviceTier, "default");
   assert.equal((await bridgeRequest("/panel/scope", {}, cTicket)).data.currentThreadId, startErr.data.threadId);
@@ -755,6 +789,7 @@ test("service tier pending turn survives the previous completion and only a matc
   const append = cli("a", "send", id, "--service-tier", "default", "--prompt", "future setting only");
   assert.equal(append.effective.serviceTier, null);
   assert.equal(append.turnEffective.serviceTier, "priority");
+  await assertReplayedTurn(id, append);
   assert.equal(threadLog(id).at(-1).turnConfigApplied, false);
   // The thread has already moved to B. A notification can also change just the thread while the turn is ahead.
   scriptRpc({ method: "turn/start", notifications: [
@@ -764,6 +799,7 @@ test("service tier pending turn survives the previous completion and only a matc
   ], result: { turn: { id: "two" } } });
   const split = cli("a", "send", id, "--prompt", "scope split");
   assert.deepEqual(split.turnEffective, { model: "gpt-6.2-sol", effort: "low", serviceTier: "priority" });
+  await assertReplayedTurn(id, split);
   assert.deepEqual(split.effective, { model: "gpt-6.2-sol", effort: null, serviceTier: null });
   const row = threadLog(id).filter(r => r.kind === "thread_settings").at(-1);
   assert.deepEqual([row.effort, row.serviceTier], [null, null]);
@@ -2159,6 +2195,7 @@ test("V7 R3 regressions: exclusion cap/SQLite-indirect cold start, legacy Bridge
         Option: class { constructor(text, value) { this.text = text; this.value = value; } },
         setTimeout, clearTimeout,
       });
+      vm.runInContext(fs.readFileSync(path.join(root, "sidecars/codex_panel/service-tier-ui.js"), "utf8"), ctx);
       vm.runInContext(fs.readFileSync(path.join(root, "sidecars/codex_panel/controls.js"), "utf8"), ctx);
       const ctrl = ctx.panelControls(() => Promise.resolve({
         configuredModel: "gpt-5.4", configuredEffort: "medium",

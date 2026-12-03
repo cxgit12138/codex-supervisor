@@ -488,7 +488,7 @@ function chatRenderer(selectThread, refresh, replyActions, treeActions = {}) {
       Array.from(state.userCollapsedBranches).sort().join(","),
       sessions
         .map((s) =>
-          `${s.threadId}:${s.isSubagent ? 1 : 0}:${s.parentThreadId || ""}:${s.rootParentThreadId || ""}:${s.projectKey || ""}:${s.projectName || ""}:${s.status}:${s.name || ""}:${s.shortName || ""}:${s.agentPath || ""}:${s.agentNickname || ""}:${s.model || ""}:${s.visibleCount || 0}:${s.displayCount || 0}:${s.updatedAt || ""}:${s.subagentCount || 0}:${s.activeSubagentCount || 0}`
+          `${s.threadId}:${s.isSubagent ? 1 : 0}:${s.parentThreadId || ""}:${s.rootParentThreadId || ""}:${s.projectKey || ""}:${s.projectName || ""}:${s.status}:${s.name || ""}:${s.shortName || ""}:${s.agentPath || ""}:${s.agentNickname || ""}:${s.model || ""}:${s.serviceTier || ""}:${s.serviceTierName || ""}:${s.visibleCount || 0}:${s.displayCount || 0}:${s.updatedAt || ""}:${s.subagentCount || 0}:${s.activeSubagentCount || 0}`
         )
         .join("|"),
     ].join("##");
@@ -566,6 +566,7 @@ function chatRenderer(selectThread, refresh, replyActions, treeActions = {}) {
                               : fmtRelTime(sub.updatedAt);
                           const rightTsAttr = subSt === "idle" && sub.updatedAt ? ` data-rel-ts="${esc(sub.updatedAt)}"` : "";
                           const tipParts = [sub.name || sub.shortName];
+                          if (globalThis.codexServiceTier.confirmed(sub)) tipParts.push(globalThis.codexServiceTier.confirmed(sub));
                           if (sub.model) tipParts.push(sub.model);
                           if (sub.parentThreadId && sub.parentThreadId !== root.threadId) {
                             tipParts.push(`直属父代理 ${sub.parentThreadId.slice(0, 8)}`);
@@ -602,6 +603,7 @@ function chatRenderer(selectThread, refresh, replyActions, treeActions = {}) {
 
                 const mainTipParts = [root.name || `会话 ${root.threadId.slice(0, 8)}`];
                 if (root.model) mainTipParts.push(root.model);
+                if (globalThis.codexServiceTier.confirmed(root)) mainTipParts.push(globalThis.codexServiceTier.confirmed(root));
                 mainTipParts.push(`${root.visibleCount || 0}条`);
 
                 return `
@@ -927,6 +929,8 @@ function chatRenderer(selectThread, refresh, replyActions, treeActions = {}) {
       );
     }
     if (meta.model) chipItems.push(`<span class="chip" title="模型">${esc(meta.model)}</span>`);
+    const speed = globalThis.codexServiceTier.confirmed(meta);
+    if (speed) chipItems.push(`<span class="chip chip-speed" title="线程速度档位：${esc(speed)}">${esc(speed)}</span>`);
     if (meta.sandbox) chipItems.push(`<span class="chip" title="沙箱">${esc(meta.sandbox)}</span>`);
     chips.innerHTML = chipItems.join("");
 

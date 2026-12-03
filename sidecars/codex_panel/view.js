@@ -160,10 +160,12 @@ function startPanel(call, openLink, openFile) {
       if (request !== pending) return;
       if (state.pageToken) treePageToken = state.pageToken;
       const nowDaemonOnline = state.unchanged ? wasDaemonOnline : Boolean(state.daemonOnline);
-      if (!opening && (nowDaemonOnline
-        ? !wasDaemonOnline || controls.needsOnlineRefresh?.()
-        : controls.needsOfflineRefresh?.())) {
-        controls.loadModels(true);
+      if (state.daemonInstanceId && controls.needsOnlineRefresh?.(state.daemonInstanceId)) {
+        controls.loadModels(true, state.daemonInstanceId);
+      } else if (!opening && (nowDaemonOnline
+        ? !state.daemonInstanceId && (!wasDaemonOnline || controls.needsOnlineRefresh?.())
+        : wasDaemonOnline || controls.needsOfflineRefresh?.())) {
+        controls.loadModels(true, state.daemonInstanceId);
       }
       wasDaemonOnline = nowDaemonOnline;
       if (!state.unchanged) {

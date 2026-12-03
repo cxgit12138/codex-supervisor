@@ -82,6 +82,8 @@ specifies otherwise):
    - Optional flags on `start`, `resume`, `fork`, and `send`:
      - `--cwd <dir>` (target workspace directory; defaults to the shell's
        current directory on `start` if omitted)
+     - `--service-tier <default|fast|...>` applies to a newly started turn and persists for subsequent turns on the thread. When a send appends to an already-running turn, that turn keeps its original tier. Use `default` for standard speed. Consult `models` for model-specific tiers. `start`, `resume`, `fork` and `send` accept the flag. With `steer`, it requires `--fallback-send` and applies only if a new turn starts.
+     - The Sidecar Home speed selector sets the pending choice for this conversation. Settings sets the default for new threads. A bound conversation can follow its confirmed tier or explicitly select standard speed. Thread chips and turn bubbles show confirmed acceleration only.
      - `--model <id>` and `--effort <low|medium|high|xhigh>`. Explicit flags
        override the panel's next-turn choices. A new thread can use global
        plugin defaults or the local Codex configuration. An existing thread

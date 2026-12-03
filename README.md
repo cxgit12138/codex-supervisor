@@ -97,7 +97,9 @@ git clone https://github.com/cxgit12138/codex-supervisor.git "$HOME/.gemini/conf
 
 ### 快速上手
 
-草稿侧栏会在对话建立后自动连接。即使 `bridge-daemon` 尚未启动，侧栏也能直接从本地秒开主页、最近会话、三级会话树与年度用量，并自动恢复当前对话已保存归属的绑定；守护进程启动后自动无缝切入实时流。如需在当前对话接管旧版会话的控制权与自动通知路由，运行一次 `node $CTL resume <threadId> --claim` 确认归属即可。派单前即可在主页选择模型和思考强度。
+草稿侧栏会在对话建立后自动连接。即使 `bridge-daemon` 尚未启动，侧栏也能直接从本地秒开主页、最近会话、三级会话树与年度用量，并自动恢复当前对话已保存归属的绑定；守护进程启动后自动无缝切入实时流。如需在当前对话接管旧版会话的控制权与自动通知路由，运行一次 `node $CTL resume <threadId> --claim` 确认归属即可。主页可为当前对话选择下一轮的模型、思考强度和速度档位，设置页可指定新会话的全局默认值。速度列表取自当前模型目录。选择「标准」可覆盖全局 Fast，选择「跟随当前」沿用已绑定线程的确认值。顶部标签与回合气泡仅展示服务端已确认的加速档位。
+
+`start`、`resume`、`fork` 和 `send` 支持 `--service-tier <default|fast|...>`，`default` 表示标准速度。显式选择对新启动的本轮及该线程后续轮次持续生效。若指令追加到已经运行的回合，该轮保留原档位，新设置用于后续轮次。普通 `steer` 保持活动轮配置，只有搭配 `--fallback-send` 并实际转为新轮时才应用速度参数。
 
 启用插件后，直接在 Antigravity 对话中用自然语言指挥即可：
 
@@ -194,7 +196,7 @@ codex-supervisor/
 
 ### Highlights
 
-- **Native Local Sidecar Chat Viewer & Slide-Out Session Tree (`sidecars/codex_panel`)**: 100% local `127.0.0.1` rendering (instant open with zero remote sandbox latency and offline-first startup from local logs/settings, upgrading seamlessly when the live bridge connects) with a **right-side slide-out 3-level Session Tree drawer (`Project → Main Session → Subagent`)**, paged navigation & full-index search, Markdown/Diff/JSON reply formatting with clickable `fileView` file links, yearly token usage heatmap, per-conversation model/effort controls, Antigravity light/dark theme sync, and ETag polling at **zero LLM token cost**.
+- **Native Local Sidecar Chat Viewer & Slide-Out Session Tree (`sidecars/codex_panel`)**: 100% local `127.0.0.1` rendering (instant open with zero remote sandbox latency and offline-first startup from local logs/settings, upgrading seamlessly when the live bridge connects) with a **right-side slide-out 3-level Session Tree drawer (`Project → Main Session → Subagent`)**, paged navigation & full-index search, Markdown/Diff/JSON reply formatting with clickable `fileView` file links, yearly token usage heatmap, per-conversation model, effort and service tier controls, Antigravity light/dark theme sync, and ETag polling at **zero LLM token cost**.
 - **Zero-Polling Reactive Supervision + Activity-Aware Stall Watchdog + Hook Notifications**: A local `127.0.0.1` bridge daemon (`bridge-daemon.mjs`) holds the `codex app-server --stdio` session (verified against `codex-cli 0.169.1`) and wakes background `wait` calls only on milestones, requests, completion, errors, or genuine turn silence (default 10 min stall watchdog + 30 min per-request hard ceiling, eliminating spurious wakeups on healthy long runs; graceful fallback to 600s fixed wait on older daemons). Even when Antigravity is busy without an active `wait`, bundled `hooks.json` (`PreInvocation` and conditional `Stop` on clients emitting `NO_TOOL_CALL` + `continuationActive: false`) injects fixed-template reminders between tool turns — including deduplicated `turn_watchdog` inbox alerts when an owned running turn stalls or hits the 30 min no-contact ceiling — so Antigravity can safely inspect paginated untrusted Codex payloads (≤16 KiB/page, auto-ACK on complete CLI stdout) via `codex-ctl.mjs inbox` and arm `wait` before going idle.
 - **Native Bidirectional `message_supervisor` Tool**: Codex can proactively push non-blocking progress updates (`wait_for_reply: false`) or pause to ask the supervisor for decisions (`wait_for_reply: true`).
 - **Mid-Turn Steering (`turn/steer`), Approvals & Thread Forking**: Inject corrections while Codex is still working, handle command/patch/permission approvals explicitly, and `fork` Codex Desktop threads cleanly without writer-lock conflicts.
