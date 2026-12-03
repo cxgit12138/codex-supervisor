@@ -2,6 +2,22 @@
 
 All notable changes to **Codex Supervisor** are documented in this file.
 
+## [1.5.1] - 2026-12-03
+
+- **Per-Conversation & Global Service Tier Controls (Fast / Ultra Fast / Future Speed Tiers)**:
+  - Added data-driven speed tier selectors in Sidecar **Home** (isolated per Antigravity conversation, taking effect on the next turn) and **Settings** (global default for new threads), dynamically populated from each model's `serviceTiers` catalog (with legacy `additionalSpeedTiers` fallback). Different conversations can independently enable Fast/Ultra Fast or explicitly select standard speed (`default`) to override a global Fast default.
+  - Added `--service-tier <default|fast|...>` to `codex-ctl.mjs` (`start`, `resume`, `fork`, `send`, and `steer --fallback-send`), persisting for subsequent turns on the thread. Switching to a model that does not support the current acceleration tier previews and automatically downgrades at dispatch time without overwriting user preferences.
+  - Separates requested vs. upstream-confirmed tiers across `thread/start|resume|fork`, `turn/start`, `thread/settings/updated`, RPC timeout/disconnect handling, and offline cold replay (`scopedSettingsFormat: 2`), displaying confirmed acceleration tags in header chips, session cards/tooltips, and per-turn bubbles without fabricating unconfirmed Fast status.
+  - Upgraded the offline model catalog cache to `schemaVersion: 2` with cross-process SQLite locking (`catalog-writer.sqlite`), Bridge instance-aware ETag refreshes, and safe offline-to-online preference write handoff.
+- **Compact Two-Row Sidecar Thread Header**:
+  - Merged the session switcher row into the top bar on the thread view and hid duplicate `Codex Supervisor` branding (already shown in Antigravity's native sidecar tab), condensing the thread header from three rows down to two.
+  - Turned the `主页` button into a compact icon button on the thread view (while keeping icon + text on Settings and Usage), unified header button sizing (`28×28`) with a subtle divider before navigation controls, and shortened sandbox chips (`danger-full-access` → `full-access`, `workspace-write` → `workspace`) while preserving the full sandbox value in tooltips.
+  - Kept the metadata bar single-line at narrow widths (`<= 480px`) with keyboard-scrollable chips (`#meta-chips`), fixed unclipped `返回主会话` navigation, modal drawer isolation across the merged header/footer with safe focus handoff, and crisp top borders on wide (`>= 720px`) pinned drawers in both light and dark themes.
+- **Sidecar Auto-Collapse Reliability Across Conversation & View Switches**:
+  - Fixed long chat bubbles failing to auto-collapse after switching to another Antigravity conversation or Sidecar view and returning at the same panel width. Hidden/zero-size renders now preserve collapse state and defer measurement and scrolling until visible again, while keeping manually expanded bubbles and reading scroll position intact.
+- **Upgrade Notes**:
+  - Finish active tasks and run `codex-ctl.mjs stop` so the local Bridge daemon restarts with v1.5.1 (`capabilities.serviceTier: true`), then reopen or refresh the Sidecar panel.
+
 ## [1.5.0]
 
 - **Native Local Sidecar Panel (`sidecars/codex_panel`)**. The previous MCP App loaded through Antigravity's remote `*.scf.usercontent.goog` sandbox, where the panel was reported to stay blank for over 20 seconds during startup. The native Sidecar renders on `127.0.0.1` from local logs and settings and connects to the live Bridge when available. It keeps the three-level session tree with paged navigation and full-index search, read-only subagent timelines, formatted Markdown, diff and JSON replies with native `fileView` links, and the v1.4.2 color palette.
