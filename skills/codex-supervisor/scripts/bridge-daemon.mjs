@@ -10,6 +10,8 @@ import { extractUpstreamServiceTier, fallbackDisplayName, isValidServiceTierStri
   normalizeServiceTierForModel, targetModelDef, validateSelection } from "../../../lib/service-tier.mjs";
 import { createPanelAccess } from "./panel-access.mjs";
 import { createPreferences, openDesktop } from "../../../lib/preferences.mjs";
+import { createCodexStore, prepareCodexStoreLaunch } from "../../../lib/codex-store.mjs";
+import { createSessionManagement } from "../../../lib/session-management.mjs";
 import { loadThreadOwners, threadIdPattern, threadOwnerFile } from "../../../lib/thread-ownership.mjs";
 import {
   runWindowsAclScript,
@@ -347,7 +349,18 @@ else {
 for (const name of ["bindings", "session-settings", "thread-owners"]) {
   fs.mkdirSync(path.join(STATE_DIR, name), { recursive: true, mode: 0o700 });
 }
-const preferences = createPreferences(STATE_DIR, secureDirectory, writeJsonAtomic, logDaemon);
+let sessionManagement;
+let managedCodexStore;
+try {
+  // STATE_DIR was secured after acquiring daemon.lock. Reuse its private ACL.
+  sessionManagement = createSessionManagement(STATE_DIR, { secureDirectory: dir => dir, writeAtomic: writeJsonAtomic });
+  sessionManagement.replayProjections();
+} catch (error) {
+  logDaemon(`Session management startup: ${error.message}`);
+}
+const preferences = createPreferences(STATE_DIR, secureDirectory, writeJsonAtomic, logDaemon, {
+  management: sessionManagement, storeStatus: () => managedCodexStore?.verifiedStatus(), requireManagementForBinding: true,
+});
 
 function initInstanceHooksDir() {
   fs.mkdirSync(HOOKS_DIR, { recursive: true, mode: 0o700 });
@@ -4896,6 +4909,7 @@ function failAllPendingAndWaiters(reason, { connGen = codexConnGen } = {}) {
   if (activeCodexConn && activeCodexConn.connGen === connGen) {
     if (activeCodexConn.terminal) return;
     activeCodexConn.terminal = true;
+    managedCodexStore?.invalidate("APP_SERVER_DISCONNECTED");
     try {
       activeCodexConn.rl?.close();
     } catch {}
@@ -4964,16 +4978,50 @@ function failAllPendingAndWaiters(reason, { connGen = codexConnGen } = {}) {
 }
 
 async function startCodexProcess() {
+  const launch = prepareCodexStoreLaunch();
+  const { appServerConnId } = launch;
+  try {
+    if (!sessionManagement) throw new Error("Session management storage is unavailable");
+    sessionManagement.reserveConnectionLaunch(appServerConnId);
+  } catch (error) {
+    logDaemon(`Session management startup reservation: ${error.message}`);
+    await cleanupAndExit(1);
+    return;
+  }
+
   const myConnGen = ++codexConnGen;
   const connState = { connGen: myConnGen, terminal: false, rl: null };
+  const store = createCodexStore(launch, sessionManagement);
+  managedCodexStore = store;
   activeCodexConn = connState;
   logDaemon(`Starting codex app-server: ${codexBin}`);
-  codexProc = spawn(codexBin, ["app-server", "--stdio"], {
-    stdio: ["pipe", "pipe", "pipe"],
-    windowsHide: true,
+  function cancelLaunch() {
+    try { sessionManagement.cancelConnectionLaunch(appServerConnId); }
+    catch (error) { logDaemon(`Session management startup reservation remains blocked: ${error.message}`); }
+  }
+  try {
+    codexProc = spawn(codexBin, ["app-server", "--stdio"], {
+      stdio: ["pipe", "pipe", "pipe"],
+      windowsHide: true,
+      env: launch.env,
+    });
+  } catch (error) {
+    cancelLaunch();
+    logDaemon(`codex app-server spawn error: ${error.message}`);
+    await cleanupAndExit(1);
+    return;
+  }
+  let registered = false;
+  codexProc.once("exit", () => {
+    store.invalidate("APP_SERVER_EXITED");
+    if (registered) {
+      try { sessionManagement.markConnectionExited(appServerConnId); }
+      catch (error) { logDaemon(`Session management exit evidence: ${error.message}`); }
+    } else cancelLaunch();
   });
 
   codexProc.on("error", (err) => {
+    if (!codexProc.pid) cancelLaunch();
     logDaemon(`codex app-server spawn error: ${err.message}`);
     failAllPendingAndWaiters(`codex app-server spawn error: ${err.message}`, { connGen: myConnGen });
     if (!shuttingDown) {
@@ -5034,13 +5082,82 @@ async function startCodexProcess() {
     }
   });
 
+  let registrationError;
+  for (let attempt = 0; attempt < 2 && codexProc.pid && !connState.terminal; attempt += 1) {
+    try {
+      sessionManagement.registerConnection({ appServerConnId, appServerPid: codexProc.pid, appServerExecPathDiag: codexBin });
+      registered = true;
+      break;
+    } catch (error) {
+      registrationError = error;
+      if (error.code !== "SESSION_SQLITE_BUSY") break;
+      await new Promise(resolve => setTimeout(resolve, 30));
+    }
+  }
+  if (!registered) {
+    store.invalidate("PROCESS_UNVERIFIED");
+    logDaemon(`Session management upstream registration: ${registrationError?.message || "no process identity"}`);
+    const closed = new Promise(resolve => {
+      codexProc.once("close", resolve);
+      setTimeout(resolve, 1000).unref();
+    });
+    killCodexTree();
+    await closed;
+    await cleanupAndExit(1);
+    return;
+  }
   codexInitInfo = await rpcCall("initialize", {
     clientInfo: { name: "agy-codex-supervisor", version: "1.2.0" },
     capabilities: { experimentalApi: true },
   });
   await sendJsonRpcAsync({ jsonrpc: "2.0", method: "initialized", params: {} });
+  if (registered && typeof codexInitInfo?.codexHome === "string" && store.canCheckConfig()) {
+    await monitorCodexStore(store, launch, codexInitInfo, connState, codexProc);
+  }
   codexReady = true;
   logDaemon(`codex app-server initialized: ${JSON.stringify(codexInitInfo)}`);
+}
+
+async function monitorCodexStore(store, launch, initialize, connState, child) {
+  let checking = false;
+  let lastReason = null;
+  let checkedAt = 0;
+  async function check() {
+    if (checking || !store.flushRevocation() || connState.terminal || !store.canCheckConfig()) return;
+    checking = true;
+    checkedAt = Date.now();
+    try {
+      const existing = store.getStatus();
+      const config = await rpcCall("config/read", { includeLayers: !existing.storeVerified, cwd: launch.cwd }, 2500);
+      let status = existing.storeVerified ? store.crossCheckConfig(config) : store.verifyStartup(initialize, config);
+      if (!existing.storeVerified && status.reason === "STORE_RECONCILE_REQUIRED" && status.storeInstanceId &&
+          sessionManagement.recoverReplacedStore(status)) status = store.verifyStartup(initialize, config);
+      if (status.reason && status.reason !== lastReason) logDaemon(`Session management Store: ${status.reason}`);
+      lastReason = status.reason;
+    } catch (error) {
+      if (store.getStatus().storeVerified) store.invalidate("CONFIG_STORE_UNVERIFIED");
+      if (error.message !== lastReason) logDaemon(`Session management Store check: ${error.message}`);
+      lastReason = error.message;
+    } finally { checking = false; }
+  }
+  await check();
+  if ((store.flushRevocation() && !store.canCheckConfig()) || connState.terminal) return;
+  const timer = setInterval(() => {
+    if (!store.getStatus().storeVerified || Date.now() - checkedAt >= 15_000) void check();
+  }, 1000);
+  timer.unref();
+  const configDirs = new Set([...launch.configFiles.keys()].map(file => path.dirname(file)));
+  const watchers = [];
+  for (const dir of configDirs) {
+    try {
+      const watcher = fs.watch(dir, { persistent: false }, (_event, name) => {
+        if (!name || ["config.toml", "requirements.toml"].includes(name.toLowerCase())) void check();
+      });
+      watcher.on("error", () => watcher.close());
+      watchers.push(watcher);
+    } catch {}
+  }
+  child.once("close", () => { clearInterval(timer); for (const watcher of watchers) watcher.close(); });
 }
 
 // ---------- HTTP API ----------
@@ -7677,25 +7794,31 @@ function writeJsonAtomic(filePath, obj) {
   }
 }
 
-function unlinkOwnedStateFile(filePath) {
-  try {
-    if (fs.existsSync(filePath)) {
+async function unlinkOwnedStateFile(filePath) {
+  const deadline = performance.now() + 250;
+  while (true) {
+    try {
       const st = JSON.parse(fs.readFileSync(filePath, "utf8"));
-      if (st.instanceId === INSTANCE_ID || (!st.instanceId && st.pid === process.pid)) {
-        fs.unlinkSync(filePath);
+      if (st.instanceId === INSTANCE_ID || (!st.instanceId && st.pid === process.pid)) fs.unlinkSync(filePath);
+      return;
+    } catch (error) {
+      if (error.code === "ENOENT") return;
+      if (process.platform !== "win32" || !["EPERM", "EBUSY", "EACCES"].includes(error.code) || performance.now() >= deadline) {
+        logDaemon(`Could not remove ${path.basename(filePath)} during shutdown: ${error.message}`);
+        return;
       }
+      await new Promise(resolve => setTimeout(resolve, 20));
     }
-  } catch {}
+  }
 }
 
-function cleanupAndExit(code = 0) {
+async function cleanupAndExit(code = 0) {
   if (shuttingDown) return;
   shuttingDown = true;
   for (const st of threads.values()) {
     cancelWatchdogTimers(st, "cancelled", { reschedule: false });
   }
-  unlinkOwnedStateFile(STATE_FILE);
-  unlinkOwnedStateFile(HOOK_STATE_FILE);
+  await Promise.all([unlinkOwnedStateFile(STATE_FILE), unlinkOwnedStateFile(HOOK_STATE_FILE)]);
   try {
     fs.rmSync(INSTANCE_HOOKS_DIR, { recursive: true, force: true });
   } catch {}
@@ -7704,21 +7827,12 @@ function cleanupAndExit(code = 0) {
   } catch {}
   // Terminate child process BEFORE releasing startup lock
   killCodexTree();
+  if (ownsLock) await unlinkOwnedStateFile(LOCK_FILE);
   if (winMutexServer) {
     try {
       winMutexServer.close();
     } catch {}
     winMutexServer = null;
-  }
-  if (ownsLock) {
-    try {
-      if (fs.existsSync(LOCK_FILE)) {
-        const info = JSON.parse(fs.readFileSync(LOCK_FILE, "utf8"));
-        if (info.instanceId === INSTANCE_ID || (!info.instanceId && info.pid === process.pid)) {
-          fs.unlinkSync(LOCK_FILE);
-        }
-      }
-    } catch {}
   }
   process.exit(code);
 }

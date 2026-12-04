@@ -2154,6 +2154,15 @@ test("real Chromium DOM & computed styles for 2-row header, drawer isolation, an
 
     await send("Input.dispatchKeyEvent", { type: "keyDown", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
     await send("Input.dispatchKeyEvent", { type: "keyUp", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+    // Chromium queues the native close event after Escape. Wait for its focus handler before inspecting it.
+    await evalJs(`new Promise((resolve, reject) => {
+      const deadline = Date.now() + 2000;
+      (function check() {
+        if (!document.getElementById("update-dialog").open && document.activeElement === document.getElementById("check-update")) return resolve(true);
+        if (Date.now() >= deadline) return reject(new Error("update dialog did not restore focus"));
+        setTimeout(check, 20);
+      })();
+    })`);
 
     const updateUx = await evalJs(`(async () => {
       const checkBtn = document.getElementById("check-update");
