@@ -69,14 +69,14 @@ agy plugin install https://github.com/cxgit12138/codex-supervisor
 **Windows（PowerShell）：**
 
 ```powershell
-# 安装最新主分支（如需锁定稳定 Release 版本，追加 --branch v1.5.0）
+# 安装最新主分支（如需锁定稳定 Release 版本，追加 --branch v1.5.1）
 git clone https://github.com/cxgit12138/codex-supervisor.git "$env:USERPROFILE\.gemini\config\plugins\codex-supervisor"
 ```
 
 **macOS / Linux：**
 
 ```bash
-# 安装最新主分支（如需锁定稳定 Release 版本，追加 --branch v1.5.0）
+# 安装最新主分支（如需锁定稳定 Release 版本，追加 --branch v1.5.1）
 git clone https://github.com/cxgit12138/codex-supervisor.git "$HOME/.gemini/config/plugins/codex-supervisor"
 ```
 
@@ -85,9 +85,9 @@ git clone https://github.com/cxgit12138/codex-supervisor.git "$HOME/.gemini/conf
 #### 升级插件
 
 - 面板的更新提示提供发布说明、下载与升级指引，也可忽略该版本。
-- **通过 `git clone` 安装**：在插件目录执行 `git pull`（或 `git fetch --tags && git checkout v1.5.0`）；
-- **通过 CLI 安装**：重新运行安装命令或拉取最新 Release；
-- 升级完成后，若已有旧版桥接进程在运行，待当前任务结束执行一次 `codex-ctl.mjs stop`，然后**重启一次 Antigravity 客户端**（使新版 MCP 面板与 `hooks.json` 生效）。
+- **通过 `git clone` 安装**：可在插件目录直接原地执行 `git pull`（或 `git fetch --tags && git checkout v1.5.1`）；
+- **通过 CLI 或 ZIP 升级**：重新运行 `agy plugin install https://github.com/cxgit12138/codex-supervisor` 或解压最新 Release ZIP。**Windows 用户请先退出 Antigravity（或在 Plugins 页面先禁用本插件）再执行**，避免常驻 Sidecar 进程占用插件目录句柄导致 `Access is denied`；
+- 升级完成后，若已有旧版桥接进程在运行，待当前任务结束执行一次 `codex-ctl.mjs stop`，然后**重启一次 Antigravity 客户端**（使新版 Sidecar 面板与 `hooks.json` 生效）。
 
 安装完成后：
 1. 在 Antigravity 的 **Plugins / Customizations** 页面确认 **Codex Supervisor** 已启用（首次安装或升级后建议重启一次客户端）；
@@ -174,7 +174,7 @@ codex-supervisor/
    - 通过 `resume` / `fork` 接管的桌面端旧会话仍完整支持派单追问、中途 `steer` 插队、`interrupt` 喊停、审批与提问接管以及侧边栏实时展示。
 
 4. **安装或更新插件后侧边栏空白 / 入口未出现 / Hook 未生效**
-   - MCP 服务、前端缓存与根目录 `hooks.json` 均在客户端启动时初始化（部分 Antigravity 版本热重载插件时不会重新注册 Hook 或重启 MCP 服务）；首次安装或升级后，请**重启一次 Antigravity 客户端**。
+   - Sidecar 面板、前端缓存与根目录 `hooks.json` 均在客户端启动时初始化（部分 Antigravity 版本热重载插件时不会重新注册 Hook 或重启 Sidecar 进程）；首次安装或升级后，请**重启一次 Antigravity 客户端**。
    - 若升级前已有旧版 `bridge-daemon.mjs` 在运行，旧实例仍兼容现有 `wait` 流程；待当前任务结束后执行 `codex-ctl.mjs stop` 即可平滑切换到支持 Hook 与 `inbox` 的新版守护进程。
 
 5. **常驻桥接进程与写锁释放**
@@ -214,7 +214,7 @@ codex-supervisor/
 agy plugin install https://github.com/cxgit12138/codex-supervisor
 ```
 
-Or clone manually into Antigravity's global plugins directory (append `--branch v1.5.0` to pin a stable release, or download the plugin ZIP and checksum from [GitHub Releases](https://github.com/cxgit12138/codex-supervisor/releases)):
+Or clone manually into Antigravity's global plugins directory (append `--branch v1.5.1` to pin a stable release, or download the plugin ZIP and checksum from [GitHub Releases](https://github.com/cxgit12138/codex-supervisor/releases)):
 
 ```powershell
 # Windows (PowerShell)
@@ -226,7 +226,7 @@ git clone https://github.com/cxgit12138/codex-supervisor.git "$env:USERPROFILE\.
 git clone https://github.com/cxgit12138/codex-supervisor.git "$HOME/.gemini/config/plugins/codex-supervisor"
 ```
 
-To upgrade, run `git pull` (or check out the latest release tag), stop any older running bridge daemon via `codex-ctl.mjs stop` after active tasks finish, and restart **Antigravity** once so `hooks.json` and the Sidecar panel reload cleanly.
+To upgrade, either run `git pull` (or check out the latest release tag) in-place for `git clone` installs, or re-run `agy plugin install https://github.com/cxgit12138/codex-supervisor` / extract the latest Release ZIP (**on Windows, exit Antigravity or disable the plugin first** so the running Sidecar process releases its directory handle and avoids `Access is denied`). Stop any older running bridge daemon via `codex-ctl.mjs stop` after active tasks finish, and restart **Antigravity** once so `hooks.json` and the Sidecar panel reload cleanly.
 
 Open **`+` → Codex Supervisor** in the conversation's side pane to view its supervised thread or configure its first dispatch. See [CHANGELOG.md](CHANGELOG.md) for release history, and run `node tests/verify-hooks-e2e.mjs` / `node tests/verify-watchdog.mjs` / `node tests/verify-session-tree.mjs` to execute all portable E2E suites.
 
