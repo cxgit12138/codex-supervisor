@@ -1633,19 +1633,54 @@ button.md-link-action { max-width: 100%; vertical-align: baseline; }
   right: 12px;
   bottom: 34px;
   max-width: min(380px, calc(100% - 24px));
-  padding: 7px 12px;
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 8px 10px 8px 12px;
   border: 1px solid var(--cs-border);
   border-radius: 8px;
   font-size: 12px;
+  line-height: 1.45;
   color: var(--cs-fg);
   background: var(--cs-surface);
   box-shadow: 0 6px 20px rgba(0, 0, 0, 0.14);
   overflow-wrap: anywhere;
+  transition: opacity 0.15s ease;
+}
+.panel-toast.is-empty {
+  opacity: 0;
+  pointer-events: none;
 }
 .panel-toast[data-tone="syncing"] {
   border-color: color-mix(in srgb, var(--cs-primary) 42%, var(--cs-border));
 }
-.panel-toast:empty { opacity: 0; pointer-events: none; }
+.panel-toast[data-tone="error"] {
+  border-color: color-mix(in srgb, var(--tone-red) 40%, var(--cs-border));
+}
+#panel-toast-text { flex: 1 1 auto; min-width: 0; }
+.panel-toast-close {
+  flex: 0 0 auto;
+  width: 20px;
+  height: 20px;
+  margin: -1px -2px 0 0;
+  padding: 0;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--cs-fg-muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+.panel-toast-close:hover {
+  background: var(--cs-muted);
+  color: var(--cs-fg);
+}
+.panel-toast-close:focus-visible {
+  outline: 2px solid var(--cs-primary);
+  outline-offset: 1px;
+}
 #thread { display: flex; flex-direction: column; flex: 1; min-height: 0; position: relative; }
 #chat-scroll { min-height: 0; }
 #panel-notice { margin: auto; }

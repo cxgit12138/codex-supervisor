@@ -599,6 +599,7 @@ function checkManagementCapability(health) {
 async function startManagementBridge(stateDir, flight) {
   const signal = AbortSignal.any([flight.controller.signal, AbortSignal.timeout(15_000)]);
   let spawnFailed = false;
+  let childFailedExit = false;
   let reachable = await probeManagementBridge(signal);
   if (!signal.aborted && !reachable) {
     try {
@@ -612,6 +613,11 @@ async function startManagementBridge(stateDir, flight) {
       });
       flight.spawned = true;
       child.once("error", () => { spawnFailed = true; });
+      // A lock-race loser exits cleanly with code 0 ("alreadyRunning": true) while the winning daemon
+      // is still initializing Codex; only non-zero or signal-terminated exits indicate startup failure.
+      child.once("exit", (code, exitSignal) => {
+        if (code !== 0 || exitSignal !== null) childFailedExit = true;
+      });
       child.unref();
     } catch {
       throw bridgeStartupError(503, "BRIDGE_START_FAILED", "无法启动本地 Bridge，请检查 Codex 和 Bridge 的配置后重试。");
@@ -623,6 +629,15 @@ async function startManagementBridge(stateDir, flight) {
       if (reachable.health.ok === true) return reachable.daemon;
     }
     if (spawnFailed) throw bridgeStartupError(503, "BRIDGE_START_FAILED", "无法启动本地 Bridge，请检查 Codex 和 Bridge 的配置后重试。");
+    if (childFailedExit) {
+      const finalProbe = signal.aborted ? null : await probeManagementBridge(signal);
+      if (signal.aborted) break;
+      if (finalProbe) {
+        checkManagementCapability(finalProbe.health);
+        if (finalProbe.health.ok === true) return finalProbe.daemon;
+      }
+      throw bridgeStartupError(503, "BRIDGE_START_FAILED", "本地 Bridge 启动失败，请确认 Codex 可以运行后重试。");
+    }
     await delay(150, undefined, { signal }).catch(() => {});
     reachable = signal.aborted ? null : await probeManagementBridge(signal);
   }
@@ -1150,14 +1165,9 @@ function getMarkdownItJs() {
   return cachedMarkdownItJs;
 }
 
-let cachedSessionNameJs = null;
+const sessionNameScript = `(function(){const validateAndNormalizeSessionName = ${validateAndNormalizeSessionName.toString()};\nglobalThis.codexSessionName = { validateAndNormalizeSessionName };})();\n`;
 function getSessionNameScript() {
-  if (cachedSessionNameJs === null) {
-    const src = fs.readFileSync(path.resolve(__dirname, "../../lib/session-name.mjs"), "utf8")
-      .replace(/^\s*export\s+/m, "");
-    cachedSessionNameJs = `(function(){${src}\nglobalThis.codexSessionName = { validateAndNormalizeSessionName };})();\n`;
-  }
-  return cachedSessionNameJs;
+  return sessionNameScript;
 }
 
 export function renderSidecarHtml({ convToken = "" } = {}) {

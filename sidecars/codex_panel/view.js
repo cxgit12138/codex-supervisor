@@ -13,7 +13,8 @@ function startPanel(call, openLink, openFile) {
   const renameInput = $("rename-name");
   const actionLabels = { archive: "归档", unarchive: "取消归档", rename: "重命名" };
   const pendingSessionActions = new Set();
-  let renameState, toastTimer, bridgeOffline = false;
+  let renameState, toastTimer, toastSeq = 0, bridgeOffline = false;
+  const activeSyncToasts = new Map();
   const invoke = (name, args = {}) => call(name, { ...args, ticket }, scope.signal);
   const render = chatRenderer(selectThread, refresh, { openLink, openFile }, {
     onQueryChange(nextQuery) {
@@ -78,19 +79,52 @@ function startPanel(call, openLink, openFile) {
     if (page === "thread" && browsingSessions) render.openSessions?.();
   }
 
-  function toast(message, persistent = false, tone = "") {
+  function restoreFocusFromToast() {
+    const drawer = $("session-drawer");
+    const drawerOpen = drawer?.classList?.contains?.("is-open") || $("panel-shell")?.classList?.contains?.("is-pinned");
+    const candidates = drawerOpen && !$("thread")?.hidden
+      ? [$("drawer-close-btn"), $("tree-active-view"), $("drawer-toggle-btn"), $("back"), $("panel-notice")]
+      : page === "thread"
+        ? [$("drawer-toggle-btn"), $("session-trigger"), $("back"), $("panel-notice")]
+        : [$("current-card"), $("session-history"), $("session-model"), $("back"), $("usage-nav"), $("prefs-nav"), $("panel-notice")];
+    const target = candidates.find(el => el && !el.hidden && !el.disabled && typeof el.focus === "function" && !el.closest?.("[hidden], .hidden, [inert]"));
+    target?.focus({ preventScroll: true });
+  }
+
+  function toast(message, persistent = false, tone = "", { preserveActiveSync = false } = {}) {
     const host = $("panel-toast");
     if (!host) return;
     clearTimeout(toastTimer);
+    const token = ++toastSeq;
+    const textEl = $("panel-toast-text");
+    const closeBtn = $("panel-toast-close");
+    const hideClose = !message || tone === "syncing";
+    const toastHadFocus = Boolean(hideClose && closeBtn && document.activeElement === closeBtn);
+    if (textEl) textEl.textContent = message;
+    else host.textContent = message;
+    host.classList?.toggle?.("is-empty", !message);
     if (host.dataset) host.dataset.tone = message ? tone : "";
-    host.textContent = message;
-    if (!persistent && message) {
-      toastTimer = setTimeout(() => {
-        host.textContent = "";
-        if (host.dataset) host.dataset.tone = "";
-      }, 8000);
-    }
+    if (closeBtn) closeBtn.hidden = hideClose;
+    if (toastHadFocus) restoreFocusFromToast();
+    if (!message || tone === "syncing") return;
+    const duration = typeof persistent === "number" ? persistent : persistent ? 6500 : 4000;
+    toastTimer = setTimeout(() => {
+      if (toastSeq !== token) return;
+      if (preserveActiveSync && activeSyncToasts.size > 0) {
+        const latestSync = [...activeSyncToasts.values()].at(-1);
+        toast(latestSync, true, "syncing");
+      } else {
+        toast("");
+      }
+    }, duration);
   }
+  $("panel-toast-close")?.addEventListener?.("click", () => {
+    if (activeSyncToasts.size > 0) {
+      toast([...activeSyncToasts.values()].at(-1), true, "syncing");
+    } else {
+      toast("");
+    }
+  });
 
   function setRenameAlert(message, tone = "error") {
     const alert = $("rename-alert");
@@ -177,7 +211,10 @@ function startPanel(call, openLink, openFile) {
     const parent = scope;
     const submittedBinding = lastBinding?.threadId === root.threadId ? lastBinding.key : null;
     pendingSessionActions.add(root.threadId);
-    toast(syncMessage(actionLabels[action], `正在将${actionLabels[action]}同步到 Codex…`), true, "syncing");
+    const syncKey = Symbol(`archive:${root.threadId}`);
+    const syncText = syncMessage(actionLabels[action], `正在将${actionLabels[action]}同步到 Codex…`);
+    activeSyncToasts.set(syncKey, syncText);
+    toast(syncText, true, "syncing");
     try {
       const result = await changeSession(action, root.threadId, history);
       if (scope !== parent || parent.signal.aborted) return;
@@ -190,12 +227,18 @@ function startPanel(call, openLink, openFile) {
       etag = undefined;
       await refresh();
       if (scope === parent) {
+        activeSyncToasts.delete(syncKey);
         const rebound = archived && observedChange && submittedBinding &&
           lastBinding?.threadId === root.threadId && lastBinding.key !== submittedBinding;
-        toast(rebound ? `归档结果已返回，「${sessionLabel(root)}」现已重新绑定。` : actionMessage(action, result, sessionLabel(root)), !confirmedAction(result));
+        const duration = result.outcome === "unknown" || result.stillBlocking ? 10000 : !confirmedAction(result) ? 6500 : 4000;
+        const tone = confirmedAction(result) ? "" : "error";
+        toast(rebound ? `归档结果已返回，「${sessionLabel(root)}」现已重新绑定。` : actionMessage(action, result, sessionLabel(root)), duration, tone, { preserveActiveSync: true });
       }
     } finally {
-      if (scope === parent) pendingSessionActions.delete(root.threadId);
+      if (scope === parent) {
+        activeSyncToasts.delete(syncKey);
+        pendingSessionActions.delete(root.threadId);
+      }
     }
   }
 
@@ -203,7 +246,10 @@ function startPanel(call, openLink, openFile) {
     if (pendingSessionActions.has(threadId)) return;
     const parent = scope;
     pendingSessionActions.add(threadId);
-    toast(syncMessage("解除绑定", "正在解除绑定…"), true, "syncing");
+    const syncKey = Symbol(`unbind:${threadId}`);
+    const syncText = syncMessage("解除绑定", "正在解除绑定…");
+    activeSyncToasts.set(syncKey, syncText);
+    toast(syncText, true, "syncing");
     try {
       let message, changed;
       try {
@@ -213,9 +259,15 @@ function startPanel(call, openLink, openFile) {
       if (scope !== parent) return;
       etag = undefined;
       await refresh();
-      if (scope === parent) toast(message, !changed);
+      if (scope === parent) {
+        activeSyncToasts.delete(syncKey);
+        toast(message, changed ? 4000 : 6500, changed ? "" : "error", { preserveActiveSync: true });
+      }
     } finally {
-      if (scope === parent) pendingSessionActions.delete(threadId);
+      if (scope === parent) {
+        activeSyncToasts.delete(syncKey);
+        pendingSessionActions.delete(threadId);
+      }
     }
   }
 
@@ -246,7 +298,7 @@ function startPanel(call, openLink, openFile) {
     await refresh();
     if (confirmed && renameState === target && renameDialog.open) {
       renameDialog.close();
-      toast(message);
+      toast(message, 4000, "", { preserveActiveSync: true });
     }
   }
 
@@ -651,6 +703,7 @@ function startPanel(call, openLink, openFile) {
     renameState = null;
     if (renameDialog?.open) renameDialog.close();
     pendingSessionActions.clear();
+    activeSyncToasts.clear();
     if (!preserveToast) toast("");
     ticket = undefined;
     selectedThreadId = initialTarget = null;

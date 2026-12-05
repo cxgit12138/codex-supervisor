@@ -79,7 +79,7 @@
       <section>
         <h2>
           <span>最近监管会话</span>
-          <button type="button" id="session-history" class="home-inline-link" hidden>全部会话</button>
+          <button type="button" id="session-history" class="home-inline-link" hidden>已归档</button>
         </h2>
         <div id="recent"></div>
       </section>
@@ -261,7 +261,7 @@
     </div>
   </form>
 </dialog>
-<div id="panel-toast" class="panel-toast" role="status" aria-atomic="true"></div>
+<div id="panel-toast" class="panel-toast is-empty"><span id="panel-toast-text" role="status" aria-live="polite" aria-atomic="true"></span><button type="button" id="panel-toast-close" class="panel-toast-close" aria-label="关闭提示" title="关闭提示" hidden><svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8"/></svg></button></div>
   <script><!-- SCRIPTS --></script>
 </body>
 </html>

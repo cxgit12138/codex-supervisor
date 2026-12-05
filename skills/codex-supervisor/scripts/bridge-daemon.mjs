@@ -143,31 +143,104 @@ function inspectLockStaleness() {
   try {
     const info = JSON.parse(fs.readFileSync(LOCK_FILE, "utf8"));
     if (isPidAlive(info.pid)) {
-      return { stale: false, missing: false };
+      return { stale: false, missing: false, info };
     }
-    return { stale: isPidDefinitelyDead(info.pid), missing: false };
+    return { stale: isPidDefinitelyDead(info.pid), missing: false, info };
   } catch (err) {
-    if (err && err.code === "ENOENT") return { stale: false, missing: true };
+    if (err && err.code === "ENOENT") return { stale: false, missing: true, info: null };
     // Corrupt or mid-write lock: treat as stale only if older than 5s
     try {
       const st = fs.statSync(LOCK_FILE);
-      return { stale: Date.now() - st.mtimeMs >= 5000, missing: false };
+      return { stale: Date.now() - st.mtimeMs >= 5000, missing: false, info: null };
     } catch (stErr) {
-      if (stErr && stErr.code === "ENOENT") return { stale: false, missing: true };
-      return { stale: false, missing: false };
+      if (stErr && stErr.code === "ENOENT") return { stale: false, missing: true, info: null };
+      return { stale: false, missing: false, info: null };
     }
   }
 }
 
-function writeNewStartupLockExclusive() {
+const LOCK_PAD_BYTES = 256;
+let lockFileIdentity = null;
+
+function formatLockPayload(extra = null, minBytes = LOCK_PAD_BYTES) {
+  const json = JSON.stringify({
+    pid: process.pid,
+    instanceId: INSTANCE_ID,
+    startedAt: new Date().toISOString(),
+    ...(extra || {}),
+  });
+  const target = Math.max(LOCK_PAD_BYTES, Number(minBytes) || 0);
+  const jsonBytes = Buffer.byteLength(json, "utf8");
+  const pad = Math.max(0, target - jsonBytes - 1);
+  return Buffer.from(`${json}${" ".repeat(pad)}\n`, "utf8");
+}
+
+function recordOwnedLockIdentity() {
+  try {
+    const st = fs.statSync(LOCK_FILE, { bigint: true });
+    if (st.ino > 0n) lockFileIdentity = { dev: st.dev, ino: st.ino };
+  } catch {}
+}
+
+function verifyStartupLockStillOwned() {
+  if (!ownsLock) return true;
+  try {
+    if (lockFileIdentity) {
+      const st = fs.statSync(LOCK_FILE, { bigint: true });
+      if (st.dev !== lockFileIdentity.dev || st.ino !== lockFileIdentity.ino) return false;
+    }
+    const info = JSON.parse(fs.readFileSync(LOCK_FILE, "utf8"));
+    return info && info.instanceId === INSTANCE_ID && info.pid === process.pid;
+  } catch {
+    return false;
+  }
+}
+
+function writeAllAtZeroSync(fd, buf) {
+  let offset = 0;
+  while (offset < buf.length) {
+    const n = fs.writeSync(fd, buf, offset, buf.length - offset, offset);
+    if (!Number.isInteger(n) || n <= 0) {
+      throw new Error("Short write while updating startup lock file");
+    }
+    offset += n;
+  }
+}
+
+function writeNewStartupLockExclusive(extra = null, { windowsMutexHeld = false } = {}) {
+  const payload = formatLockPayload(extra);
+  const tmpFile = path.join(STATE_DIR, `.daemon.lock.tmp.${process.pid}.${crypto.randomBytes(4).toString("hex")}`);
+  let tmpCreated = false;
+  try {
+    const tfd = fs.openSync(tmpFile, "wx", 0o600);
+    tmpCreated = true;
+    try {
+      writeAllAtZeroSync(tfd, payload);
+      try { fs.fsyncSync(tfd); } catch {}
+    } finally {
+      try { fs.closeSync(tfd); } catch {}
+    }
+    try {
+      fs.linkSync(tmpFile, LOCK_FILE);
+      ownsLock = true;
+      recordOwnedLockIdentity();
+      return;
+    } catch (linkErr) {
+      if (linkErr && linkErr.code === "EEXIST") throw linkErr;
+      // On Windows (where STATE_DIR already requires NTFS for DACL hardening), fail closed instead of
+      // falling back to non-atomic rename (which overwrites) or two-step wx (which has a 0-byte window).
+      if (windowsMutexHeld) throw linkErr;
+      if (!linkErr || !["EXDEV", "EPERM", "ENOTSUP", "EINVAL", "EACCES"].includes(linkErr.code)) throw linkErr;
+    }
+  } finally {
+    if (tmpCreated) {
+      try { fs.unlinkSync(tmpFile); } catch {}
+    }
+  }
   const fd = fs.openSync(LOCK_FILE, "wx", 0o600);
   let closed = false;
   try {
-    fs.writeFileSync(
-      fd,
-      JSON.stringify({ pid: process.pid, instanceId: INSTANCE_ID, startedAt: new Date().toISOString() }),
-      "utf8"
-    );
+    writeAllAtZeroSync(fd, payload);
     fs.closeSync(fd);
     closed = true;
   } catch (err) {
@@ -178,6 +251,84 @@ function writeNewStartupLockExclusive() {
     throw err;
   }
   ownsLock = true;
+  recordOwnedLockIdentity();
+}
+
+function reclaimWindowsPipeV2LockInPlace(expectedInfo, lockMeta) {
+  // In-place padded single-write takeover under the OS-kernel exclusive named pipe:
+  // - All v1.4.0+ daemons share the same kernel named pipe (FILE_FLAG_FIRST_PIPE_INSTANCE) and cannot race here.
+  // - Padding to >= previous file size eliminates ftruncateSync and torn-tail JSON on mid-reclaim SIGKILL.
+  // - Never creates a persistent reclaim marker file and never unlinks LOCK_FILE by path.
+  // - Concurrent downgrade against pre-v1.4 (< 3293b6f) daemons without named-pipe support is unsupported
+  //   (pre-v1.4 locks without win-pipe-v2 are refused/respected, and pre-publish + runtime lock checks yield if stolen).
+  let fd = null;
+  try {
+    fd = fs.openSync(LOCK_FILE, "r+");
+  } catch (err) {
+    if (err && err.code === "ENOENT") return "missing";
+    throw err;
+  }
+  try {
+    const fdStat = fs.fstatSync(fd, { bigint: true });
+    if (fdStat.size > 4096n) return "yield";
+    let pathStat;
+    try {
+      pathStat = fs.statSync(LOCK_FILE, { bigint: true });
+    } catch (err) {
+      if (err && err.code === "ENOENT") return "missing";
+      throw err;
+    }
+    if (fdStat.ino <= 0n || pathStat.ino <= 0n || fdStat.dev !== pathStat.dev || fdStat.ino !== pathStat.ino) {
+      return "yield";
+    }
+    const rawBuf = Buffer.alloc(4096);
+    const bytesRead = fs.readSync(fd, rawBuf, 0, rawBuf.length, 0);
+    let current;
+    try {
+      current = JSON.parse(rawBuf.subarray(0, bytesRead).toString("utf8"));
+    } catch {
+      return "yield";
+    }
+    const sameDead =
+      current &&
+      current.lockProtocol === "win-pipe-v2" &&
+      current.pipeKey === lockMeta.pipeKey &&
+      current.pid === expectedInfo.pid &&
+      current.instanceId === expectedInfo.instanceId &&
+      isPidDefinitelyDead(current.pid);
+    if (!sameDead) return "yield";
+
+    // Single space-padded write >= previous size: never leaves trailing bytes from a longer prior JSON,
+    // and loops until all bytes are written with no separate ftruncateSync call.
+    const payload = formatLockPayload(lockMeta, Number(fdStat.size));
+    writeAllAtZeroSync(fd, payload);
+    try { fs.fsyncSync(fd); } catch {}
+
+    let afterStat;
+    try {
+      afterStat = fs.statSync(LOCK_FILE, { bigint: true });
+    } catch {
+      return "yield";
+    }
+    if (afterStat.dev !== fdStat.dev || afterStat.ino !== fdStat.ino) {
+      return "yield";
+    }
+    try {
+      const verify = JSON.parse(fs.readFileSync(LOCK_FILE, "utf8"));
+      if (verify.instanceId !== INSTANCE_ID || verify.pid !== process.pid || verify.pipeKey !== lockMeta.pipeKey) {
+        return "yield";
+      }
+    } catch {
+      return "yield";
+    }
+    ownsLock = true;
+    lockFileIdentity = { dev: fdStat.dev, ino: fdStat.ino };
+    return "acquired";
+  } finally {
+    if (fd !== null) {
+      try { fs.closeSync(fd); } catch {}
+    }
+  }
 }
 
 let ownsLock = false;
@@ -209,30 +360,50 @@ function acquireWindowsKernelMutex() {
     srv.listen({ path: pipePath, exclusive: true }, () => {
       srv.off("error", onErr);
       srv.on("error", () => {});
-      // Mixed-version compatibility: acquire LOCK_FILE via shared exclusive `wx` protocol
-      // so a legacy v1 daemon (without named pipe) racing on `wx` is NEVER overwritten.
-      // Never auto-unlink an existing stale LOCK_FILE on Windows because a concurrent legacy v1
-      // daemon does not participate in the named pipe and could replace LOCK_FILE before unlink.
+      // Mixed-version compatibility:
+      // - All v1.4.0+ daemons share this OS-kernel exclusive named pipe and cannot race with one another.
+      // - Live pre-v1.4 locks are respected (yield) and stale pre-v1.4 (untagged) locks are refused.
+      // - Only stale win-pipe-v2 locks matching this pipeKey are reclaimed in-place (padded single write).
+      const lockMeta = { lockProtocol: "win-pipe-v2", pipeKey: hash };
       const releaseAndYield = () => {
         try { srv.close(); } catch {}
         resolve(false);
       };
       try {
         try {
-          writeNewStartupLockExclusive();
+          writeNewStartupLockExclusive(lockMeta, { windowsMutexHeld: true });
         } catch (wErr) {
           if (!wErr || wErr.code !== "EEXIST") throw wErr;
           const legacyCheck = inspectLockStaleness();
           if (legacyCheck.missing) {
-            // Disappeared concurrently; retry exclusive wx once without unlinking anything
+            // Disappeared concurrently; retry exclusive publish once without unlinking anything
             try {
-              writeNewStartupLockExclusive();
+              writeNewStartupLockExclusive(lockMeta, { windowsMutexHeld: true });
             } catch (wErr2) {
               if (wErr2 && wErr2.code === "EEXIST") return releaseAndYield();
               throw wErr2;
             }
           } else if (!legacyCheck.stale) {
             return releaseAndYield();
+          } else if (
+            legacyCheck.info &&
+            legacyCheck.info.lockProtocol === "win-pipe-v2" &&
+            legacyCheck.info.pipeKey === hash &&
+            typeof legacyCheck.info.instanceId === "string" &&
+            legacyCheck.info.instanceId.length > 0 &&
+            isPidDefinitelyDead(legacyCheck.info.pid)
+          ) {
+            const outcome = reclaimWindowsPipeV2LockInPlace(legacyCheck.info, lockMeta);
+            if (outcome === "missing") {
+              try {
+                writeNewStartupLockExclusive(lockMeta, { windowsMutexHeld: true });
+              } catch (wErr3) {
+                if (wErr3 && wErr3.code === "EEXIST") return releaseAndYield();
+                throw wErr3;
+              }
+            } else if (outcome !== "acquired") {
+              return releaseAndYield();
+            }
           } else {
             throw new Error(
               `Stale lock file exists at ${LOCK_FILE}; refusing uncoordinated auto-removal for mixed-version safety. Remove it manually if no daemon is running.`
@@ -8364,7 +8535,19 @@ if (IDLE_TIMEOUT_MS > 0) {
 
 await startCodexProcess();
 
+if (!verifyStartupLockStillOwned()) {
+  logDaemon("Startup lock ownership was lost before publishing discovery files; yielding cleanly.");
+  console.log(JSON.stringify({ alreadyRunning: true }));
+  await cleanupAndExit(0);
+}
+
 server.listen(0, "127.0.0.1", () => {
+  if (!verifyStartupLockStillOwned()) {
+    logDaemon("Startup lock ownership was lost at bind time; yielding cleanly.");
+    console.log(JSON.stringify({ alreadyRunning: true }));
+    cleanupAndExit(0);
+    return;
+  }
   const { port } = server.address();
   const startedAt = new Date().toISOString();
   const state = {

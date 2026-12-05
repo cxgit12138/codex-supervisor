@@ -249,6 +249,8 @@ function chatRenderer(selectThread, refresh, replyActions, treeActions = {}) {
       if (modal) panelFooter.setAttribute("aria-hidden", "true");
       else panelFooter.removeAttribute("aria-hidden");
     }
+    const toastClose = $("panel-toast-close");
+    if (toastClose) toastClose.tabIndex = modal ? -1 : 0;
   }
 
   function syncDrawerChrome() {
@@ -390,8 +392,10 @@ function chatRenderer(selectThread, refresh, replyActions, treeActions = {}) {
     if (typeof el.closest === "function" && el.closest(".hidden, [hidden], [inert]")) return false;
     if (typeof getComputedStyle === "function") {
       try {
-        const style = getComputedStyle(el);
-        if (style && (style.display === "none" || style.visibility === "hidden")) return false;
+        for (let cur = el; cur && cur.nodeType === 1; cur = cur.parentElement) {
+          const style = getComputedStyle(cur);
+          if (style && (style.display === "none" || style.visibility === "hidden")) return false;
+        }
       } catch {}
     }
     return true;
@@ -572,11 +576,17 @@ function chatRenderer(selectThread, refresh, replyActions, treeActions = {}) {
       trigTitle.textContent = detail?.threadId ? rootLabel(detail) : "暂无会话";
       trigTitle.title = detail?.name || "";
       if (trigCount) {
-        trigCount.textContent = "";
-        trigCount.classList.add("hidden");
+        const count = countForSessionInTrigger(detail);
+        if (detail?.threadId && Number.isFinite(count) && count > 0) {
+          trigCount.textContent = `${count}条`;
+          trigCount.classList.remove("hidden");
+        } else {
+          trigCount.textContent = "";
+          trigCount.classList.add("hidden");
+        }
       }
       if (parentBackBtn) parentBackBtn.title = "";
-      if (subBadge) subBadge.classList.add("hidden");
+      if (subBadge) subBadge.classList.toggle("hidden", !detail?.isSubagent);
       if (parentBackWrap) parentBackWrap.classList.add("hidden");
       state.activeParentThreadId = "";
       trigger.disabled = !state.data?.sessionManagement;
@@ -1856,7 +1866,10 @@ function chatRenderer(selectThread, refresh, replyActions, treeActions = {}) {
       if (surface === "shortcut") {
         const shortcut = [...sessionTreeEl.querySelectorAll("[data-row-action]")].find(node =>
           node.dataset.actionRoot === threadId && node.dataset.rowAction === action);
-        if (isRestoreTargetUsable(shortcut)) { shortcut.focus({ preventScroll: true }); return; }
+        if (isRestoreTargetUsable(shortcut)) {
+          shortcut.focus({ preventScroll: true });
+          if (document.activeElement === shortcut) return;
+        }
       }
       const node = state.visibleTreeNodes.find(row => row.kind === "root" && row.threadId === threadId);
       if (node && focusTreeNodeById(node.nodeId, false)) return;

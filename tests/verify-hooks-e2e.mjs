@@ -1107,14 +1107,14 @@ await test("24. Windows kernel mutex releases immediately after SIGKILL & serial
   if (!IS_WIN) return;
   const dir = makeTmpState("t24-sigkill");
   const { proc } = await startDaemon(dir);
-  // Abrupt SIGKILL (no cleanupAndExit!)
+  // Abrupt SIGKILL (no cleanupAndExit!) leaves win-pipe-v2 daemon.lock behind on disk
   proc.kill("SIGKILL");
   await sleep(150);
 
-  // Stale daemon.lock left by SIGKILL is preserved safely until cleared; once cleared, kernel pipe is already free!
-  fs.unlinkSync(path.join(dir, "daemon.lock"));
+  // Kernel pipe is already free AND win-pipe-v2 stale daemon.lock must be reclaimed safely without manual unlink!
+  assert.equal(fs.existsSync(path.join(dir, "daemon.lock")), true, "SIGKILL leaves stale win-pipe-v2 daemon.lock behind");
 
-  // Immediately race two fresh daemons against the same STATE_DIR
+  // Immediately race two fresh daemons against the same STATE_DIR (with stale win-pipe-v2 daemon.lock still present)
   const spawnOne = () =>
     new Promise((resolve, reject) => {
       const p = spawn(process.execPath, [DAEMON], {
