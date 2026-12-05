@@ -1280,7 +1280,17 @@ export async function buildPanelState(data = {}, opts = {}) {
   const rawOffset = Number.isSafeInteger(data.offset) && data.offset >= 0 ? data.offset : 0;
   const nowMs = Number.isFinite(opts.nowMs) ? opts.nowMs : Date.now();
   const liveStatus = opts.liveStatusOverride;
+  const managed = opts.sessionCatalog;
+  const managedMeta = managed?.sessionMeta ?? {};
+  const verifiedLineage = new Map((managed?.verifiedLineage ?? []).filter(row => row.revokedAt === null).map(row => [row.threadId, row]));
   const allowedRoots = opts.rootIds && new Set(opts.rootIds);
+
+  if (opts.usagePaths && managed?.backfillComplete) {
+    return listLogFiles(paths.logsDir).filter(file => {
+      const row = verifiedLineage.get(file.threadId);
+      return row && verifiedLineage.has(row.rootThreadId) && (!allowedRoots || allowedRoots.has(row.rootThreadId));
+    }).map(file => file.filePath);
+  }
 
   const liveMap = new Map();
   if (liveStatus && Array.isArray(liveStatus.threads)) {
@@ -1309,6 +1319,12 @@ export async function buildPanelState(data = {}, opts = {}) {
       effectiveClassMap.set(tid, rec);
     }
   }
+  if (managed?.backfillComplete) {
+    for (const [id, row] of verifiedLineage) {
+      if (effectiveClassMap.get(id)?.kind === "ignored") continue;
+      effectiveClassMap.set(id, { kind: row.threadId === row.rootThreadId ? "managed_root" : "managed_subagent", sourceVerified: true });
+    }
+  }
 
   const titleMap = getSessionTitleMap(paths.sessionIndex);
   const logFiles = listLogFiles(paths.logsDir);
@@ -1333,8 +1349,11 @@ export async function buildPanelState(data = {}, opts = {}) {
     ...(Number.isFinite(opts.nowMs) ? { nowMs: opts.nowMs } : {}),
     ...(Number.isFinite(opts.dbCacheTtlMs) ? { cacheTtlMs: opts.dbCacheTtlMs } : {}),
   };
-  const dbRes = getCodexDbMetaMap(allIds, dbQueryOpts);
-  const dbMetaMap = dbRes.map;
+  const consistentDb = managed && new Map((managed.codexRows ?? []).map(row => [row.id, {
+    cwd: row.cwd, model: row.model, sourceInfo: parseSessionSource(row.source), hasSourceColumn: Object.hasOwn(row, "source"),
+    agentNickname: row.agentNickname, agentRole: row.agentRole,
+  }]));
+  const dbMetaMap = consistentDb || getCodexDbMetaMap(allIds, dbQueryOpts).map;
 
   // Step 1: Build unified candidate metadata for every known thread
   const candidates = new Map();
@@ -1414,7 +1433,7 @@ export async function buildPanelState(data = {}, opts = {}) {
 
     const isSubagent = classification === "subagent";
     const parentThreadId = isSubagent
-      ? (live?.parentThreadId || light?.parentThreadId || dbSrc.parentThreadId || null)
+      ? (verifiedLineage.get(tid)?.parentThreadId || live?.parentThreadId || light?.parentThreadId || dbSrc.parentThreadId || null)
       : null;
     const agentPath = live?.agentPath || light?.agentPath || dbSrc.agentPath || null;
     const agentNickname = live?.agentNickname || light?.agentNickname || dbRow?.agentNickname || dbSrc.agentNickname || null;
@@ -1459,7 +1478,7 @@ export async function buildPanelState(data = {}, opts = {}) {
       name = labels.fullName;
     } else {
       name =
-        live?.name ||
+        (Object.hasOwn(managedMeta, tid) && managedMeta[tid].name) || live?.name ||
         light?.name ||
         titleMap.get(tid) ||
         light?.fallbackSnippet ||
@@ -1477,7 +1496,8 @@ export async function buildPanelState(data = {}, opts = {}) {
       rootVerified: !isSubagent && rootVerified,
       ...(isSubagent ? {} : rootVerified ? {} : { sourceVerified: false }),
       parentThreadId,
-      rootParentThreadId: isSubagent ? (live?.rootParentThreadId || light?.rootParentThreadId || null) : null,
+      rootParentThreadId: isSubagent ? (verifiedLineage.get(tid)?.rootThreadId || live?.rootParentThreadId || light?.rootParentThreadId || null) : null,
+      ...(Object.hasOwn(managedMeta, tid) ? { archived: managedMeta[tid].archived, sessionActions: managedMeta[tid] } : {}),
       depth,
       agentPath,
       agentNickname,
@@ -1532,7 +1552,7 @@ export async function buildPanelState(data = {}, opts = {}) {
       const batch = Array.from(frontier).slice(0, maxAncestorLookups - totalLookedUp);
       totalLookedUp += batch.length;
       for (const id of batch) inspected.add(id);
-      const ancDbRes = getCodexDbMetaMap(batch, dbQueryOpts);
+      const ancDbRes = consistentDb ? { map: consistentDb } : getCodexDbMetaMap(batch, dbQueryOpts);
       const nextFrontier = new Set();
       for (const aid of batch) {
         const row = ancDbRes.map.get(aid);
@@ -1691,9 +1711,11 @@ export async function buildPanelState(data = {}, opts = {}) {
   }
 
   const rootEntryById = new Map(rootEntries.map((e) => [e.root.threadId, e]));
-  const matchedRoots = normalizedQuery
-    ? rootEntries.filter((e) => entryMatchesQuery(e, normalizedQuery))
-    : rootEntries;
+  const archivedView = data.archived === true;
+  const matchedRoots = rootEntries.filter(entry => Boolean(entry.root.archived) === archivedView &&
+    (!normalizedQuery || entryMatchesQuery(entry, normalizedQuery)));
+  const snapshotQuery = managed ? JSON.stringify([archivedView, managed.storeInstanceId, managed.catalogRevision,
+    managed.codexMetaVersion, managed.localMgmtVersion, normalizedQuery]) : normalizedQuery;
   const matchedById = new Map(matchedRoots.map((e) => [e.root.threadId, e]));
 
   let pageToken;
@@ -1701,19 +1723,19 @@ export async function buildPanelState(data = {}, opts = {}) {
   let effectiveOffset = rawOffset;
   let pageReset = false;
   if (typeof data.pageToken === "string" && data.pageToken) {
-    const existingSnap = getValidPageSnapshot(data.pageToken, normalizedQuery, nowMs);
+    const existingSnap = getValidPageSnapshot(data.pageToken, snapshotQuery, nowMs);
     if (existingSnap) {
       pageToken = data.pageToken;
       orderedIds = existingSnap.orderedIds;
     } else {
-      const created = createPageSnapshot(normalizedQuery, matchedRoots.map((e) => e.root.threadId), nowMs);
+      const created = createPageSnapshot(snapshotQuery, matchedRoots.map((e) => e.root.threadId), nowMs);
       pageToken = created.token;
       orderedIds = created.snap.orderedIds;
       if (rawOffset > 0) pageReset = true;
       effectiveOffset = 0;
     }
   } else {
-    const created = createPageSnapshot(normalizedQuery, matchedRoots.map((e) => e.root.threadId), nowMs);
+    const created = createPageSnapshot(snapshotQuery, matchedRoots.map((e) => e.root.threadId), nowMs);
     pageToken = created.token;
     orderedIds = created.snap.orderedIds;
   }
@@ -1751,7 +1773,7 @@ export async function buildPanelState(data = {}, opts = {}) {
   for (const pinId of pinnedIds) {
     if (selectedIds.has(pinId)) continue;
     const foundEntry = rootEntryById.get(pinId);
-    if (!foundEntry) continue;
+    if (!foundEntry || (managed && Boolean(foundEntry.root.archived) !== archivedView)) continue;
     selectedRoots.push(foundEntry);
     selectedIds.add(pinId);
   }
@@ -1767,7 +1789,10 @@ export async function buildPanelState(data = {}, opts = {}) {
     }
   }
 
-  if (allowedRoots && requestedThread && !emittedById.has(requestedThread)) {
+  const requestedEntry = rootEntryById.get(requestedRootId);
+  const requestedDetail = emittedById.get(requestedThread) ?? (managed && requestedEntry ?
+    [requestedEntry.root, ...requestedEntry.subs].find(row => row.threadId === requestedThread) : undefined);
+  if (allowedRoots && requestedThread && !requestedDetail) {
     throw Object.assign(new Error("没有这个会话的面板授权。"), { statusCode: 403 });
   }
 
@@ -1775,7 +1800,7 @@ export async function buildPanelState(data = {}, opts = {}) {
   let activeId = null;
   if (explicitNullThread) {
     activeId = null;
-  } else if (requestedThread && emittedById.has(requestedThread)) {
+  } else if (requestedThread && requestedDetail) {
     activeId = requestedThread;
   } else if (!allowedRoots && !opts.home) {
     const topRoots = selectedRoots.map((e) => e.root);
@@ -1793,7 +1818,7 @@ export async function buildPanelState(data = {}, opts = {}) {
   let active = null;
   let activeContentHash = "";
   if (activeId) {
-    const mergedMeta = emittedById.get(activeId);
+    const mergedMeta = emittedById.get(activeId) ?? requestedDetail;
     const live = liveMap.get(activeId) || null;
     const logFile = logById.get(activeId) || null;
     const dbRow = dbMetaMap.get(activeId) || null;
@@ -1884,6 +1909,7 @@ export async function buildPanelState(data = {}, opts = {}) {
       Object.prototype.hasOwnProperty.call(opts.home, "currentEffort"));
   const home = opts.home && {
     currentThreadId: opts.home.currentThreadId ?? null,
+    ...(managed ? { bindingGen: opts.home.bindingGen ?? 0 } : {}),
     ...(hasAuthoritativeBound
       ? {
           currentModel: opts.home.currentModel ?? null,
@@ -1892,13 +1918,13 @@ export async function buildPanelState(data = {}, opts = {}) {
       : {}),
     ...(Object.hasOwn(opts.home, "currentServiceTier") ? { currentServiceTier: opts.home.currentServiceTier ?? null } : {}),
     current: rootsMap.get(opts.home.currentThreadId) || null,
-    recent: rootEntries.filter(({ root }) => root.threadId !== opts.home.currentThreadId).slice(0, 8).map(entry => entry.root),
+    recent: rootEntries.filter(({ root }) => !root.archived && root.threadId !== opts.home.currentThreadId).slice(0, 8).map(entry => entry.root),
     selection: opts.home.selection,
     defaults: opts.home.defaults,
   };
 
   // Step 6: Structured ETag covering tree identity/metadata, active message content, AND full draft text + draft itemIds
-  const treeSigRaw = JSON.stringify([daemonInstanceId || "",
+  const treeSigRaw = JSON.stringify([daemonInstanceId || "", managed ? snapshotQuery : null,
     sessions.map((s) => [
       s.threadId,
       s.isSubagent ? 1 : 0,
@@ -1908,6 +1934,8 @@ export async function buildPanelState(data = {}, opts = {}) {
       s.projectKey || "",
       s.projectName || "",
       s.name || "",
+      s.archived ?? false,
+      s.sessionActions ?? null,
       s.shortName || "",
       s.agentPath || "",
       s.agentNickname || "",

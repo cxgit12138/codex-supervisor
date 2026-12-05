@@ -85,6 +85,10 @@
       }
       if (!response.ok || payload?.isError) {
         const err = new Error(payload?.error || `面板请求失败（HTTP ${response.status}）。`);
+        err.status = response.status;
+        for (const key of ["opId", "outcome", "descendants", "observedState", "stillBlocking"]) {
+          if (payload?.[key] !== undefined) err[key] = payload[key];
+        }
         if (payload?.code) err.code = payload.code;
         else if (READ_ONLY_TOOLS.has(name) && (response.status === 502 || response.status === 503)) err.code = "PANEL_RETRYABLE";
         throw err;

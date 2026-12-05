@@ -218,7 +218,6 @@ test("Bridge pins the child environment and revokes live Store authority after c
     const { port, token } = JSON.parse(fs.readFileSync(path.join(runDir, "daemon.json"), "utf8"));
     request = route => fetch(`http://127.0.0.1:${port}${route}`, { method: "POST", signal: AbortSignal.timeout(2500),
       headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" }, body: "{}" });
-    assert.equal((await request("/archive")).status, 404);
     const getConn = () => withDb(path.join(runDir, "session-mgmt.sqlite"), db => db.prepare("SELECT * FROM upstream_connections").get());
     const verifyDeadline = Date.now() + 10_000;
     while (Date.now() < verifyDeadline && getConn().storeVerified !== 1) await delay(50);

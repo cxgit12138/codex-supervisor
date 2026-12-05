@@ -11,6 +11,9 @@ import path from "node:path";
 import os from "node:os";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { randomUUID } from "node:crypto";
+import { validateAndNormalizeSessionName } from "../../../lib/session-name.mjs";
+import { threadIdPattern } from "../../../lib/thread-ownership.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DAEMON_SCRIPT = path.join(__dirname, "bridge-daemon.mjs");
@@ -25,6 +28,7 @@ const OWNER_CONV_ID =
 import { isValidServiceTierString } from "../../../lib/service-tier.mjs";
 
 const BOOL_FLAGS = new Set(["ephemeral", "stdin", "fallback-send", "force", "help", "claim", "no-ack", "no-spawn"]);
+const managementCommands = new Set(["archive", "unarchive", "rename", "reconcile", "manage-panel"]);
 
 const ALLOWED_FLAGS = {
   health: new Set([]),
@@ -43,6 +47,11 @@ const ALLOWED_FLAGS = {
   status: new Set([]),
   history: new Set(["limit"]),
   stop: new Set([]),
+  archive: new Set(["op-id"]),
+  unarchive: new Set(["op-id"]),
+  rename: new Set(["name", "op-id"]),
+  reconcile: new Set([]),
+  "manage-panel": new Set([]),
 };
 
 function parseBoolValue(flag, raw) {
@@ -385,7 +394,7 @@ async function ensureDaemon() {
 
 function apiError(res) {
   const details = {};
-  for (const key of ["code", "threadId", "stage", "bound", "requested", "effective"]) {
+  for (const key of ["code", "threadId", "stage", "bound", "requested", "effective", "opId", "outcome", "descendants", "observedState", "stillBlocking"]) {
     if (res.data && Object.hasOwn(res.data, key)) details[key] = res.data[key];
   }
   return Object.assign(new Error(res.data?.error || res.text || `HTTP ${res.status}`), { details });
@@ -422,6 +431,11 @@ function usage() {
   console.log(`Usage: node codex-ctl.mjs <command> [args] [options]
 
 Commands:
+  archive <threadId> [--op-id ID]          Archive an idle verified managed root
+  unarchive <threadId> [--op-id ID]        Restore a verified archived root
+  rename <threadId> --name NAME [--op-id ID]
+  reconcile <opId>                         Reconcile an unproven operation
+  manage-panel <threadId>                  Issue an owned management ticket
   health                                  Check bridge daemon health
   panel [threadId]                        Grant panel access in the current conversation
   models [--limit N]                      List available Codex models
@@ -601,7 +615,31 @@ async function main() {
     return;
   }
 
+  let managementName;
+  if (managementCommands.has(cmd)) {
+    if (positional.length !== 2 || !threadIdPattern.test(positional[1]) || (flags["op-id"] !== undefined && !threadIdPattern.test(flags["op-id"]))) {
+      throw new Error(`${cmd} requires a valid ${cmd === "reconcile" ? "operation" : "thread"} ID`);
+    }
+    if (cmd === "rename") managementName = validateAndNormalizeSessionName(flags.name);
+    if (cmd === "manage-panel" && !OWNER_CONV_ID) throw new Error("manage-panel requires ANTIGRAVITY_CONVERSATION_ID");
+  }
   const state = await ensureDaemon();
+  if (managementCommands.has(cmd)) {
+    if ((await fetchStrictHealthyDaemon(state)).capabilities?.sessionManagement !== true) {
+      throw Object.assign(new Error("Running Bridge does not support session management"), { details: { code: "SESSION_MANAGEMENT_UNSUPPORTED" } });
+    }
+    const value = positional[1];
+    const route = cmd === "reconcile" ? `/ops/${encodeURIComponent(value)}/reconcile` : cmd === "manage-panel" ? "/panel/manage-grant" : `/${cmd}`;
+    const opId = flags["op-id"] ?? randomUUID();
+    const body = cmd === "reconcile" ? {} : cmd === "manage-panel" ? { threadId: value, ownerConversationId: OWNER_CONV_ID } :
+      { threadId: value, name: managementName, opId };
+    try { console.log(JSON.stringify(await apiStrict(state, "POST", route, body, 30_000), null, 2)); }
+    catch (error) {
+      if (!error.details && cmd !== "manage-panel") error.details = { opId: cmd === "reconcile" ? value : opId, outcome: "unknown" };
+      throw error;
+    }
+    return;
+  }
   if (serviceTier !== undefined && (await fetchStrictHealthyDaemon(state)).capabilities?.serviceTier !== true) {
     throw new Error("Running bridge daemon does not support --service-tier. Finish active tasks and run `codex-ctl.mjs stop` to upgrade.");
   }

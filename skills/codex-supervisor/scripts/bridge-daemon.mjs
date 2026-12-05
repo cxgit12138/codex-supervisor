@@ -11,7 +11,9 @@ import { extractUpstreamServiceTier, fallbackDisplayName, isValidServiceTierStri
 import { createPanelAccess } from "./panel-access.mjs";
 import { createPreferences, openDesktop } from "../../../lib/preferences.mjs";
 import { createCodexStore, prepareCodexStoreLaunch } from "../../../lib/codex-store.mjs";
-import { createSessionManagement } from "../../../lib/session-management.mjs";
+import { createSessionManagement, pendingLineageFile } from "../../../lib/session-management.mjs";
+import { createThreadLocks } from "../../../lib/thread-lock.mjs";
+import { createSessionController, sessionActions } from "./manage-sessions.mjs";
 import { loadThreadOwners, threadIdPattern, threadOwnerFile } from "../../../lib/thread-ownership.mjs";
 import {
   runWindowsAclScript,
@@ -480,6 +482,11 @@ let activeCodexConn = null;
 let activeAdmissionOps = 0;
 let rpcNextId = 1;
 const pendingRpc = new Map();
+const lateRpcTrackers = new Map();
+let runtimeGeneration = 0;
+let archiveGeneration = 0;
+let activitySequence = 0;
+const activityByThread = new Map();
 
 let serverReqNextSeq = 1;
 let nextOwnerGen = 1;
@@ -697,7 +704,7 @@ const pendingThreadBuffers = new Map(); // uncommitted threadId -> { items, byte
 let pendingBufferTotalBytes = 0;
 const subagentSpawnHints = new Map(); // childThreadId -> { parentThreadId, prompt, model, effort, agentPath, agentNickname, agentRole, parentTurnId, itemId }
 const seenSubagentPrompts = new Set(); // bounded `${parentTurnId}:${itemId}:${childId}`
-const threadLocks = new Map(); // threadId -> Promise chain
+const threadLocks = createThreadLocks();
 const activeBatches = new Map(); // batchId -> { batchId, instanceId, conversationId, expiresAt, entries }
 const convFlagCache = new Map(); // conversationId -> { unread: boolean, active: boolean }
 const flagDirty = new Set(); // Set<conversationId> whose disk flag sync failed
@@ -853,6 +860,7 @@ function bindNewThreadOwner(st, rawConvId) {
   const prevOwner = st.ownerConversationId;
   const ownerGen = nextOwnerGen++;
   setThreadOwnerRecord(st.threadId, convId, ownerGen);
+  persistManagementOwner(st.threadId, convId);
   st.ownerConversationId = convId;
   st.ownerGen = ownerGen;
   resetWatchdogState(st, "cancelled");
@@ -1413,18 +1421,135 @@ function issueAckBatch(conversationId, candidates, now = Date.now(), { skipPrune
   return { batchId, expiresAt };
 }
 
-function withThreadLock(threadId, fn) {
-  const prev = threadLocks.get(threadId) || Promise.resolve();
-  const next = prev.then(fn, fn);
-  // Keep a never-rejecting tail promise for lock chaining & cleanup so rejected `next` never triggers UnhandledPromiseRejection
-  const tail = next.then(
-    () => {},
-    () => {}
-  ).finally(() => {
-    if (threadLocks.get(threadId) === tail) threadLocks.delete(threadId);
-  });
-  threadLocks.set(threadId, tail);
-  return next;
+function withThreadLock(threadId, fn, options) { return threadLocks.run(threadId, fn, options); }
+
+function markThreadActivity(threadId) {
+  if (typeof threadId !== "string") return;
+  const identity = threadIdentities.get(threadId);
+  const value = ++activitySequence;
+  catalogRevision += 1;
+  for (const id of [threadId, identity?.parentThreadId, identity?.rootParentThreadId]) if (id) activityByThread.set(id, value);
+}
+
+function managementBusy(ids) {
+  for (const id of ids) {
+    const st = threads.get(id);
+    if (st?.activeTurnId || st?.hasUnobservedActiveTurn || st?.status === "running" || st?.status === "waiting_input" ||
+        st?.deltaBuffers.size || st?.pendingFileChanges.size || pendingThreadBuffers.has(id) ||
+        [...upstreamRequests.values()].some(request => request.threadId === id)) return true;
+  }
+  return activeAdmissionOps > 0;
+}
+
+function assertManagementIdle(ids) {
+  if (managementBusy(ids)) throw Object.assign(new Error("A thread in the subtree is active"), { statusCode: 409, code: "THREAD_BUSY" });
+}
+
+function finalizeRuntimeIfMatch({ appServerConnId, threadId, expectedRuntimeGen, archived }) {
+  const st = threads.get(threadId);
+  if (!st || managedCodexStore?.getStatus().appServerConnId !== appServerConnId || st.runtimeGeneration !== expectedRuntimeGen) return;
+  st.runtimeUnloaded = true;
+  st.archived = archived === true;
+  st.archiveGen = ++archiveGeneration;
+  st.status = "idle";
+  st.activeTurnId = null;
+  st.hasUnobservedActiveTurn = false;
+  cancelWatchdogTimers(st, "cancelled", { reschedule: false });
+  if (st.archived) {
+    for (const waiter of [...st.waiters]) {
+      cleanupWaiter(st, waiter);
+      waiter.resolve({ threadId, wakeup: "thread_archived", nextCursor: formatCursor(st.nextSeq - 1) });
+    }
+  }
+  markThreadActivity(threadId);
+  catalogRevision += 1;
+}
+
+function legacyBindingIds() {
+  const dir = path.join(STATE_DIR, "bindings");
+  const ids = new Set();
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    if (!entry.isFile() || !/^[a-f0-9]{64}\.json$/.test(entry.name)) continue;
+    try {
+      const value = JSON.parse(fs.readFileSync(path.join(dir, entry.name), "utf8").replace(/^\uFEFF/, ""));
+      if (typeof value === "string") ids.add(value);
+    } catch (error) { if (error.code !== "ENOENT") throw error; }
+  }
+  return ids;
+}
+
+const sessionController = createSessionController({ management: sessionManagement, getStore: () => managedCodexStore,
+  async verifyConfig(store, options) {
+    const remaining = Math.min(1000, (options?.deadlineMs ?? Infinity) - Date.now());
+    if (remaining <= 0 || options?.signal?.aborted) throw Object.assign(new Error("Operation expired before dispatch"), {
+      statusCode: options?.signal?.aborted ? 503 : 408, opId: options?.opId, outcome: "not_dispatched",
+    });
+    let config;
+    try { config = await rpcCall("config/read", { includeLayers: false, cwd: process.cwd() }, remaining); }
+    catch { return store.invalidate("CONFIG_STORE_UNVERIFIED"); }
+    return store.crossCheckConfig(config, options);
+  },
+  lock: withThreadLock, rpc: rpcCall, legacyBound: id => legacyBindingIds().has(id), audit: logDaemon,
+  legacyProtocol: () => typeof codexInitInfo?.codexHome !== "string" && !sessionManagement?.hasKnownStores(),
+  observeArchived: observeArchivedBindings,
+  backfill(store, scope, options) {
+    const local = replayManagementLineage(scope, sessionManagement.readSnapshot(scope, options), options);
+    if (!local.storeVerified) return;
+    const ids = managementLogIds();
+    const known = new Set(local.lineage.map(row => row.threadId));
+    if (local.backfillComplete && ids.every(id => known.has(id) || persistedExclusions.has(id))) return;
+    completeManagementBackfill(store, scope, local, ids, store.readSnapshot(ids, options), options);
+  },
+  runtime: { assertIdle: assertManagementIdle,
+    activity: ids => JSON.stringify(ids.map(id => activityByThread.get(id) ?? 0)),
+    generation: id => threads.get(id)?.runtimeGeneration ?? null, unloadIfMatch: finalizeRuntimeIfMatch },
+});
+
+function persistManagementOwner(threadId, owner) {
+  const scope = managedCodexStore?.verifiedStatus();
+  if (!scope?.storeVerified || !threadIdPattern.test(threadId)) return;
+  try { sessionManagement.verifyOwner(scope, threadId, owner, { explicitlyConfirmed: true }); }
+  catch (error) { logDaemon(`Session owner persistence: ${error.message}`); }
+}
+
+function persistManagementLineage(record) {
+  const store = managedCodexStore;
+  const options = { deadlineMs: Date.now() + 100 };
+  const scope = store?.verifiedStatus(options);
+  try {
+    if (scope?.storeVerified) {
+      sessionManagement.saveLineage(scope, [record], options);
+      return;
+    }
+  } catch (error) { logDaemon(`Session lineage persistence: ${error.message}`); }
+  const recoveryScope = store?.lineageScope();
+  if (!recoveryScope) return;
+  try {
+    const { file, records } = pendingLineage(recoveryScope);
+    records.set(record.threadId, record);
+    writeJsonAtomic(file, { storeKey: recoveryScope.storeKey, records: [...records.values()] });
+  } catch (error) { logDaemon(`Session lineage recovery persistence: ${error.message}`); }
+}
+
+function pendingLineage(scope) {
+  const file = pendingLineageFile(STATE_DIR, scope.storeInstanceId);
+  const entry = fs.lstatSync(file, { throwIfNoEntry: false });
+  if (!entry) return { file, records: new Map() };
+  if (!entry.isFile() || entry.isSymbolicLink()) throw new Error("Unsafe session lineage recovery file");
+  const payload = JSON.parse(fs.readFileSync(file, "utf8"));
+  if (payload.storeKey !== scope.storeKey || !Array.isArray(payload.records)) throw new Error("Invalid session lineage recovery scope");
+  return { file, records: new Map(payload.records.map(record => [record.threadId, record])) };
+}
+
+function replayManagementLineage(scope, local, options) {
+  if (!local.storeVerified) return local;
+  const { file, records } = pendingLineage(scope);
+  if (!records.size) return local;
+  const known = new Set(local.lineage.map(row => row.threadId));
+  const missing = [...records.values()].filter(record => !known.has(record.threadId) && !persistedExclusions.has(record.threadId));
+  if (missing.length) sessionManagement.saveLineage(scope, missing, { ...options, insertOnly: true });
+  fs.unlinkSync(file);
+  return missing.length ? sessionManagement.readSnapshot(scope, options) : local;
 }
 
 function getThreadState(threadId, { recoverCold = false } = {}) {
@@ -1448,7 +1573,7 @@ function getThreadState(threadId, { recoverCold = false } = {}) {
     st = {
       threadId,
       ownerConversationId: isSubagent ? null : (savedOwner?.ownerConversationId ?? null),
-      ownerGen,
+      ownerGen, runtimeGeneration: ++runtimeGeneration, archived: false, runtimeUnloaded: false,
       isSubagent,
       parentThreadId: ident?.parentThreadId ?? null,
       rootParentThreadId: ident?.rootParentThreadId ?? null,
@@ -2259,6 +2384,7 @@ function resolveWaiter(st, waiter, timedOut = false, requestedTimeoutReason = "m
 }
 
 function pushEvent(threadId, level, kind, turnId, data) {
+  markThreadActivity(threadId);
   const st = getThreadState(threadId);
   const nowMs = Date.now();
   const nowIso = new Date(nowMs).toISOString();
@@ -2769,11 +2895,12 @@ function sendJsonRpcAsync(obj) {
   });
 }
 
-function rpcCall(method, params, timeoutMs = 30000) {
+function rpcCall(method, params, timeoutMs = 30000, onLate) {
   const id = rpcNextId++;
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
       pendingRpc.delete(id);
+      if (onLate) lateRpcTrackers.set(id, onLate);
       const err = new Error(`RPC timeout (${timeoutMs}ms) on ${method}`);
       err.code = "RPC_TIMEOUT";
       reject(err);
@@ -2792,7 +2919,10 @@ function rpcCall(method, params, timeoutMs = 30000) {
       clearTimeout(timer);
       if (pendingRpc.has(id)) {
         pendingRpc.delete(id);
-        if (!e.beforeWrite) e.outcomeUnknown = true;
+        if (!e.beforeWrite) {
+          e.outcomeUnknown = true;
+          if (onLate) lateRpcTrackers.set(id, onLate);
+        }
         reject(e);
       }
     });
@@ -3363,7 +3493,10 @@ function commitManagedRootIdentity(threadId, meta = {}) {
     updatedAtIso: nowIso,
   });
   catalogRevision += 1;
-  if (sourceVerified !== false) clearPersistedExclusion(threadId);
+  if (sourceVerified !== false) {
+    clearPersistedExclusion(threadId);
+    persistManagementLineage({ threadId, rootThreadId: threadId, origin: "codex" });
+  }
 }
 
 function commitManagedSubagent(threadId, meta) {
@@ -3417,6 +3550,7 @@ function commitManagedSubagent(threadId, meta) {
   });
   catalogRevision += 1;
   clearPersistedExclusion(threadId);
+  if (parentThreadId && rootParentThreadId) persistManagementLineage({ threadId, rootThreadId: rootParentThreadId, parentThreadId, origin: "codex" });
 
   const st = getThreadState(threadId);
   st.isSubagent = true;
@@ -3735,6 +3869,25 @@ function computeBufferedActivityView(threadId, resData, existingSt) {
 function handleServerNotification(msg) {
   const method = msg.method;
   const p = msg.params || {};
+  const affectedId = p.threadId || p.thread?.id;
+  markThreadActivity(affectedId);
+  if (method === "thread/closed" || method === "thread/archived") {
+    if (typeof affectedId !== "string") return;
+    const connection = managedCodexStore?.getStatus().appServerConnId;
+    const generation = threads.get(affectedId)?.runtimeGeneration;
+    if (!managedCodexStore?.getStatus().storeVerified) return;
+    void withThreadLock(affectedId, async () => {
+      if (connection !== managedCodexStore?.getStatus().appServerConnId) return;
+      if (method === "thread/archived") {
+        const read = managedCodexStore.readThread(affectedId);
+        if (read.rowStatus !== "present" || read.row?.archived !== true) return;
+        observeArchivedBindings(managedCodexStore.getStatus(), new Map([[affectedId, read]]));
+      }
+      if ((await sessionController.loadedThreads()).has(affectedId)) return;
+      finalizeRuntimeIfMatch({ appServerConnId: connection, threadId: affectedId, expectedRuntimeGen: generation, archived: method === "thread/archived" });
+    }).catch(err => logDaemon(`Session notification recheck: ${err.message}`));
+    return;
+  }
 
   // Always handle serverRequest/resolved immediately across BOTH buffered upstreamRequests and active pendingServerRequests
   if (method === "serverRequest/resolved") {
@@ -3784,7 +3937,14 @@ function handleServerNotification(msg) {
     const th = p.thread || {};
     const tid = th.id || p.threadId || null;
     if (!tid) return;
+    const priorRuntime = threads.get(tid);
+    if (priorRuntime) {
+      priorRuntime.runtimeGeneration = ++runtimeGeneration;
+      priorRuntime.runtimeUnloaded = false;
+      priorRuntime.archived = false;
+    }
     const parsedSource = parseSessionSource(th.source);
+    if (parsedSource.parentThreadId) markThreadActivity(parsedSource.parentThreadId);
     const existingIdent = threadIdentities.get(tid);
 
     if (parsedSource.kind === "internal_ignored") {
@@ -4531,6 +4691,7 @@ const SUPPORTED_SERVER_REQUESTS = new Set([
 function handleServerRequest(msg) {
   const method = msg.method;
   const p = msg.params || {};
+  markThreadActivity(p.threadId);
   const reqKey = makeUpstreamReqKey(codexConnGen, msg.id);
 
   // Single lifecycle entry per (connection, rpcId-type, rpcId): exact per-connection dedup
@@ -5013,6 +5174,7 @@ async function startCodexProcess() {
   }
   let registered = false;
   codexProc.once("exit", () => {
+    lateRpcTrackers.clear();
     store.invalidate("APP_SERVER_EXITED");
     if (registered) {
       try { sessionManagement.markConnectionExited(appServerConnId); }
@@ -5077,6 +5239,11 @@ async function startCodexProcess() {
       } else {
         resolve(msg.result);
       }
+    } else if (msg.id !== undefined && lateRpcTrackers.has(msg.id)) {
+      const onLate = lateRpcTrackers.get(msg.id);
+      lateRpcTrackers.delete(msg.id);
+      if (msg.error) onLate(null, Object.assign(new Error(msg.error.message), { rpcError: msg.error }));
+      else onLate(msg.result, null);
     } else if (msg.method) {
       handleServerNotification(msg);
     }
@@ -5255,7 +5422,211 @@ function withPreferredModel(body, selection, defaults = {}, inheritedModel) {
 
 function currentPanelThread(scope) {
   const bound = preferences.bound(scope.owner);
+  if (!bound && sessionManagement?.getBinding(scope.owner)) return null;
   return scope.threadIds.includes(bound) ? bound : scope.anchor;
+}
+
+function managementRpcTimeout() {
+  const configured = Number(process.env.CODEX_BRIDGE_MANAGEMENT_RPC_MS ?? 20_000);
+  return Number.isSafeInteger(configured) && configured >= 100 && configured <= 20_000 ? configured : 20_000;
+}
+
+function authorizeManagePanel(ticket, threadId) {
+  const scope = panelAccess.scope(ticket, threadId);
+  if (scope.cap !== "manage") throw Object.assign(new Error("A managing panel ticket is required"), { statusCode: 403, code: "MANAGE_FORBIDDEN" });
+  return scope;
+}
+
+function managementError(err) {
+  return Object.fromEntries(["opId", "outcome", "code", "descendants", "observedState", "stillBlocking"].filter(key => err[key] !== undefined).map(key => [key, err[key]]));
+}
+
+function managementLogIds() {
+  return fs.readdirSync(LOGS_DIR, { withFileTypes: true }).filter(entry => entry.isFile() && entry.name.endsWith(".jsonl"))
+    .map(entry => entry.name.slice(0, -6)).filter(id => threadIdPattern.test(id));
+}
+
+function completeManagementBackfill(store, scope, local, logIds, codex, options) {
+  if (codex.codexMetaVersion && [...codex.reads.values()].every(read => read.columns.includes("source"))) {
+    const already = new Map(local.lineage.map(row => [row.threadId, row]));
+    const missingLogs = logIds.filter(id => !already.has(id) && !persistedExclusions.has(id));
+    if (!missingLogs.length && local.backfillComplete) return;
+    const priorPartitions = sessionManagement.foreignLineageIds(scope, options);
+    const eligible = new Map(missingLogs.filter(id => !priorPartitions.has(id)).map(id => [id,
+      parseSessionSource(codex.reads.get(id)?.row?.source)]));
+    let frontier = [...eligible.values()].map(source => source.parentThreadId).filter(Boolean);
+    for (let depth = 0; depth < 8 && frontier.length; depth++) {
+      const missing = [...new Set(frontier)].filter(id => !eligible.has(id) && !already.has(id) && !priorPartitions.has(id) && !persistedExclusions.has(id));
+      if (!missing.length) break;
+      const ancestors = store.readSnapshot(missing, options);
+      if (!ancestors.codexMetaVersion) return;
+      frontier = [];
+      for (const id of missing) {
+        const source = parseSessionSource(ancestors.reads.get(id)?.row?.source);
+        if (source.kind === "subagent_spawn") {
+          eligible.set(id, source);
+          if (source.parentThreadId) frontier.push(source.parentThreadId);
+        }
+      }
+    }
+    const records = [];
+    for (const [id, source] of eligible) {
+      if (source.kind === "top_level") {
+        const root = { threadId: id, rootThreadId: id, origin: "codex" };
+        records.push(root);
+        already.set(id, root);
+      }
+    }
+    for (let depth = 0; depth < 8; depth++) {
+      let added = 0;
+      for (const [id, source] of eligible) {
+        if (already.has(id) || source.kind !== "subagent_spawn") continue;
+        const parent = already.get(source.parentThreadId);
+        if (!parent || parent.revokedAt) continue;
+        const edge = { threadId: id, rootThreadId: parent.rootThreadId, parentThreadId: source.parentThreadId, origin: "codex" };
+        already.set(id, edge);
+        records.push(edge);
+        added += 1;
+      }
+      if (!added) break;
+    }
+    if (records.length || !local.backfillComplete) {
+      sessionManagement.saveLineage(scope, records, { ...options, insertOnly: true, backfillComplete: true });
+    }
+  }
+}
+
+function observeArchivedBindings(scope, reads, options) {
+  if (![...reads.values()].some(read => read.row?.archived === true)) return;
+  for (const row of sessionManagement.readSnapshot(scope, options).bindings ?? []) {
+    const read = reads.get(row.threadId);
+    if (row.status === "active" && read?.row?.archived === true) {
+      sessionManagement.clearBoundIfMatch(scope, row.owner, row.threadId, row.bindingGen, read, options);
+    }
+  }
+}
+
+function usageCatalog(scope, local) {
+  return { storeInstanceId: scope.storeInstanceId, localMgmtVersion: local.localMgmtVersion, backfillComplete: local.backfillComplete,
+    verifiedLineage: local.lineage.map(row => ({ threadId: row.threadId, rootThreadId: row.rootThreadId,
+      parentThreadId: row.parentThreadId, revokedAt: row.revokedAt })) };
+}
+
+async function sessionCatalog(owner) {
+  const store = managedCodexStore;
+  const scope = store?.verifiedStatus();
+  if (!scope?.storeVerified) return null;
+  const logIds = managementLogIds();
+  const candidates = [...new Set([...logIds, ...threadIdentities.keys()])];
+  const codex = store.readSnapshot(candidates);
+  let local = replayManagementLineage(scope, sessionManagement.readSnapshot(scope));
+  if (!local.storeVerified) return null;
+  if (!codex.codexMetaVersion) return usageCatalog(scope, local);
+  completeManagementBackfill(store, scope, local, logIds, codex);
+  observeArchivedBindings(scope, codex.reads);
+  local = sessionManagement.readSnapshot(scope);
+  const renames = new Map(local.renames.map(row => [row.threadId, row]));
+  const archives = new Set(local.archives.map(row => row.threadId));
+  const bound = new Set(local.bindings.filter(row => row.status === "active").map(row => row.threadId));
+  const leased = new Set(local.leases.map(row => row.threadId));
+  const owners = new Map(local.owners.map(row => [row.threadId, row.ownerConversationId]));
+  const legacyBound = legacyBindingIds();
+  const fenced = new Set(local.pendingOps.flatMap(op => [op.threadId, ...(op.observedState?.descendants ?? [])]));
+  const sessionMeta = Object.create(null);
+  const roots = local.lineage.filter(row => row.revokedAt === null && row.threadId === row.rootThreadId);
+  const alternateNames = new Map();
+  await Promise.all(roots.map(async ({ threadId }) => {
+    const read = codex.reads.get(threadId);
+    if (read?.rowStatus !== "present" || ["legacy", "paginated"].includes(read.row.history_mode)) return;
+    try {
+      const data = await rpcCall("thread/read", { threadId, includeTurns: false }, 900);
+      if (typeof data?.thread?.name === "string") alternateNames.set(threadId, data.thread.name);
+    } catch {}
+  }));
+  for (const row of roots) {
+    if (row.revokedAt !== null || row.threadId !== row.rootThreadId) continue;
+    const read = codex.reads.get(row.threadId);
+    const codexRow = read?.row;
+    const rename = renames.get(row.threadId);
+    const belongs = owners.get(row.threadId) === owner;
+    const subtree = local.lineage.filter(item => item.rootThreadId === row.threadId && item.revokedAt === null).map(item => item.threadId);
+    const idle = !subtree.some(id => fenced.has(id)) && !managementBusy(subtree);
+    sessionMeta[row.threadId] = { archived: codexRow?.archived === true || archives.has(row.threadId),
+      name: codexRow?.displayName ?? alternateNames.get(row.threadId) ?? (read?.rowStatus === "absent_confirmed" && rename?.source === "local_only" ? rename.name : null),
+      owned: belongs, idle, historyEligible: !bound.has(row.threadId) && !leased.has(row.threadId) && !legacyBound.has(row.threadId) };
+  }
+  const binding = local.bindings.find(row => row.owner === owner);
+  return { ...usageCatalog(scope, local), codexMetaVersion: codex.codexMetaVersion,
+    sessionMeta, codexRows: [...codex.reads.values()].filter(item => item.rowStatus === "present").map(({ row }) => ({
+      id: row.id, cwd: row.cwd, model: row.model, source: row.source, agentNickname: row.agent_nickname, agentRole: row.agent_role,
+    })),
+    bindingGen: binding?.bindingGen ?? 0, bindingThreadId: binding?.status === "active" ? binding.threadId : null };
+}
+
+async function handleSessionManagementApi(req, res, pathname, auth) {
+  if (req.method !== "POST") return false;
+  const panel = pathname.startsWith("/panel/");
+  const action = pathname.split("/").at(-1);
+  const operation = pathname.match(/^\/ops\/([A-Za-z0-9_-]{1,128})\/reconcile$/);
+  const manage = (pathname === `/${action}` || pathname === `/panel/${action}`) && sessionActions.has(action);
+  const history = pathname === "/manage/history";
+  const grant = pathname === "/panel/manage-grant";
+  const lease = pathname === "/panel/lease";
+  const unbind = pathname === "/panel/unbind";
+  if (!manage && !history && !grant && !operation && !lease && !unbind) return false;
+  const panelAuth = auth.startsWith("Panel ");
+  const usePanel = (manage && panel) || lease || unbind || (operation && panelAuth);
+  if (usePanel ? !panelAuth : auth !== `Bearer ${authToken}`) {
+    jsonResponse(res, usePanel ? 403 : 401, { error: "No session management authorization" });
+    return true;
+  }
+  const abort = new AbortController();
+  const disconnected = () => abort.abort();
+  res.once("close", disconnected);
+  try {
+    if (!codexReady) throw Object.assign(new Error("Bridge app-server is not ready"), { statusCode: 503, code: "STORE_UNVERIFIED" });
+    const body = await readJsonBody(req);
+    if (grant) {
+      const owner = normalizeConversationId(body.ownerConversationId);
+      const { scope } = await sessionController.getAuthority();
+      const result = await withThreadLock(body.threadId, () => {
+        if (!owner || typeof body.threadId !== "string" || sessionManagement.getOwner(scope, body.threadId)?.ownerConversationId !== owner) {
+          throw Object.assign(new Error("Thread ownership is unverified"), { statusCode: 403, code: "MANAGE_FORBIDDEN" });
+        }
+        return { ticket: panelAccess.issue(owner, body.threadId, "manage") };
+      }, { deadlineMs: Date.now() + 3000, signal: abort.signal });
+      jsonResponse(res, 200, result);
+    } else if (lease || unbind) {
+      if (!threadIdPattern.test(body.threadId ?? "")) throw Object.assign(new Error("Invalid thread ID"), { statusCode: 400 });
+      const result = await withThreadLock(body.threadId, async () => {
+        const options = { deadlineMs: Date.now() + 2000, signal: abort.signal };
+        const { scope } = await sessionController.getAuthority({ options });
+        const { owner } = authorizeManagePanel(auth.slice(6), body.threadId);
+        if (sessionManagement.getOwner(scope, body.threadId, options)?.ownerConversationId !== owner) throw Object.assign(new Error("Thread ownership is unverified"), { statusCode: 403 });
+        if (options.signal.aborted || Date.now() >= options.deadlineMs) throw Object.assign(new Error("Operation expired before dispatch"), {
+          statusCode: options.signal.aborted ? 503 : 408, outcome: "not_dispatched",
+        });
+        if (lease) {
+          const leaseMs = body.leaseMs ?? 60_000;
+          if (!Number.isSafeInteger(leaseMs) || leaseMs < 1000 || leaseMs > 300_000) throw Object.assign(new Error("Invalid lease duration"), { statusCode: 400 });
+          return { changed: sessionManagement.changeLease(scope, body.threadId, {
+            holderId: body.holderId, ownerConversationId: owner, expiresAt: body.release === true ? null : Date.now() + leaseMs,
+          }, options) };
+        }
+        if (!Number.isSafeInteger(body.bindingGen) || body.bindingGen < 1) throw Object.assign(new Error("Invalid binding generation"), { statusCode: 400 });
+        return { changed: sessionManagement.unbind(scope, owner, body.threadId, body.bindingGen, options) };
+      }, { deadlineMs: Date.now() + 3000, signal: abort.signal });
+      jsonResponse(res, 200, result);
+    } else {
+      const context = usePanel ? { mode: "panel", ticket: auth.slice(6) } : { mode: history || (operation && req.headers["x-management-origin"] === "sidecar-history") ? "history" : "cli" };
+      const result = operation ? await sessionController.reconcile(operation[1], context, authorizeManagePanel, { signal: abort.signal }) :
+        await sessionController.manage(history ? body.action : action, body, context, authorizeManagePanel, { signal: abort.signal, rpcTimeoutMs: managementRpcTimeout() });
+      jsonResponse(res, result?.outcome === "unknown" ? 409 : result?.outcome === "failed" ? 409 : 200, result);
+    }
+  } catch (error) {
+    if (!res.destroyed && !res.writableEnded) jsonResponse(res, error.statusCode || 500, { error: error.message, ...managementError(error) });
+  } finally { res.off("close", disconnected); }
+  return true;
 }
 
 function rememberBinding(st) {
@@ -6282,7 +6653,7 @@ async function handleApi(req, res) {
       pid: process.pid,
       instanceId: INSTANCE_ID,
       protocolVersion: PROTOCOL_VERSION,
-      capabilities: { hookPoll: true, inbox: true, stallWatchdog: true, serviceTier: true },
+      capabilities: { hookPoll: true, inbox: true, stallWatchdog: true, serviceTier: true, sessionManagement: Boolean(sessionManagement) },
       codexBin,
       codexInitInfo,
       activeThreads: Array.from(threads.values()).filter((t) => t.status === "running" || t.status === "waiting_input").length,
@@ -6291,6 +6662,7 @@ async function handleApi(req, res) {
   }
 
   const auth = req.headers.authorization || "";
+  if (await handleSessionManagementApi(req, res, url.pathname, auth)) return;
 
   // Dedicated least-privilege Hook route: accepts ONLY hookToken; empty probes do NOT extend idle TTL
   if (url.pathname === "/hook/poll" && req.method === "POST") {
@@ -6420,6 +6792,11 @@ async function handleApi(req, res) {
         classifications,
         pendingRequestCounts,
       };
+      const sessionState = await sessionCatalog(finalScope.owner);
+      if (sessionState && catalogRevision !== snapshotCatalogRevision) return jsonResponse(res, 409, { code: "PANEL_RETRYABLE", error: "会话活动正在更新，请稍候重试。" });
+      if (sessionState && currentPanelThread(finalScope) !== finalCurrentThreadId) {
+        return jsonResponse(res, 409, { code: "PANEL_RETRYABLE", error: "面板绑定正在更新，请稍候重试。" });
+      }
       return jsonResponse(res, 200, {
         globalReadSupported: true,
         catalogRevision: snapshotCatalogRevision,
@@ -6431,6 +6808,8 @@ async function handleApi(req, res) {
         currentEffort: boundSel.effort,
         ...(Object.hasOwn(boundSel, "serviceTier") ? { currentServiceTier: boundSel.serviceTier } : {}),
         daemonInstanceId: INSTANCE_ID,
+        ...(typeof codexInitInfo?.codexHome === "string" || sessionManagement?.hasKnownStores() ? { managementConfigured: true } : {}),
+        ...(sessionState || {}),
         selection: preferences.selection(finalScope.owner, finalCurrentThreadId),
         defaults: preferences.settings(),
       });
@@ -6737,6 +7116,7 @@ async function handleApi(req, res) {
       }
 
       const out = await withThreadLock(body.threadId, async () => {
+        sessionController.assertNotArchived(body.threadId);
         // Re-check inside lock before issuing RPC (P0 #1)
         const lockIdentBefore = threadIdentities.get(body.threadId);
         if (isSubagentOrIgnoredKind(lockIdentBefore?.kind)) {
@@ -7167,6 +7547,7 @@ async function handleApi(req, res) {
           if (oldOwner) refreshConversationFlags(oldOwner);
           refreshConversationFlags(st.ownerConversationId);
         }
+        if (body.claimOwner && sourceVerified && reqConvId && st.ownerConversationId === reqConvId) persistManagementOwner(st.threadId, reqConvId);
         syncIdentityMetadata(st);
 
         appendThreadLog(st, {
@@ -7247,9 +7628,18 @@ async function handleApi(req, res) {
 
       activeAdmissionOps += 1;
       let resData;
+      const abort = new AbortController();
+      const detached = () => abort.abort();
+      const opId = crypto.randomUUID();
+      res.once("close", detached);
+      if (res.destroyed) abort.abort();
       try {
-        resData = await rpcCall("thread/fork", params);
+        resData = await withThreadLock(body.threadId, () => {
+          if (threadIdentities.get(body.threadId) !== srcIdent) throw settingsChanged();
+          return sessionController.forkSource(body.threadId, params, { timeoutMs: managementRpcTimeout(), signal: abort.signal, opId });
+        }, { deadlineMs: Date.now() + 3000, signal: abort.signal, opId });
       } finally {
+        res.off("close", detached);
         activeAdmissionOps = Math.max(0, activeAdmissionOps - 1);
       }
       const newThreadId = resData.thread?.id || resData.threadId || resData.id;
@@ -7366,9 +7756,9 @@ async function handleApi(req, res) {
         return jsonResponse(res, 400, { error: "threadId and prompt required" });
       }
       checkTierInput(requested);
-      assertControllableManagedRoot(requested.threadId, "send");
       validateMode(requested.mode);
       const out = await withThreadLock(requested.threadId, async () => {
+        sessionController.assertNotArchived(requested.threadId);
         // R4 P0 #2: Recheck authority inside lock and fence in-flight RPC commit with routingGen
         assertControllableManagedRoot(requested.threadId, "send");
         const capturedRoutingGen = getThreadRoutingGen(requested.threadId);
@@ -7386,8 +7776,8 @@ async function handleApi(req, res) {
       }
       checkTierInput(body);
       if (Object.hasOwn(body, "serviceTier") && !body.fallbackSend) return jsonResponse(res, 400, { error: "serviceTier requires fallbackSend" });
-      assertControllableManagedRoot(body.threadId, "steer");
       const out = await withThreadLock(body.threadId, async () => {
+        sessionController.assertNotArchived(body.threadId);
         // R4 P0 #2: Recheck authority inside lock and fence in-flight steer & fallback turn/start with routingGen
         assertControllableManagedRoot(body.threadId, "steer");
         const capturedRoutingGen = getThreadRoutingGen(body.threadId);
@@ -7735,7 +8125,7 @@ async function handleApi(req, res) {
     const code = err.statusCode || 500;
     logDaemon(`API error (${code}) on ${req.method} ${url.pathname}: ${err.stack || err.message}`);
     if (!res.writableEnded && !res.destroyed) {
-      return jsonResponse(res, code, { error: err.message || String(err), ...(err.extra || {}) });
+      return jsonResponse(res, code, { error: err.message || String(err), ...managementError(err), ...(err.extra || {}) });
     }
   }
 }
