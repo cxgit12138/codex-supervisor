@@ -2,6 +2,24 @@
 
 All notable changes to **Codex Supervisor** are documented in this file.
 
+## [1.5.2] - 2026-12-05
+
+- **Session Management (Archive / Unarchive / Rename) with Bidirectional Codex Sync**:
+  - Added full session lifecycle management for verified supervised root sessions in both the Sidecar panel and CLI (`codex-ctl.mjs archive <threadId>`, `unarchive <threadId>`, `rename <threadId> --name <name>`), syncing bidirectionally with Codex (`thread/archive`, `thread/unarchive`, `thread/name/set`, and `~/.codex/state_5.sqlite`) across both `legacy` (`threads.title`) and `paginated` (`threads.name`) history modes.
+  - Preserves all local supervised logs and verified lineage (`session-mgmt.sqlite`), keeping the **365-day Token Usage heatmap** invariant across archive, unarchive, rename, and upgrades (no physical delete).
+  - Automatically backfills and syncs pre-upgrade Codex-archived/renamed sessions on first start, follows online and offline Codex Desktop changes, and invalidates stale bindings cleanly when a bound thread is archived.
+  - Built crash-safe, single-transaction state persistence (`lib/codex-store.mjs`, `lib/session-management.mjs`, `lib/process-generation.mjs`, `lib/thread-lock.mjs`) with startup-controlled Store binding & `config/read` drift detection, OS process-generation exit verification, `fork_source` fences, 4-way late RPC settlement (including `thread/archive` writer-lock partial handling), 5-tuple consistent dual-store reads, and 4-gate downgrade safety checks.
+- **Sleek Sidecar Session Drawer, Offline Browsing & On-Demand Bridge Startup**:
+  - Moved the `未归档 | 已归档` view switcher cleanly inline into the drawer header next to `会话`, kept resting session rows uncluttered with full-width titles, and revealed crisp hover-swap SVG action icons (Rename / Archive / Unarchive) right over the timestamp slot.
+  - Made the keyboard-accessible action bar visually hidden at rest (revealing cleanly on `Tab` focus with deduplicated status text), added a top-level `#rename-dialog` (`F2` shortcut) with same-source synchronous validation (`/session-name.js`), tucked Home `解除绑定` and `已归档` links neatly into section headers, and upgraded `#panel-toast` above the drawer (`z-index: 80`) with auto-dismiss timers, a `×` close button, focus restoration, and concurrent sync isolation. Archiving stays in `未归档` for uninterrupted batch cleanup.
+  - Fixed offline Sidecar browsing so both `未归档` and `已归档` views open immediately without Bridge running, enabled on-demand detached Bridge startup on authenticated (`X-Sidecar-Token`) management actions (with fast-fail on abnormal child exit), and enabled managing idle bound root sessions and unbinding from Home in Antigravity's shared Sidecar mode while enforcing full local + upstream Codex idle checks.
+- **Manual Update Check UX & Windows Reliability**:
+  - Clicking **检查更新** in Sidecar Settings now opens the update dialog immediately when a newer stable release is found, adds an inline **查看更新** button (including for ignored versions), and preserves cross-conversation sync and race safety.
+  - Hardened Windows `daemon.lock` recovery (`win-pipe-v2` with NTFS atomic `linkSync` publishing and padded in-place takeover under the OS-kernel named pipe) so hard-killed Bridge daemons (e.g., after Antigravity plugin reload/restart) recover automatically without manual lock deletion, while preserving mixed-version safety for legacy locks.
+  - Documented the Windows Sidecar directory-lock requirement (exit Antigravity or disable the plugin before CLI/ZIP upgrade) in `README.md` and the update dialog.
+- **Upgrade Notes**:
+  - On Windows, exit Antigravity (or disable `codex-supervisor` in Plugins Manager) before running `agy plugin install` or extracting a release ZIP, then re-enable/reopen Antigravity.
+
 ## [1.5.1] - 2026-12-03
 
 - **Per-Conversation & Global Service Tier Controls (Fast / Ultra Fast / Future Speed Tiers)**:
