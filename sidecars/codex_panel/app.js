@@ -169,16 +169,25 @@ function chatRenderer(selectThread, refresh, replyActions, treeActions = {}) {
     if (!enabled) return;
     const root = actionRoot(state.selectedActionRootId);
     $("session-action-target").textContent = root ? rootLabel(root) : "会话操作";
+    const reasons = {};
     for (const [name, action] of [["rename", "rename"], ["archive", (root ? root.archived : archived) ? "unarchive" : "archive"]]) {
       const button = $(`tree-${name}-action`);
       button.dataset.action = action;
       button.textContent = actions[action];
       button.setAttribute("aria-label", root ? `${actions[action]} ${rootLabel(root)}` : actions[action]);
       const { reason } = actionAvailability(root, action);
+      reasons[name] = reason || "";
       button.setAttribute("aria-disabled", String(Boolean(reason)));
-      $(button.getAttribute("aria-describedby")).textContent = reason || "";
+      $(button.getAttribute("aria-describedby")).textContent = reasons[name];
     }
+    $("tree-archive-reason")?.classList.toggle("is-dup", Boolean(reasons.archive && reasons.archive === reasons.rename));
   }
+
+  const ROW_ACTION_ICONS = {
+    rename: '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11.3 2.7a1.5 1.5 0 0 1 2.1 2.1L5.8 12.4 2.5 13.5l1.1-3.3 7.7-7.5z"/></svg>',
+    archive: '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="2.5" width="12" height="3" rx="0.8"/><path d="M3.2 5.5v7a1 1 0 0 0 1 1h7.6a1 1 0 0 0 1-1v-7M6.5 8.8h3"/></svg>',
+    unarchive: '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="2.5" width="12" height="3" rx="0.8"/><path d="M3.2 5.5v7a1 1 0 0 0 1 1h7.6a1 1 0 0 0 1-1v-7M8 11.4V7.6M6.3 9.2 8 7.5l1.7 1.7"/></svg>',
+  };
 
   function selectActionRoot(id) {
     if (!actionRoot(id) || state.selectedActionRootId === id) return;
@@ -197,12 +206,14 @@ function chatRenderer(selectThread, refresh, replyActions, treeActions = {}) {
 
   function rowManagementButtons(root) {
     if (!state.data?.sessionManagement || !root.sessionActions) return "";
-    return ["rename", root.archived ? "unarchive" : "archive"].map(action => {
+    const buttons = ["rename", root.archived ? "unarchive" : "archive"].map(action => {
       const { reason } = actionAvailability(root, action);
-      if (reason && !(root.archived && action === "rename")) return "";
+      if (reason) return "";
       const label = `${actions[action]} ${rootLabel(root)}`;
-      return `<button type="button" class="tree-row-action" tabindex="-1" data-row-action="${action}" data-action-root="${esc(root.threadId)}" aria-label="${esc(label)}" aria-disabled="${Boolean(reason)}" title="${esc(reason || label)}">${actions[action]}</button>`;
-    }).join("");
+      const tip = action === "rename" ? `${actions[action]} (F2)` : actions[action];
+      return `<button type="button" class="tree-row-action" tabindex="-1" data-row-action="${action}" data-action-root="${esc(root.threadId)}" aria-label="${esc(label)}" aria-disabled="false" title="${esc(tip)}">${ROW_ACTION_ICONS[action]}</button>`;
+    }).filter(Boolean);
+    return buttons.length ? `<span class="tree-row-actions">${buttons.join("")}</span>` : "";
   }
 
   // ---------- Right-Side Slide-Out Drawer Layout & Focus Management ----------

@@ -69,12 +69,20 @@
     </section>
     <div>
       <section>
-        <h2>当前对话 <span id="binding-badge" class="scope-badge">待派单</span></h2>
+        <h2>
+          <span class="home-heading-main">当前对话 <span id="binding-badge" class="scope-badge">待派单</span></span>
+          <button type="button" id="unbind-session" class="home-inline-link" hidden>解除绑定</button>
+        </h2>
         <button type="button" id="current-card" hidden><i id="current-dot" class="dot"></i><span class="session-label"><strong id="current-name"></strong><small id="current-meta"></small></span><span class="enter">进入<svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="m6 4 4 4-4 4"/></svg></span></button>
-        <button type="button" id="unbind-session" class="session-action-btn" hidden>解除绑定</button>
         <p id="unbound">尚未关联 Codex 会话，左侧发送任务后自动绑定</p>
       </section>
-      <section><h2>最近监管会话</h2><div id="recent"></div><button type="button" id="session-history" class="session-action-btn" hidden>查看会话历史</button></section>
+      <section>
+        <h2>
+          <span>最近监管会话</span>
+          <button type="button" id="session-history" class="home-inline-link" hidden>全部会话</button>
+        </h2>
+        <div id="recent"></div>
+      </section>
     </div>
   </section>
   <section id="prefs" hidden>
@@ -164,7 +172,13 @@
         aria-hidden="true"
       >
         <div class="drawer-header">
-          <span class="drawer-title">会话</span>
+          <div class="drawer-heading">
+            <span class="drawer-title">会话</span>
+            <div id="session-view-mode" class="session-view-mode segmented" role="group" aria-label="会话视图" hidden>
+              <button type="button" id="tree-active-view" class="seg-btn" aria-pressed="true">未归档</button>
+              <button type="button" id="tree-archive-view" class="seg-btn" aria-pressed="false">已归档</button>
+            </div>
+          </div>
           <div class="drawer-actions">
             <button type="button" id="drawer-search-btn" class="drawer-icon-btn" title="搜索会话" aria-label="搜索会话" aria-expanded="false">
               <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true">
@@ -199,16 +213,14 @@
           </div>
         </div>
 
-        <div id="session-view-mode" class="session-view-mode segmented" role="group" aria-label="会话视图" hidden>
-          <button type="button" id="tree-active-view" class="seg-btn" aria-pressed="true">未归档</button>
-          <button type="button" id="tree-archive-view" class="seg-btn" aria-pressed="false">已归档</button>
-        </div>
         <div id="session-tree" class="session-tree" role="tree" aria-label="项目与会话树"></div>
         <div id="session-action-bar" class="session-action-bar" role="group" aria-labelledby="session-action-target" hidden>
-          <strong id="session-action-target"></strong>
-          <div class="session-action-buttons">
-            <button type="button" id="tree-rename-action" class="session-action-btn" aria-keyshortcuts="F2" aria-describedby="tree-rename-reason">重命名</button>
-            <button type="button" id="tree-archive-action" class="session-action-btn" aria-describedby="tree-archive-reason">归档</button>
+          <div class="session-action-top">
+            <strong id="session-action-target"></strong>
+            <div class="session-action-buttons">
+              <button type="button" id="tree-rename-action" class="session-action-btn" aria-keyshortcuts="F2" aria-describedby="tree-rename-reason">重命名</button>
+              <button type="button" id="tree-archive-action" class="session-action-btn" aria-describedby="tree-archive-reason">归档</button>
+            </div>
           </div>
           <small id="tree-rename-reason"></small>
           <small id="tree-archive-reason"></small>
