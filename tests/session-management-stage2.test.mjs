@@ -272,6 +272,17 @@ test("Bridge and native Sidecar enforce management eligibility, fork fences, fre
     assert.equal((await api("/panel/lease", { threadId: owned, holderId: "window-a" }, `Panel ${manageGrant}`)).data.changed, true);
     assert.equal((await shared.send("archive_session", { threadId: owned }, { header: true, conversationId: "owner-a" })).data.code, "THREAD_IN_USE");
     assert.equal((await api("/panel/lease", { threadId: owned, holderId: "window-a", release: true }, `Panel ${manageGrant}`)).data.changed, true);
+    const historyChild = "active-history-child";
+    sql(db => db.prepare("INSERT INTO threads(id,source) VALUES (?,?)").run(historyChild,
+      JSON.stringify({ subAgent: { threadSpawn: { parentThreadId: "cold-root" } } })));
+    fs.writeFileSync(path.join(state, "logs", `${historyChild}.jsonl`), "");
+    for (const [threadId, active] of [[owned, owned], ["cold-root", historyChild]]) {
+      debug({ active });
+      const result = await shared.send("rename_session", { threadId, name: "Blocked by upstream activity" }, { header: true, conversationId: "owner-a" });
+      assert.equal(result.status, 409, JSON.stringify(result));
+      assert.equal(result.data.code, "THREAD_BUSY");
+    }
+    debug({});
 
     const fresh1 = (await api("/panel/scope", {}, `Panel ${readGrant}`)).data;
     sql(db => db.prepare("UPDATE threads SET title='Desktop right after Bridge' WHERE id = ?").run(owned));

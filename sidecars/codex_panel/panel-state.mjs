@@ -1981,6 +1981,7 @@ export async function buildPanelState(data = {}, opts = {}) {
     totalPages,
     pageReset ? 1 : 0,
     data.pageToken ? (pageToken || "") : "",
+    opts.sessionManagement && JSON.stringify(opts.sessionManagement),
     home && JSON.stringify(home),
   ].join("|");
 
@@ -2005,6 +2006,7 @@ export async function buildPanelState(data = {}, opts = {}) {
     totalPages,
     pageToken,
     pageReset,
+    ...(opts.sessionManagement ? { sessionManagement: opts.sessionManagement, archivedView: data.archived === true } : {}),
     ...(home ? { home } : {}),
   };
 }

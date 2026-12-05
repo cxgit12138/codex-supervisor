@@ -188,14 +188,17 @@ export function createSessionController({ management, getStore, verifyConfig, lo
         }
         const root = local.lineage.find(row => row.threadId === threadId && row.rootThreadId === threadId && row.revokedAt === null);
         if (!root) throw error(409, "ROOT_UNVERIFIED", "Target is not a verified managed root");
-        const discovered = action === "archive" || action === "unarchive" ? store.discoverDescendants(threadId, options) : [];
+        const checkSubtree = action !== "rename" || context.mode === "history";
+        const discovered = checkSubtree ? store.discoverDescendants(threadId, options) : [];
         if (discovered === null) throw error(503, "LINEAGE_UNAVAILABLE", "Could not verify the Codex subtree");
-        const descendants = action === "rename" ? [] : [...new Set([...local.lineage.filter(row => row.rootThreadId === threadId && row.threadId !== threadId && row.revokedAt === null)
+        const subtree = !checkSubtree ? [] : [...new Set([...local.lineage.filter(row => row.rootThreadId === threadId && row.threadId !== threadId && row.revokedAt === null)
           .map(row => row.threadId), ...discovered])];
+        const descendants = action === "rename" ? [] : subtree;
         const ids = [threadId, ...descendants];
-        const beforeActivity = runtime.activity(ids);
-        const beforeStore = store.readSnapshot(ids, options);
-        if (ids.some(id => !fresh(beforeStore.reads.get(id), scope))) throw error(503, "STORE_UNVERIFIED", "Fresh Codex readback is unavailable");
+        const preflightIds = [threadId, ...subtree];
+        const beforeActivity = runtime.activity(preflightIds);
+        const beforeStore = store.readSnapshot(preflightIds, options);
+        if (preflightIds.some(id => !fresh(beforeStore.reads.get(id), scope))) throw error(503, "STORE_UNVERIFIED", "Fresh Codex readback is unavailable");
         const main = beforeStore.reads.get(threadId);
         observeArchived?.(scope, beforeStore.reads, options);
         const isLocal = root.origin === "local_only" && main.rowStatus === "absent_confirmed";
@@ -205,23 +208,23 @@ export function createSessionController({ management, getStore, verifyConfig, lo
         const baselineName = action === "rename" && !isLocal && main.row?.displayName == null ?
           await threadName(threadId, options) : main.row?.displayName;
         let loaded;
-        if (action === "archive") {
-          runtime.assertIdle(ids);
+        if (action === "archive" || context.mode === "history") {
+          runtime.assertIdle(preflightIds);
           if (!isLocal) {
             loaded = await loadedThreads(options);
-            for (const id of ids) if (loaded.has(id)) {
+            for (const id of preflightIds) if (loaded.has(id)) {
               assertDeadline(options);
               const response = await rpc("thread/read", { threadId: id, includeTurns: false }, Math.max(1, options.deadlineMs - Date.now()));
               if (response?.thread?.status?.type !== "idle") throw error(409, "THREAD_BUSY", "A thread in the subtree is active or unverified");
             }
           }
-          runtime.assertIdle(ids);
-          if (runtime.activity(ids) !== beforeActivity) throw error(409, "THREAD_BUSY", "Thread activity changed before dispatch");
+          runtime.assertIdle(preflightIds);
+          if (runtime.activity(preflightIds) !== beforeActivity) throw error(409, "THREAD_BUSY", "Thread activity changed before dispatch");
         }
         assertDeadline(options);
         const finalStore = store.verifiedStatus(options);
         if (!finalStore.storeVerified || finalStore.appServerConnId !== scope.appServerConnId) throw error(503, "STORE_UNVERIFIED", "App-server connection changed");
-        if (store.readSnapshot(ids, options).codexMetaVersion !== beforeStore.codexMetaVersion) throw error(409, "STORE_CHANGED", "Thread metadata changed before dispatch");
+        if (store.readSnapshot(preflightIds, options).codexMetaVersion !== beforeStore.codexMetaVersion) throw error(409, "STORE_CHANGED", "Thread metadata changed before dispatch");
         local = management.readSnapshot(scope, options);
         authorize(context, threadId, local, authorizePanel);
         const knownOwner = local.owners.find(row => row.threadId === threadId);

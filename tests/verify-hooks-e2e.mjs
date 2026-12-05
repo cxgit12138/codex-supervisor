@@ -637,12 +637,24 @@ await test("10. Thread idle eviction preserves owner via threadOwners across sen
   try {
     runCtl(dir, ["start", "--prompt", "stay_running"], { convId: "conv-KEEP" });
     const s = runCtl(dir, ["start", "--prompt", "complete_after:20:FIRST"], { convId: "conv-EVICT" }).data;
-    await sleep(80);
-    runCtl(dir, ["inbox"], { convId: "conv-EVICT" }); // clean!
+    let completed = false;
+    const completionDeadline = Date.now() + 5000;
+    while (!completed && Date.now() < completionDeadline) {
+      const { data } = runCtl(dir, ["inbox"], { convId: "conv-EVICT" });
+      completed = data.items.some(item => item.message === "FIRST");
+      if (!completed) await sleep(75);
+    }
+    assert.ok(completed, "The finishing notification must be acknowledged before testing idle eviction");
 
     await sleep(idleMs + 500);
-    const allBefore = runCtl(dir, ["status"]).data;
-    assert.ok(!allBefore.threads.some((t) => t.threadId === s.threadId), "Idle clean thread should have been evicted");
+    let evicted = false;
+    const evictionDeadline = Date.now() + 5000;
+    while (!evicted && Date.now() < evictionDeadline) {
+      const { data } = runCtl(dir, ["status"]);
+      evicted = !data.threads.some(thread => thread.threadId === s.threadId);
+      if (!evicted) await sleep(100);
+    }
+    assert.ok(evicted, "Idle clean thread should have been evicted");
 
     // Now original owner calls `send` -> ThreadState rebuilds AND restores ownerConversationId!
     runCtl(dir, ["send", s.threadId, "--prompt", "complete_after:20:AFTER_EVICT"], { convId: "conv-EVICT" });

@@ -50,7 +50,7 @@ rl.on("line", line => {
     case "model/list": return reply({ models: [{ model: "fixture-model", displayName: "Fixture" }] });
     case "thread/start": return reply({ thread: createThread(), model: "fixture-model", cwd: process.cwd() });
     case "thread/loaded/list": {
-      const sendLoaded = () => reply({ data: [...loaded], nextCursor: null });
+      const sendLoaded = () => reply({ data: [...new Set([...loaded, ...(script.active ? [script.active] : [])])], nextCursor: null });
       if (script.pauseLoadedMs) return setTimeout(sendLoaded, script.pauseLoadedMs);
       return sendLoaded();
     }
@@ -75,12 +75,14 @@ rl.on("line", line => {
     }
     case "thread/unarchive": {
       db.prepare("UPDATE threads SET archived=0 WHERE id=?").run(threadId);
+      send({ method: "thread/unarchived", params: { threadId } });
       if (script.lateArchived) setTimeout(() => send({ method: "thread/archived", params: { threadId } }), 350);
       return reply({});
     }
     case "thread/name/set": {
       if (script.rejectRename) return reject("no rollout available");
       db.prepare("UPDATE threads SET title=? WHERE id=?").run(params.name, threadId);
+      send({ method: "thread/name/updated", params: { threadId, threadName: params.name } });
       if (script.lockAfterRename) {
         db.exec("BEGIN EXCLUSIVE");
         setTimeout(() => db.exec("COMMIT"), 500);

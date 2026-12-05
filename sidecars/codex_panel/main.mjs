@@ -427,7 +427,7 @@ async function rawBridgePost(daemon, route, body, authHeader, timeoutMs = 4500, 
   try {
     payload = await response.json();
   } catch {
-    return { offline: false, ok: false, status: response.status, payload: { error: "Bridge 响应格式无效。" } };
+    return { offline: false, ok: false, status: response.status, invalidBody: true, payload: { error: "Bridge 响应格式无效。" } };
   }
   return { offline: false, ok: response.ok, status: response.status, payload };
 }
@@ -618,13 +618,19 @@ async function manageSession(action, args, access) {
   if (access.signal?.aborted) throw Object.assign(new Error("会话操作已在派发前取消。"), { statusCode: 503, code: "OP_CANCELLED", opId, outcome: "not_dispatched" });
   const res = await rawBridgePost(daemon, route, history ? { ...body, action } : body,
     history ? bearer : `Panel ${ticket}`, 30_000, history ? { "X-Management-Origin": "sidecar-history" } : {}, access.signal);
-  if (!res.ok) {
-    const err = Object.assign(new Error(res.payload?.error || "会话操作结果暂不可用。"), { statusCode: res.status || 503 });
-    for (const key of ["opId", "outcome", "code", "descendants", "observedState", "stillBlocking"]) if (res.payload?.[key] !== undefined) err[key] = res.payload[key];
-    if (res.offline && !res.notSent) Object.assign(err, { opId, outcome: "unknown" });
-    throw err;
+  const tracksOperation = !["lease", "unbind"].includes(action);
+  const hasOutcome = ["synced", "local_only", "failed", "unknown", "partial", "settled_unproven", "not_dispatched"].includes(res.payload?.outcome);
+  if (res.ok && (tracksOperation ? hasOutcome && res.payload.opId === opId : typeof res.payload?.changed === "boolean")) return res.payload;
+  const rejection = res.notSent || (!res.invalidBody && typeof res.payload?.error === "string" &&
+    [400, 401, 403, 404, 409, 422].includes(res.status));
+  const err = Object.assign(new Error(res.payload?.error || "会话操作结果暂不可用。"), {
+    statusCode: res.status >= 400 ? res.status : (res.offline ? 503 : 502),
+  });
+  for (const key of ["opId", "outcome", "code", "descendants", "observedState", "stillBlocking"]) if (res.payload?.[key] !== undefined) err[key] = res.payload[key];
+  if (tracksOperation && (!hasOutcome || res.payload.opId !== opId) && !rejection) {
+    Object.assign(err, { opId, outcome: "unknown", stillBlocking: true });
   }
-  return res.payload;
+  throw err;
 }
 
 export async function handleSidecarTool({ name, args = {}, conversationId = "", managementAccess } = {}) {
@@ -664,7 +670,7 @@ export async function handleSidecarTool({ name, args = {}, conversationId = "", 
     const live = await callLivePanel(owner, "scope", {}, { allowOffline: true });
     if (!live.offline) {
       const scope = live.data;
-      return { ticket: `sidecar:${owner}`, threadId: scope.threadId ?? scope.currentThreadId ?? null };
+      return { ticket: `sidecar:${owner}`, threadId: scope.storeInstanceId ? (scope.currentThreadId ?? null) : (scope.threadId ?? scope.currentThreadId ?? null) };
     }
     const offlineHome = readOfflineHome(owner);
     return { ticket: `sidecar:${owner}`, threadId: offlineHome.currentThreadId, offline: true };
@@ -772,7 +778,14 @@ export async function handleSidecarTool({ name, args = {}, conversationId = "", 
         const current = pass++ === 0 ? scope : await checkScope();
         return { version: current, current };
       }, async ({ current }) => {
-        const options = { liveStatusOverride: current.liveStatus, home: current, models: readCachedModelCatalog()?.models, sessionCatalog: current };
+        const rawTicket = explicitTicket && !isManagedHandle(explicitTicket);
+        const authorized = managementAccess?.authorized === true;
+        const sessionManagement = {
+          owned: authorized && (rawTicket ? current.managementTicket === true : Boolean(managementAccess.fixedOwner)),
+          history: authorized && !rawTicket,
+        };
+        const options = { liveStatusOverride: current.liveStatus, home: current, models: readCachedModelCatalog()?.models,
+          sessionCatalog: current, sessionManagement };
         if (name === "read_usage") return readUsage(await buildPanelState({}, { ...options, usagePaths: true }));
         return buildPanelState({ ...args, threadId: args.threadId === undefined ? current.threadId : args.threadId, etag: pass === 1 && attempts === 2 ? args.etag : undefined }, options);
       }, async ({ current }) => {
@@ -1067,6 +1080,7 @@ async function startServer() {
     ["/styles.css", [path.join(__dirname, "styles.css"), "text/css; charset=utf-8"]],
     ["/reply.js", [path.join(__dirname, "reply.js"), "application/javascript; charset=utf-8"]],
     ["/service-tier-ui.js", [path.join(__dirname, "service-tier-ui.js"), "application/javascript; charset=utf-8"]],
+    ["/session-name.mjs", [path.resolve(__dirname, "../../lib/session-name.mjs"), "application/javascript; charset=utf-8"]],
     ["/app.js", [path.join(__dirname, "app.js"), "application/javascript; charset=utf-8"]],
     ["/controls.js", [path.join(__dirname, "controls.js"), "application/javascript; charset=utf-8"]],
     ["/view.js", [path.join(__dirname, "view.js"), "application/javascript; charset=utf-8"]],

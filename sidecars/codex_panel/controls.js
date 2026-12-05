@@ -1,4 +1,4 @@
-function panelControls(invoke, selectThread, refresh) {
+function panelControls(invoke, selectThread, refresh, sessionActions = {}) {
   const $ = id => document.getElementById(id);
   const sessionBox = $("session-config");
   const globalBox = $("global-config");
@@ -17,6 +17,8 @@ function panelControls(invoke, selectThread, refresh) {
   const speed = globalThis.codexServiceTier;
   const desktop = $("open-desktop");
   const card = $("current-card");
+  const unbind = $("unbind-session");
+  const history = $("session-history");
   const recent = $("recent");
   const unbound = $("unbound");
   const unboundText = unbound.textContent;
@@ -196,13 +198,15 @@ function panelControls(invoke, selectThread, refresh) {
       (targetInstanceId === null && !catalog.fromCache);
   }
 
-  function update(next) {
+  function update(next, capabilities) {
     const { current, currentThreadId } = next;
     const boundId = Object.hasOwn(next, "currentThreadId") ? currentThreadId : current?.threadId ?? null;
-    if (boundId !== home?.currentThreadId) settingsContext++;
+    if (boundId !== home?.currentThreadId || next.bindingGen !== home?.bindingGen) settingsContext++;
     if (current && home?.current?.threadId === current.threadId && (home.current.model !== current.model || home.current.serviceTier !== current.serviceTier)) beam(sessionBox);
     home = { ...next, currentThreadId: boundId };
     card.hidden = !current;
+    if (unbind) unbind.hidden = !(capabilities?.owned && current?.sessionActions?.owned && Number.isInteger(home.bindingGen) && home.bindingGen > 0);
+    if (history) history.hidden = !capabilities;
     unbound.hidden = Boolean(current);
     unbound.textContent = boundId && !current ? "当前会话记录暂不可用" : unboundText;
     $("session-hint").hidden = false;
@@ -295,6 +299,15 @@ function panelControls(invoke, selectThread, refresh) {
 
   card.onclick = () => selectThread(home.current.threadId);
   for (const input of [...modelControls, desktop]) input.onchange = save;
+  if (history) history.onclick = () => sessionActions.onHistory?.();
+  if (unbind) unbind.onclick = async () => {
+    const target = home;
+    if (!target?.currentThreadId || unbind.disabled || unbind.hidden) return;
+    unbind.disabled = true;
+    const since = generation;
+    try { await sessionActions.onUnbind?.(target.currentThreadId, target.bindingGen); }
+    finally { if (since === generation) unbind.disabled = false; }
+  };
   function reset() {
     generation++;
     home = catalog = recentKey = undefined;
@@ -304,6 +317,8 @@ function panelControls(invoke, selectThread, refresh) {
     clearTimeout(beamTimer);
     for (const box of [sessionBox, globalBox]) box.classList.remove("beam");
     card.hidden = true;
+    if (unbind) { unbind.hidden = true; unbind.disabled = false; }
+    if (history) history.hidden = true;
     recent.replaceChildren();
     for (const id of ["current-name", "current-meta"]) $(id).textContent = "";
     for (const select of modelControls) {

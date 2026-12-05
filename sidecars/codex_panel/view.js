@@ -7,7 +7,13 @@ function startPanel(call, openLink, openFile) {
   const empty = { sessions: [], active: null, activeThreadId: null };
   let launchTicket, ticket, selectedThreadId = null, initialTarget = null, etag, timer, request, scope, page, opening, lastBinding, passiveReconnect, wasDaemonOnline = false;
   let treeQuery = "", treeOffset = 0, treePageToken, offsetHistory = [], lastNextOffset = 0;
+  let archivedView = false, browsingSessions = false;
   let usageRequest, usageTimer;
+  const renameDialog = $("rename-dialog");
+  const renameInput = $("rename-name");
+  const actionLabels = { archive: "归档", unarchive: "取消归档", rename: "重命名" };
+  const pendingSessionActions = new Set();
+  let renameState, toastTimer;
   const invoke = (name, args = {}) => call(name, { ...args, ticket }, scope.signal);
   const render = chatRenderer(selectThread, refresh, { openLink, openFile }, {
     onQueryChange(nextQuery) {
@@ -28,13 +34,18 @@ function startPanel(call, openLink, openFile) {
       refresh();
     },
     onNextPage() {
+      if (lastNextOffset <= treeOffset) return;
       offsetHistory.push(treeOffset);
       treeOffset = lastNextOffset;
       etag = undefined;
       refresh();
     },
+    onViewChange(next) {
+      if (setArchivedView(next)) refresh();
+    },
+    onAction: requestSessionAction,
   });
-  const controls = panelControls(invoke, selectThread, refresh);
+  const controls = panelControls(invoke, selectThread, refresh, { onUnbind: unbindSession, onHistory: openSessionHistory });
   const updateButton = $("update-button");
   const openUpdateButton = $("open-update");
   const updateStatus = $("update-status");
@@ -47,6 +58,216 @@ function startPanel(call, openLink, openFile) {
   let manualCheckInFlight = false, updateCheckSeq = 0, ignoredSeq = 0, prefsVisitToken = 0, dialogOpenToken = 0;
   let authoritativePrefsEpoch = 0;
   let prefsWaiters = [];
+
+  function setArchivedView(next) {
+    if (archivedView === next) return false;
+    archivedView = next;
+    treeOffset = lastNextOffset = 0;
+    treePageToken = etag = undefined;
+    offsetHistory = [];
+    return true;
+  }
+
+  async function openSessionHistory() {
+    selectedThreadId = null;
+    browsingSessions = true;
+    setArchivedView(true);
+    etag = undefined;
+    show("thread");
+    await refresh();
+    if (page === "thread" && browsingSessions) render.openSessions?.();
+  }
+
+  function toast(message, persistent = false) {
+    const host = $("panel-toast");
+    if (!host) return;
+    clearTimeout(toastTimer);
+    host.textContent = message;
+    if (!persistent && message) toastTimer = setTimeout(() => { host.textContent = ""; }, 8000);
+  }
+
+  function actionMessage(action, result, label) {
+    const verb = actionLabels[action];
+    const observed = result.observedState ?? {};
+    if (result.outcome === "unknown" || result.stillBlocking) return `${verb}结果待核对。${result.opId ? ` 操作编号 ${result.opId}` : ""}`;
+    if (result.outcome === "not_dispatched") return `${verb}请求未执行。${result.message || result.error || ""}`;
+    if (result.outcome === "failed" || !result.outcome) return `${verb}失败。${result.message || result.error || "请稍后重试。"}`;
+    if (result.outcome === "settled_unproven") {
+      const detail = typeof observed.name === "string" ? `当前名称为「${observed.name}」。` : "";
+      return `原${verb}结果无法证明。${detail}`;
+    }
+    if (action === "rename" && typeof observed.name === "string") {
+      const prefix = result.outcome === "partial" ? "改名只确认了部分结果。" : result.outcome === "local_only" ? "已更新本地名称。" : "";
+      return `${prefix}当前名称为「${observed.name}」。`;
+    }
+    const confirmed = action !== "rename" && observed.archived === (action === "archive");
+    const descendants = observed.unverifiedDescendants?.length || 0;
+    if (result.outcome === "partial") {
+      let detail = confirmed ? `「${label}」已${verb}。` : `${verb}仅确认了部分结果。`;
+      if (action === "archive" && observed.archived === false) {
+        detail = observed.runtimeUnloaded ? `「${label}」已卸载运行态，持久状态仍未归档。` : `「${label}」的持久状态仍未归档。`;
+      }
+      return detail + (descendants ? `还有 ${descendants} 个子代理待核对。` : "");
+    }
+    if (confirmed) return `「${label}」已${verb}${result.outcome === "local_only" ? "（仅本地）" : ""}。`;
+    return `${verb}已处理，结果暂待确认。`;
+  }
+
+  const sessionLabel = root => root.name || `会话 ${root.threadId.slice(0, 8)}`;
+  const confirmedAction = result => ["synced", "local_only"].includes(result.outcome);
+
+  async function changeSession(action, threadId, history, extras) {
+    const opId = extras?.opId || crypto.randomUUID();
+    try {
+      const result = await invoke(`${action}_session`, { threadId, ...(history ? { history: true } : {}), ...extras, opId });
+      return result?.outcome && result.opId === opId ? result : { outcome: "unknown", opId };
+    }
+    catch (error) {
+      const matchedReply = Boolean(error.outcome && error.opId === opId);
+      let outcome = error.status && !error.outcome ? "failed" : "unknown";
+      if (matchedReply) outcome = error.outcome;
+      return { ...error, message: error.message, opId, outcome, matchedReply };
+    }
+  }
+
+  function requestSessionAction(target) {
+    const { root, history, anchor } = target;
+    if (pendingSessionActions.has(root.threadId)) return;
+    if (anchor.action === "rename") {
+      if (!renameDialog || renameDialog.open) return;
+      renameState = target;
+      $("rename-target").textContent = sessionLabel(root);
+      renameInput.value = root.sessionActions?.name ?? "";
+      $("rename-alert").textContent = "";
+      syncRenameControls();
+      renameDialog.showModal();
+      renameInput.select();
+      return;
+    }
+    void manageArchive(root, history, anchor.action);
+  }
+
+  async function manageArchive(root, history, action) {
+    const parent = scope;
+    const submittedBinding = lastBinding?.threadId === root.threadId ? lastBinding.key : null;
+    pendingSessionActions.add(root.threadId);
+    try {
+      const result = await changeSession(action, root.threadId, history);
+      if (scope !== parent || parent.signal.aborted) return;
+      const archived = action === "archive";
+      const observedChange = result.observedState?.archived === archived && (confirmedAction(result) || result.outcome === "partial");
+      if (observedChange) {
+        const followingTarget = selectedThreadId === root.threadId && lastBinding?.threadId === root.threadId;
+        if (page === "thread" && !followingTarget) setArchivedView(archived);
+      }
+      etag = undefined;
+      await refresh();
+      if (scope === parent) {
+        const rebound = archived && observedChange && submittedBinding &&
+          lastBinding?.threadId === root.threadId && lastBinding.key !== submittedBinding;
+        toast(rebound ? `归档结果已返回，「${sessionLabel(root)}」现已重新绑定。` : actionMessage(action, result, sessionLabel(root)), !confirmedAction(result));
+      }
+    } finally {
+      if (scope === parent) pendingSessionActions.delete(root.threadId);
+    }
+  }
+
+  async function unbindSession(threadId, bindingGen) {
+    if (pendingSessionActions.has(threadId)) return;
+    const parent = scope;
+    pendingSessionActions.add(threadId);
+    try {
+      let message, changed;
+      try {
+        changed = (await invoke("unbind_session", { threadId, bindingGen })).changed;
+        message = changed ? "已解除当前对话的会话绑定。" : "绑定已变更，已刷新当前对话。";
+      } catch (error) { message = `解除绑定未确认。${error.message}`; }
+      if (scope !== parent) return;
+      etag = undefined;
+      await refresh();
+      if (scope === parent) toast(message, !changed);
+    } finally {
+      if (scope === parent) pendingSessionActions.delete(threadId);
+    }
+  }
+
+  function syncRenameControls() {
+    const busy = Boolean(renameState?.busy);
+    const reconcile = Boolean(renameState?.opId);
+    renameInput.disabled = $("rename-submit").disabled = busy || reconcile;
+    $("rename-cancel").disabled = busy;
+    $("rename-reconcile").hidden = !reconcile;
+    $("rename-reconcile").disabled = busy;
+  }
+
+  async function finishRename(target, result, reconciling = false) {
+    if (renameState !== target || !renameDialog.open) return;
+    const confirmed = confirmedAction(result);
+    const reconcileFailed = reconciling && (result.outcome === "not_dispatched" || (result.status && !result.matchedReply));
+    const message = reconcileFailed ? `核对未完成。操作编号 ${target.opId}。${result.message || ""}` :
+      actionMessage("rename", result, sessionLabel(target.root));
+    if (!confirmed) {
+      if (!reconcileFailed) target.opId = result.outcome === "unknown" || result.stillBlocking ? result.opId : null;
+      $("rename-alert").textContent = message;
+      target.busy = false;
+      syncRenameControls();
+      if (target.opId) $("rename-reconcile").focus();
+      else renameInput.focus();
+    }
+    etag = undefined;
+    await refresh();
+    if (confirmed && renameState === target && renameDialog.open) {
+      renameDialog.close();
+      toast(message);
+    }
+  }
+
+  if (typeof renameDialog?.showModal === "function" && typeof renameInput?.addEventListener === "function") {
+    renameInput.addEventListener("keydown", event => {
+      if (event.key !== "Enter" || event.isComposing) return;
+      event.preventDefault();
+      $("rename-form").requestSubmit();
+    });
+    $("rename-form").addEventListener("submit", async event => {
+      event.preventDefault();
+      const target = renameState;
+      if (!target || target.busy || target.opId) return;
+      const raw = renameInput.value;
+      target.busy = true;
+      syncRenameControls();
+      let name;
+      try {
+        const { validateAndNormalizeSessionName } = await import("/session-name.mjs");
+        name = validateAndNormalizeSessionName(raw);
+      } catch {
+        if (renameState !== target) return;
+        $("rename-alert").textContent = "请输入非空名称，最多 120 个字符，且不能包含控制字符。";
+        target.busy = false;
+        syncRenameControls();
+        renameInput.focus();
+        return;
+      }
+      if (renameState !== target) return;
+      $("rename-alert").textContent = "正在保存名称…";
+      await finishRename(target, await changeSession("rename", target.root.threadId, target.history, { name }));
+    });
+    $("rename-reconcile").addEventListener("click", async () => {
+      const target = renameState;
+      if (!target?.opId || target.busy) return;
+      target.busy = true;
+      syncRenameControls();
+      $("rename-alert").textContent = "正在核对改名结果…";
+      await finishRename(target, await changeSession("reconcile", target.root.threadId, target.history, { opId: target.opId }), true);
+    });
+    $("rename-cancel").addEventListener("click", () => renameDialog.close());
+    renameDialog.addEventListener("cancel", event => { if (renameState?.busy) event.preventDefault(); });
+    renameDialog.addEventListener("close", () => {
+      if (renameDialog.open) return;
+      const anchor = renameState?.anchor;
+      renameState = null;
+      if (anchor) requestAnimationFrame(() => render.restoreSessionActionFocus?.(anchor));
+    });
+  }
 
   function resolvePrefsWaiters(ok) {
     const remaining = [];
@@ -247,9 +468,10 @@ function startPanel(call, openLink, openFile) {
 
   function selectThread(id) {
     selectedThreadId = id;
+    browsingSessions = false;
     etag = undefined;
     show("thread");
-    refresh();
+    return refresh();
   }
 
   function cancelRequest() {
@@ -283,6 +505,7 @@ function startPanel(call, openLink, openFile) {
       }
       const wantThread = page === "thread" || (opening && selectedThreadId !== null);
       const readArgs = { ticket, threadId: wantThread ? selectedThreadId : null, etag };
+      if (archivedView) readArgs.archived = true;
       if (treeQuery) readArgs.query = treeQuery;
       if (treeOffset > 0) readArgs.offset = treeOffset;
       if (treeOffset > 0 && treePageToken) readArgs.pageToken = treePageToken;
@@ -307,7 +530,7 @@ function startPanel(call, openLink, openFile) {
         lastNextOffset = state.nextOffset ?? 0;
         notice.hidden = true;
         nav.hidden = false;
-        controls.update(state.home);
+        controls.update(state.home, state.sessionManagement);
         const nextIgnored = state.home.defaults?.ignoredUpdateVersion ?? "";
         const prevIgnored = ignoredVersion;
         const ignoredChanged = prevIgnored !== undefined && nextIgnored !== prevIgnored;
@@ -329,6 +552,10 @@ function startPanel(call, openLink, openFile) {
           }
         }
         const bound = state.home.currentThreadId ?? state.home.current?.threadId ?? null;
+        const binding = { threadId: bound, key: `${bound ?? ""}:${state.home.bindingGen ?? 0}` };
+        const bindingChanged = lastBinding && binding.key !== lastBinding.key;
+        const followingBinding = page === "thread" && !browsingSessions && selectedThreadId === lastBinding?.threadId;
+        lastBinding = binding;
         if (opening) {
           const resolvedId = state.activeThreadId ?? null;
           selectedThreadId = resolvedId;
@@ -337,35 +564,28 @@ function startPanel(call, openLink, openFile) {
           opening = false;
           controls.loadModels();
           checkUpdates();
-        } else if (
-          bound &&
-          bound !== lastBinding &&
-          ((page === "home" && !selectedThreadId) || (page === "thread" && selectedThreadId === lastBinding))
-        ) {
-          lastBinding = bound;
+        } else if (bindingChanged && bound && bound !== selectedThreadId && ((page === "home" && !selectedThreadId) || followingBinding)) {
           selectThread(bound);
           return;
-        } else if (page === "thread" && !state.activeThreadId) {
+        } else if (page === "thread" && ((!state.activeThreadId && !browsingSessions) || (followingBinding && bindingChanged && !bound))) {
           selectedThreadId = null;
           etag = undefined;
-          lastBinding = bound;
           show("home");
           render(state, false, { closeDrawerOnHome: true });
           return;
         }
-        lastBinding = bound;
         render(state);
       }
       if (page === "thread") render.refreshLayout?.();
     } catch (err) {
       if (request !== pending) return;
-      if (err.code === "PANEL_RETRYABLE") {
+      if (err.code === "PANEL_RETRYABLE" || renameDialog?.open || pendingSessionActions.size) {
         retryDelay = 1000;
         return;
       }
       passiveReconnect = true;
       launchTicket = undefined;
-      clear();
+      clear({ preserveToast: true });
       notice.textContent = err.message;
       // clear() resets `request`, so schedule the single reconnect timer explicitly here
       timer = setTimeout(refresh, 5000);
@@ -374,7 +594,7 @@ function startPanel(call, openLink, openFile) {
     }
   }
 
-  function clear() {
+  function clear({ preserveToast = false } = {}) {
     cancelRequest();
     scope?.abort();
     resolvePrefsWaiters(false);
@@ -400,6 +620,10 @@ function startPanel(call, openLink, openFile) {
     checkButton.disabled = ignoreButton.disabled = false;
     ignoreButton.textContent = "忽略本版本";
     if (dialog.open) dialog.close();
+    renameState = null;
+    if (renameDialog?.open) renameDialog.close();
+    pendingSessionActions.clear();
+    if (!preserveToast) toast("");
     ticket = undefined;
     selectedThreadId = initialTarget = null;
     etag = lastBinding = undefined;
@@ -409,6 +633,7 @@ function startPanel(call, openLink, openFile) {
     treePageToken = undefined;
     offsetHistory = [];
     lastNextOffset = 0;
+    archivedView = browsingSessions = false;
     opening = true;
     notice.hidden = false;
     notice.textContent = "正在连接当前对话…";
@@ -437,6 +662,7 @@ function startPanel(call, openLink, openFile) {
 
   $("back").onclick = () => {
     selectedThreadId = null;
+    browsingSessions = false;
     etag = undefined;
     show("home");
     refresh();

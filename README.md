@@ -19,12 +19,14 @@
 
 - **原生本地 Sidecar 侧栏实时对话面板（`127.0.0.1` 秒开，零外网沙箱白屏）**
   - 左 Codex / 右 Antigravity 双边气泡流，实时同步派单、插队、主动汇报、审批问答、执行出错与最终回复，支持 Markdown / Diff / JSON 富文本渲染、点击本地文件路径直达编辑器 `fileView`、长气泡折叠与丝滑增量更新；
-  - 纯本地 `127.0.0.1` Sidecar 渲染，冷启动直接从本地日志与设置秒出主页、最近会话、三级会话树与年度用量，**不阻塞等待 `bridge-daemon` 启动**，守护进程上线后自动无缝切换实时流；
+  - Sidecar 在本机 `127.0.0.1` 渲染。会话管理启用后，目录与绑定由 Bridge 和已验证的 Codex Store 共同提供。Bridge 离线时，面板会重试目录读取，已核实的年度用量仍可读取。
   - 内置**右侧滑出三级会话树抽屉（`项目 → 主会话 → 子代理`）**：按项目分组管理所有监管会话，实时挂载并展示 Codex 派生的只读/执行子代理（支持点击直接查看子代理完整对话与工具轨迹，且严格隔离子代理事件，绝不污染监工 `wait` / `Hook` / `inbox` 通知）；支持关键字筛选、手动折叠记忆与完整键盘导航；
   - 支持 **三档详略切换**（`简洁` 仅核心对话 / `默认` 含过程说明、计划与系统状态 / `详细` 展开全部读取文件、搜索代码、列出目录、执行命令、修改文件、查看图片、网页搜索、MCP 工具、协作子代理等工具调用与可折叠输出）；
   - 顶部显示工作区目录、模型名与沙箱标签，每条 Codex 气泡自动标注当前回合的模型名与思考深度（`model · effort`）；
   - 自动跟随 Antigravity 宿主亮/暗色主题，采用 ETag 增量轮询与磁盘缓存，查看面板 **零 LLM Token 消耗**。
-  - 用量页按本地日期汇总本机全部已记录的监管会话（含旧版历史日志），显示近一年热力图和按输入 Token 加权的缓存命中率。
+  - 用量页显示近一年热力图和按输入 Token 加权的缓存命中率。当前 Store 首次完成健康谱系回填后，归档、取消归档和重命名均保留已记录的根会话和子代理用量。
+  - **会话管理**支持在树中切换「未归档」和「已归档」，聚焦主会话后按 `F2` 重命名，或按 `Tab` 进入操作栏。主页提供「查看会话历史」和「解除绑定」。归档空闲主会话后，可从「已归档」视图取消归档。要重新绑定，执行 `resume <threadId>`。固定对话可管理所属会话，共享面板可管理无有效绑定及租约的空闲历史，预览只读。
+  - 升级后首次连接，已核实的旧会话按 Codex Store 中的当前归档状态和名称显示。指向已归档会话的旧绑定会失效。Bridge 重启后会同步停机期间在 Codex 中做的修改。
 - **零轮询事件唤醒（Reactive Wait）+ 工具轮次间隙自动通知（Lifecycle Hooks）**
   - 常驻本地桥接守护进程 `bridge-daemon.mjs` 维持 `codex app-server --stdio` 长连接；
   - Antigravity 挂起后台 `wait` 后仅在关键节点（主动汇报/请示、审批请求、回合完成、出错或**智能静默卡死检测**：连续 10 分钟无桥接层活动才触发 `stall`，单次等待硬上限 30 分钟防活锁，健康长任务零多余唤醒）唤醒，大幅节省 Token；
@@ -196,11 +198,14 @@ codex-supervisor/
 
 ### Highlights
 
-- **Native Local Sidecar Chat Viewer & Slide-Out Session Tree (`sidecars/codex_panel`)**: 100% local `127.0.0.1` rendering (instant open with zero remote sandbox latency and offline-first startup from local logs/settings, upgrading seamlessly when the live bridge connects) with a **right-side slide-out 3-level Session Tree drawer (`Project → Main Session → Subagent`)**, paged navigation & full-index search, Markdown/Diff/JSON reply formatting with clickable `fileView` file links, yearly token usage heatmap, per-conversation model, effort and service tier controls, Antigravity light/dark theme sync, and ETag polling at **zero LLM token cost**.
+- **Native Local Sidecar Chat Viewer and Session Tree (`sidecars/codex_panel`)** renders on `127.0.0.1` and groups history by project, main session, and subagent. It offers paged search, clickable editor links, model and speed settings, and an annual token heatmap. With session management enabled, the catalog and binding come from the live Bridge and verified Codex Store. Verified usage remains readable while the Bridge is offline.
+- **Session management** adds Active and Archived views, a keyboard-accessible action bar, `F2` to rename a focused main session, and Home controls to browse history or detach the current binding. An authenticated fixed panel can manage owned sessions. An authenticated shared panel can manage idle history with no active binding or lease. Restore a session in Archived and use `resume <threadId>` to bind it again. Archive and rename preserve root and subagent usage after the Store completes its initial lineage backfill.
 - **Zero-Polling Reactive Supervision + Activity-Aware Stall Watchdog + Hook Notifications**: A local `127.0.0.1` bridge daemon (`bridge-daemon.mjs`) holds the `codex app-server --stdio` session (verified against `codex-cli 0.169.1`) and wakes background `wait` calls only on milestones, requests, completion, errors, or genuine turn silence (default 10 min stall watchdog + 30 min per-request hard ceiling, eliminating spurious wakeups on healthy long runs; graceful fallback to 600s fixed wait on older daemons). Even when Antigravity is busy without an active `wait`, bundled `hooks.json` (`PreInvocation` and conditional `Stop` on clients emitting `NO_TOOL_CALL` + `continuationActive: false`) injects fixed-template reminders between tool turns — including deduplicated `turn_watchdog` inbox alerts when an owned running turn stalls or hits the 30 min no-contact ceiling — so Antigravity can safely inspect paginated untrusted Codex payloads (≤16 KiB/page, auto-ACK on complete CLI stdout) via `codex-ctl.mjs inbox` and arm `wait` before going idle.
 - **Native Bidirectional `message_supervisor` Tool**: Codex can proactively push non-blocking progress updates (`wait_for_reply: false`) or pause to ask the supervisor for decisions (`wait_for_reply: true`).
 - **Mid-Turn Steering (`turn/steer`), Approvals & Thread Forking**: Inject corrections while Codex is still working, handle command/patch/permission approvals explicitly, and `fork` Codex Desktop threads cleanly without writer-lock conflicts.
-- **Secure & Self-Contained**: Zero npm dependencies, loopback-only bridge with random Bearer token, owner-only state/logs under `~/.gemini/cache/codex-supervisor/` (NTFS DACL hardening on Windows, `0o700`/`0o600` on POSIX), and conversation-scoped panel tickets (strict per-conversation write/binding isolation with local read-only history & usage across all supervised logs).
+- **Secure & Self-Contained**: Zero npm dependencies, a loopback-only Bridge with a random Bearer token, owner-only state and logs, and separate read and management tickets. Preview mode is read-only. Each Sidecar write requires the host's `X-Sidecar-Token` header.
+
+From the repository root, use `node skills/codex-supervisor/scripts/codex-ctl.mjs` with `archive <threadId>`, `unarchive <threadId>`, or `rename <threadId> --name "New name"`. The JSON result reports the observed state. If a request returns `unknown`, keep its `opId` and use `reconcile <opId>` to check it before sending a conflicting command. `partial` can report that Codex unloaded the runtime while the session is still unarchived.
 
 ### Requirements
 

@@ -3871,6 +3871,9 @@ function handleServerNotification(msg) {
   const p = msg.params || {};
   const affectedId = p.threadId || p.thread?.id;
   markThreadActivity(affectedId);
+  // Metadata notices invalidate the catalog. They do not admit a cold runtime or
+  // occupy its activity buffer while the next snapshot verifies the actual value.
+  if (method === "thread/name/updated" || method === "thread/unarchived") return;
   if (method === "thread/closed" || method === "thread/archived") {
     if (typeof affectedId !== "string") return;
     const connection = managedCodexStore?.getStatus().appServerConnId;
@@ -5257,7 +5260,7 @@ async function startCodexProcess() {
       break;
     } catch (error) {
       registrationError = error;
-      if (error.code !== "SESSION_SQLITE_BUSY") break;
+      if (!["SESSION_SQLITE_BUSY", "PROCESS_UNVERIFIED"].includes(error.code)) break;
       await new Promise(resolve => setTimeout(resolve, 30));
     }
   }
@@ -5422,8 +5425,8 @@ function withPreferredModel(body, selection, defaults = {}, inheritedModel) {
 
 function currentPanelThread(scope) {
   const bound = preferences.bound(scope.owner);
-  if (!bound && sessionManagement?.getBinding(scope.owner)) return null;
-  return scope.threadIds.includes(bound) ? bound : scope.anchor;
+  if (scope.threadIds.includes(bound)) return bound;
+  return sessionManagement?.hasKnownStores() ? null : scope.anchor;
 }
 
 function managementRpcTimeout() {
@@ -5496,13 +5499,24 @@ function completeManagementBackfill(store, scope, local, logIds, codex, options)
   }
 }
 
-function observeArchivedBindings(scope, reads, options) {
-  if (![...reads.values()].some(read => read.row?.archived === true)) return;
-  for (const row of sessionManagement.readSnapshot(scope, options).bindings ?? []) {
-    const read = reads.get(row.threadId);
-    if (row.status === "active" && read?.row?.archived === true) {
+function observeArchivedBindings(scope, reads, options, panelOwner) {
+  const archived = new Map([...reads].filter(([, read]) => read.row?.archived === true));
+  if (!archived.size) return;
+  const local = sessionManagement.readSnapshot(scope, options);
+  for (const row of local.bindings ?? []) {
+    const read = archived.get(row.threadId);
+    if (row.status === "active" && read) {
       sessionManagement.clearBoundIfMatch(scope, row.owner, row.threadId, row.bindingGen, read, options);
     }
+  }
+  // A restored owner is only a hint for finding a legacy projection. The repair
+  // records a negative binding after checking the file and lineage, never ownership.
+  const legacyOwners = new Set([panelOwner, ...[...archived.keys()].map(id => threadOwners.get(id)?.ownerConversationId)]);
+  const knownBindings = new Set((local.bindings ?? []).map(row => row.owner));
+  for (const owner of legacyOwners) {
+    if (!owner || knownBindings.has(owner)) continue;
+    const read = archived.get(preferences.legacyBound(owner));
+    if (read) sessionManagement.invalidateLegacyArchivedBinding(scope, owner, read, options);
   }
 }
 
@@ -5523,7 +5537,7 @@ async function sessionCatalog(owner) {
   if (!local.storeVerified) return null;
   if (!codex.codexMetaVersion) return usageCatalog(scope, local);
   completeManagementBackfill(store, scope, local, logIds, codex);
-  observeArchivedBindings(scope, codex.reads);
+  observeArchivedBindings(scope, codex.reads, undefined, owner);
   local = sessionManagement.readSnapshot(scope);
   const renames = new Map(local.renames.map(row => [row.threadId, row]));
   const archives = new Set(local.archives.map(row => row.threadId));
@@ -6799,6 +6813,7 @@ async function handleApi(req, res) {
       }
       return jsonResponse(res, 200, {
         globalReadSupported: true,
+        ...(finalScope.cap === "manage" ? { managementTicket: true } : {}),
         catalogRevision: snapshotCatalogRevision,
         threadId: finalScope.threadId,
         threadIds: finalScope.threadIds,

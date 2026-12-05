@@ -71,9 +71,10 @@
       <section>
         <h2>当前对话 <span id="binding-badge" class="scope-badge">待派单</span></h2>
         <button type="button" id="current-card" hidden><i id="current-dot" class="dot"></i><span class="session-label"><strong id="current-name"></strong><small id="current-meta"></small></span><span class="enter">进入<svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="m6 4 4 4-4 4"/></svg></span></button>
+        <button type="button" id="unbind-session" class="session-action-btn" hidden>解除绑定</button>
         <p id="unbound">尚未关联 Codex 会话，左侧发送任务后自动绑定</p>
       </section>
-      <section><h2>最近监管会话</h2><div id="recent"></div></section>
+      <section><h2>最近监管会话</h2><div id="recent"></div><button type="button" id="session-history" class="session-action-btn" hidden>查看会话历史</button></section>
     </div>
   </section>
   <section id="prefs" hidden>
@@ -198,7 +199,20 @@
           </div>
         </div>
 
+        <div id="session-view-mode" class="session-view-mode segmented" role="group" aria-label="会话视图" hidden>
+          <button type="button" id="tree-active-view" class="seg-btn" aria-pressed="true">未归档</button>
+          <button type="button" id="tree-archive-view" class="seg-btn" aria-pressed="false">已归档</button>
+        </div>
         <div id="session-tree" class="session-tree" role="tree" aria-label="项目与会话树"></div>
+        <div id="session-action-bar" class="session-action-bar" role="group" aria-labelledby="session-action-target" hidden>
+          <strong id="session-action-target"></strong>
+          <div class="session-action-buttons">
+            <button type="button" id="tree-rename-action" class="session-action-btn" aria-keyshortcuts="F2" aria-describedby="tree-rename-reason">重命名</button>
+            <button type="button" id="tree-archive-action" class="session-action-btn" aria-describedby="tree-archive-reason">归档</button>
+          </div>
+          <small id="tree-rename-reason"></small>
+          <small id="tree-archive-reason"></small>
+        </div>
         <div id="tree-pager" class="tree-pager hidden">
           <button type="button" id="tree-prev-btn" class="tree-page-btn">上一页</button>
           <span id="tree-page-info" class="tree-page-info"></span>
@@ -221,6 +235,21 @@
     <button id="ignore-update" type="button">忽略本版本</button><button autofocus>关闭</button>
   </form>
 </dialog>
+<dialog id="rename-dialog" aria-labelledby="rename-title">
+  <h2 id="rename-title">重命名会话</h2>
+  <p id="rename-target"></p>
+  <form id="rename-form">
+    <label for="rename-name">会话名称</label>
+    <textarea id="rename-name" rows="1" autocomplete="off" aria-describedby="rename-alert" autofocus></textarea>
+    <p id="rename-alert" role="alert"></p>
+    <div class="rename-buttons">
+      <button type="button" id="rename-reconcile" class="session-action-btn" hidden>核对结果</button>
+      <button type="button" id="rename-cancel" class="session-action-btn">取消</button>
+      <button type="submit" id="rename-submit" class="session-action-btn">保存</button>
+    </div>
+  </form>
+</dialog>
+<div id="panel-toast" class="panel-toast" role="status" aria-atomic="true"></div>
   <script><!-- SCRIPTS --></script>
 </body>
 </html>

@@ -527,6 +527,37 @@ test("preferences replay a committed tombstone after a crash and CAS protects re
   assert.equal(prefs.bound(owner), threadId);
 });
 
+test("upgrade invalidates only a matching archived legacy projection and replays it after a crash", t => {
+  const f = fixture(t);
+  const store = f.connect();
+  const scope = store.getStatus();
+  f.insert();
+  writeAtomic(f.bindingFile, threadId);
+  assert.equal(f.management.invalidateLegacyArchivedBinding(scope, owner, store.readThread(threadId)), false);
+  f.exec("UPDATE threads SET archived=1");
+  const archived = store.readThread(threadId);
+  assert.equal(f.management.invalidateLegacyArchivedBinding(scope, owner, archived), false);
+  f.management.saveLineage(scope, [{ threadId, rootThreadId: threadId, origin: "codex" }]);
+  writeAtomic(f.bindingFile, "another-thread");
+  assert.equal(f.management.invalidateLegacyArchivedBinding(scope, owner, archived), false);
+  writeAtomic(f.bindingFile, threadId);
+  const version = f.management.readSnapshot(scope).localMgmtVersion;
+  f.hooks.fault = point => { if (point === "afterBindingCommit") throw new Error("interrupted upgrade projection"); };
+  assert.throws(() => f.management.invalidateLegacyArchivedBinding(scope, owner, archived), /interrupted upgrade projection/);
+  const restart = f.open();
+  assert.equal(restart.readSnapshot(scope).localMgmtVersion, version + 1);
+  assert.equal(restart.getBinding(owner).projectionDirty, 1);
+  assert.equal(restart.getOwner(scope, threadId), undefined);
+  assert.equal(JSON.parse(fs.readFileSync(f.bindingFile, "utf8")), threadId);
+  f.hooks.fault = () => {};
+  restart.replayProjections();
+  assert.equal(fs.existsSync(f.bindingFile), false);
+  const rebound = restart.bind(scope, owner, "another-thread");
+  assert.equal(rebound.bindingGen, 2);
+  assert.equal(restart.invalidateLegacyArchivedBinding(scope, owner, archived), false);
+  assert.equal(JSON.parse(fs.readFileSync(f.bindingFile, "utf8")), "another-thread");
+});
+
 test("startup contention and absent management adapters cannot overwrite an existing v2 tombstone", t => {
   const f = fixture(t);
   const store = f.connect();

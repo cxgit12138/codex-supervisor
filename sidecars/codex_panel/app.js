@@ -6,6 +6,7 @@ function chatRenderer(selectThread, refresh, replyActions, treeActions = {}) {
   const FOLDER_SVG = `<svg class="tree-proj-ico" width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" aria-hidden="true"><path d="M2 4.5A1.5 1.5 0 0 1 3.5 3h3l1.3 1.5h4.7A1.5 1.5 0 0 1 14 6v5.5A1.5 1.5 0 0 1 12.5 13h-9A1.5 1.5 0 0 1 2 11.5v-7z"/></svg>`;
   const SUBAGENT_SVG = `<svg class="tree-sub-ico" width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 3v5a2 2 0 0 0 2 2h6"/><path d="M9.5 7.5L12 10l-2.5 2.5"/></svg>`;
   const $ = (id) => document.getElementById(id);
+  const actions = { rename: "重命名", archive: "归档", unarchive: "取消归档" };
 
   const reducedMotionQuery = typeof window.matchMedia === "function"
     ? window.matchMedia("(prefers-reduced-motion: reduce)")
@@ -24,6 +25,7 @@ function chatRenderer(selectThread, refresh, replyActions, treeActions = {}) {
 
   const state = {
     selectedThreadId: "",
+    selectedActionRootId: "",
     detailMode: initialMode, // "minimal" | "default" | "detailed"
     data: null,
     stickToBottom: true,
@@ -123,6 +125,78 @@ function chatRenderer(selectThread, refresh, replyActions, treeActions = {}) {
 
   function isDrawerVisible() {
     return isDrawerPinnedActive() || state.drawerOpen;
+  }
+
+  function actionRoot(id) {
+    return state.sessions.find(row => row.threadId === id && !row.isSubagent);
+  }
+
+  function rootLabel(root) {
+    return root.name || `会话 ${root.threadId.slice(0, 8)}`;
+  }
+
+  function actionAvailability(root, action) {
+    const access = state.data?.sessionManagement;
+    const info = root?.sessionActions;
+    if (!root) return { reason: "请先选中一个主会话。" };
+    if (!info) return { reason: "此会话的管理资格尚未核实。" };
+    if (action === "rename" && info.archived) return { reason: "已归档会话无法重命名。" };
+    if (action !== "rename" && info.archived !== (action === "unarchive")) return { reason: "会话状态已更新，请重新选择操作。" };
+    if (access?.owned && info.owned) {
+      return action === "archive" && !info.idle ? { reason: "归档需要会话及其子代理处于空闲状态。" } : { history: false };
+    }
+    if (access?.history) {
+      if (!info.historyEligible) return { reason: "当前绑定或租约仍有效，请在所属对话或 CLI 中管理。" };
+      if (!info.idle) return { reason: "历史会话及其子代理空闲后才可管理。" };
+      return { history: true };
+    }
+    return { reason: access?.owned ? "此会话不属于当前对话。" : "当前面板只有查看权限。" };
+  }
+
+  function drawSessionActions() {
+    const bar = $("session-action-bar");
+    if (!bar) return;
+    const enabled = Boolean(state.data?.sessionManagement);
+    bar.hidden = $("session-view-mode").hidden = !enabled;
+    const archived = state.data?.archivedView === true;
+    $("tree-active-view").setAttribute("aria-pressed", String(!archived));
+    $("tree-archive-view").setAttribute("aria-pressed", String(archived));
+    if (!enabled) return;
+    const root = actionRoot(state.selectedActionRootId);
+    $("session-action-target").textContent = root ? rootLabel(root) : "会话操作";
+    for (const [name, action] of [["rename", "rename"], ["archive", (root ? root.archived : archived) ? "unarchive" : "archive"]]) {
+      const button = $(`tree-${name}-action`);
+      button.dataset.action = action;
+      button.textContent = actions[action];
+      button.setAttribute("aria-label", root ? `${actions[action]} ${rootLabel(root)}` : actions[action]);
+      const { reason } = actionAvailability(root, action);
+      button.setAttribute("aria-disabled", String(Boolean(reason)));
+      $(button.getAttribute("aria-describedby")).textContent = reason || "";
+    }
+  }
+
+  function selectActionRoot(id) {
+    if (!actionRoot(id) || state.selectedActionRootId === id) return;
+    state.selectedActionRootId = id;
+    drawSessionActions();
+  }
+
+  function runSessionAction(threadId, action, surface) {
+    if (!Object.hasOwn(actions, action)) return;
+    const root = actionRoot(threadId);
+    const { reason, history } = actionAvailability(root, action);
+    if (reason) return;
+    selectActionRoot(threadId);
+    treeActions.onAction?.({ root, history, anchor: { threadId, action, surface } });
+  }
+
+  function rowManagementButtons(root) {
+    if (!state.data?.sessionManagement || !root.sessionActions) return "";
+    return ["rename", root.archived ? "unarchive" : "archive"].map(action => {
+      if (actionAvailability(root, action).reason) return "";
+      const label = `${actions[action]} ${rootLabel(root)}`;
+      return `<button type="button" class="tree-row-action" tabindex="-1" data-row-action="${action}" data-action-root="${esc(root.threadId)}" aria-label="${esc(label)}" title="${esc(label)}">${actions[action]}</button>`;
+    }).join("");
   }
 
   // ---------- Right-Side Slide-Out Drawer Layout & Focus Management ----------
@@ -339,6 +413,7 @@ function chatRenderer(selectThread, refresh, replyActions, treeActions = {}) {
     const prevId = state.selectedThreadId || state.data?.activeThreadId || "";
     const target = state.sessions.find((s) => s.threadId === threadId);
     if (target) {
+      selectActionRoot(target.isSubagent ? (target.rootParentThreadId || target.parentThreadId) : threadId);
       state.collapsedProjects.delete(target.projectKey);
       state.userExpandedProjects.add(target.projectKey);
       const parentId = target.rootParentThreadId || target.parentThreadId;
@@ -455,6 +530,11 @@ function chatRenderer(selectThread, refresh, replyActions, treeActions = {}) {
 
   function renderSessions(sessions, activeId) {
     state.sessions = sessions;
+    if (!actionRoot(state.selectedActionRootId)) {
+      const active = sessions.find(row => row.threadId === activeId);
+      state.selectedActionRootId = actionRoot(active?.rootParentThreadId || active?.threadId)?.threadId || "";
+    }
+    drawSessionActions();
     const trigger = $("session-trigger");
     const trigTitle = $("session-trigger-title");
     const trigCount = $("session-trigger-count");
@@ -471,8 +551,9 @@ function chatRenderer(selectThread, refresh, replyActions, treeActions = {}) {
     const hadTreeFocusBeforeEmpty =
       document.activeElement instanceof HTMLElement && treeEl.contains(document.activeElement);
     if (!sessions.length) {
-      trigTitle.textContent = "暂无会话";
-      trigTitle.title = "";
+      const detail = state.data?.active?.meta;
+      trigTitle.textContent = detail?.threadId ? rootLabel(detail) : "暂无会话";
+      trigTitle.title = detail?.name || "";
       if (trigCount) {
         trigCount.textContent = "";
         trigCount.classList.add("hidden");
@@ -481,12 +562,13 @@ function chatRenderer(selectThread, refresh, replyActions, treeActions = {}) {
       if (subBadge) subBadge.classList.add("hidden");
       if (parentBackWrap) parentBackWrap.classList.add("hidden");
       state.activeParentThreadId = "";
-      trigger.disabled = true;
-      if (state.treeSig !== "__empty__") {
-        treeEl.innerHTML = `<div class="tree-empty">暂无会话记录</div>`;
+      trigger.disabled = !state.data?.sessionManagement;
+      const emptySig = state.data?.archivedView ? "__archived_empty__" : "__empty__";
+      if (state.treeSig !== emptySig) {
+        treeEl.innerHTML = `<div class="tree-empty">${state.data?.archivedView ? "暂无已归档会话" : "暂无会话记录"}</div>`;
         state.visibleTreeNodes = [];
         state.focusedTreeNodeId = "";
-        state.treeSig = "__empty__";
+        state.treeSig = emptySig;
         if (hadTreeFocusBeforeEmpty && isDrawerVisible()) {
           ($("drawer-close-btn") || $("drawer-search-btn"))?.focus({ preventScroll: true });
         }
@@ -495,7 +577,7 @@ function chatRenderer(selectThread, refresh, replyActions, treeActions = {}) {
     }
 
     trigger.disabled = false;
-    const current = sessions.find((s) => s.threadId === activeId) || sessions[0];
+    const current = sessions.find((s) => s.threadId === activeId) || state.data?.active?.meta || sessions[0];
     const currentParentId = current.isSubagent ? (current.rootParentThreadId || current.parentThreadId || "") : "";
     const parentSession = currentParentId ? sessions.find((s) => s.threadId === currentParentId) : null;
     state.activeParentThreadId = parentSession ? parentSession.threadId : "";
@@ -529,19 +611,13 @@ function chatRenderer(selectThread, refresh, replyActions, treeActions = {}) {
       ? (activeEl.closest("[data-node-id]")?.dataset.nodeId || state.focusedTreeNodeId)
       : state.focusedTreeNodeId;
 
-    const stateSig = [
+    const stateSig = JSON.stringify([
       q,
       activeId || "",
-      Array.from(state.collapsedProjects).sort().join(","),
-      Array.from(state.userExpandedProjects).sort().join(","),
-      Array.from(state.userExpandedBranches).sort().join(","),
-      Array.from(state.userCollapsedBranches).sort().join(","),
-      sessions
-        .map((s) =>
-          `${s.threadId}:${s.isSubagent ? 1 : 0}:${s.parentThreadId || ""}:${s.rootParentThreadId || ""}:${s.projectKey || ""}:${s.projectName || ""}:${s.status}:${s.name || ""}:${s.shortName || ""}:${s.agentPath || ""}:${s.agentNickname || ""}:${s.model || ""}:${s.serviceTier || ""}:${s.serviceTierName || ""}:${s.visibleCount || 0}:${s.displayCount || 0}:${s.updatedAt || ""}:${s.subagentCount || 0}:${s.activeSubagentCount || 0}`
-        )
-        .join("|"),
-    ].join("##");
+      state.data?.archivedView, state.data?.sessionManagement,
+      [...state.collapsedProjects].sort(), [...state.userExpandedProjects].sort(),
+      [...state.userExpandedBranches].sort(), [...state.userCollapsedBranches].sort(), sessions,
+    ]);
 
     if (stateSig === state.treeSig) {
       return;
@@ -690,6 +766,7 @@ function chatRenderer(selectThread, refresh, replyActions, treeActions = {}) {
                           : ""
                       }
                       ${relTime ? `<span class="tree-time" data-rel-ts="${esc(root.updatedAt || "")}">${esc(relTime)}</span>` : ""}
+                      ${rowManagementButtons(root)}
                     </div>
                     ${subsHtml}
                   </div>`;
@@ -970,6 +1047,7 @@ function chatRenderer(selectThread, refresh, replyActions, treeActions = {}) {
     dot.title = statusLabel(status);
 
     const chipItems = [];
+    if (meta.archived) chipItems.push('<span class="chip">已归档</span>');
     if (status === "running" || status === "waiting_input") {
       chipItems.push(`<span class="chip chip-live"><span class="chip-text">${esc(statusLabel(status))}</span></span>`);
     }
@@ -1253,6 +1331,16 @@ function chatRenderer(selectThread, refresh, replyActions, treeActions = {}) {
 
   $("tree-prev-btn")?.addEventListener("click", () => treeActions.onPrevPage?.());
   $("tree-next-btn")?.addEventListener("click", () => treeActions.onNextPage?.());
+  $("tree-active-view")?.addEventListener("click", () => treeActions.onViewChange?.(false));
+  $("tree-archive-view")?.addEventListener("click", () => treeActions.onViewChange?.(true));
+  for (const id of ["tree-rename-action", "tree-archive-action"]) {
+    $(id)?.addEventListener("click", event => runSessionAction(state.selectedActionRootId, event.currentTarget.dataset.action, "toolbar"));
+  }
+  $("session-action-bar")?.addEventListener("keydown", event => {
+    if (event.key !== "F2" || !state.selectedActionRootId) return;
+    event.preventDefault();
+    runSessionAction(state.selectedActionRootId, "rename", "toolbar");
+  });
 
   function toggleProjectCollapse(projectKey) {
     if (!projectKey) return;
@@ -1284,7 +1372,16 @@ function chatRenderer(selectThread, refresh, replyActions, treeActions = {}) {
   }
 
   const sessionTreeEl = $("session-tree");
+  sessionTreeEl.addEventListener("focusin", event => {
+    const row = event.target.closest?.("[data-thread-id]");
+    if (row) selectActionRoot(row.dataset.threadId);
+  });
   sessionTreeEl.addEventListener("click", (e) => {
+    const shortcut = e.target.closest("[data-row-action]");
+    if (shortcut) {
+      runSessionAction(shortcut.dataset.actionRoot, shortcut.dataset.rowAction, "shortcut");
+      return;
+    }
     const branchBtn = e.target.closest("[data-toggle-branch]");
     if (branchBtn) {
       e.stopPropagation();
@@ -1306,6 +1403,7 @@ function chatRenderer(selectThread, refresh, replyActions, treeActions = {}) {
 
   // WAI-ARIA tree keyboard navigation
   sessionTreeEl.addEventListener("keydown", (e) => {
+    if (e.target.closest?.("[data-row-action]")) return;
     const nodes = state.visibleTreeNodes;
     if (!nodes.length) return;
     const curNodeId = document.activeElement?.closest?.("[data-node-id]")?.dataset.nodeId || state.focusedTreeNodeId;
@@ -1313,7 +1411,10 @@ function chatRenderer(selectThread, refresh, replyActions, treeActions = {}) {
     const node = nodes[idx];
     if (!node) return;
 
-    if (e.key === "ArrowDown") {
+    if (e.key === "F2" && node.kind === "root") {
+      e.preventDefault();
+      runSessionAction(node.threadId, "rename", "tree");
+    } else if (e.key === "ArrowDown") {
       e.preventDefault();
       focusTreeNodeById(nodes[Math.min(nodes.length - 1, idx + 1)].nodeId, true);
     } else if (e.key === "ArrowUp") {
@@ -1683,6 +1784,7 @@ function chatRenderer(selectThread, refresh, replyActions, treeActions = {}) {
     state.data = reset ? null : payload;
     state.selectedThreadId = payload.activeThreadId || "";
     if (reset) {
+      state.selectedActionRootId = "";
       if (resizeRaf) cancelAnimationFrame(resizeRaf);
       resizeRaf = lastW = lastH = 0;
       bubbleMeasurePending = false;
@@ -1718,6 +1820,31 @@ function chatRenderer(selectThread, refresh, replyActions, treeActions = {}) {
   render.refreshLayout = (force = false) => {
     if (force) bubbleMeasurePending = true;
     if (bubbleMeasurePending) syncChatLayout();
+  };
+  render.openSessions = () => openDrawer($("drawer-toggle-btn"));
+  render.restoreSessionActionFocus = ({ threadId, action, surface }) => {
+    syncDrawerChrome();
+    if (!isDrawerVisible() || $("thread")?.hidden) {
+      const opener = [$("session-history"), $("drawer-toggle-btn"), $("back")].find(isRestoreTargetUsable);
+      opener?.focus({ preventScroll: true });
+      return;
+    }
+    const root = actionRoot(threadId);
+    if (root) {
+      selectActionRoot(threadId);
+      if (surface === "toolbar") {
+        $(action === "rename" ? "tree-rename-action" : "tree-archive-action")?.focus({ preventScroll: true });
+        return;
+      }
+      if (surface === "shortcut") {
+        const shortcut = [...sessionTreeEl.querySelectorAll("[data-row-action]")].find(node =>
+          node.dataset.actionRoot === threadId && node.dataset.rowAction === action);
+        if (isRestoreTargetUsable(shortcut)) { shortcut.focus({ preventScroll: true }); return; }
+      }
+      const node = state.visibleTreeNodes.find(row => row.kind === "root" && row.threadId === threadId);
+      if (node && focusTreeNodeById(node.nodeId, false)) return;
+    }
+    $(state.data?.archivedView ? "tree-archive-view" : "tree-active-view")?.focus({ preventScroll: true });
   };
   render.closeTransientDrawer = () => {
     if (!state.drawerOpen) return;

@@ -9,6 +9,7 @@
     "model_catalog",
     "check_updates",
   ]);
+  const SESSION_OPERATIONS = new Set(["archive_session", "unarchive_session", "rename_session", "reconcile_session"]);
   const params = new URLSearchParams(window.location.search);
   const conversationId = window.sidecar?.conversationId || params.get("conversationId") || "";
   const convToken = document.querySelector?.('meta[name="cs-conv-token"]')?.getAttribute?.("content") || "";
@@ -81,6 +82,7 @@
       } catch {
         const err = new Error(`本地面板响应异常（HTTP ${response.status}）。`);
         if (READ_ONLY_TOOLS.has(name) && (response.status === 502 || response.status === 503)) err.code = "PANEL_RETRYABLE";
+        if (SESSION_OPERATIONS.has(name)) Object.assign(err, { outcome: "unknown", opId: args?.opId });
         throw err;
       }
       if (!response.ok || payload?.isError) {
@@ -91,6 +93,9 @@
         }
         if (payload?.code) err.code = payload.code;
         else if (READ_ONLY_TOOLS.has(name) && (response.status === 502 || response.status === 503)) err.code = "PANEL_RETRYABLE";
+        if (SESSION_OPERATIONS.has(name) && !err.outcome && (!payload?.isError || [502, 504].includes(response.status))) {
+          Object.assign(err, { outcome: "unknown", opId: args?.opId });
+        }
         throw err;
       }
       return payload?.result;

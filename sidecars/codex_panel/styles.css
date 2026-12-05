@@ -496,6 +496,49 @@ html, body {
   border-bottom: 1px solid var(--cs-border);
 }
 
+.session-view-mode {
+  flex: 0 0 auto;
+  align-self: flex-start;
+  margin: 7px 10px 0;
+}
+.session-view-mode [aria-pressed="true"] { background: var(--cs-muted); color: var(--cs-fg); }
+.session-action-bar {
+  display: grid;
+  flex: 0 0 auto;
+  gap: 5px;
+  padding: 8px 10px;
+  border-top: 1px solid var(--cs-border);
+  font-size: 12px;
+}
+.session-action-bar strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.session-action-bar small { color: var(--cs-fg-muted); }
+.session-action-bar small:empty { display: none; }
+.session-action-buttons { display: flex; flex-wrap: wrap; gap: 6px; }
+.session-action-btn {
+  color: var(--cs-fg);
+  background: var(--cs-bg);
+  border: 1px solid var(--cs-border);
+  border-radius: 6px;
+  padding: 4px 8px;
+  font: inherit;
+  cursor: pointer;
+}
+.session-action-btn:where(:disabled, [aria-disabled="true"]) { opacity: .55; cursor: default; }
+.session-action-btn:focus-visible, .tree-row-action:focus-visible { outline: 2px solid var(--cs-primary); outline-offset: 1px; }
+.tree-row-action {
+  flex: 0 0 auto;
+  padding: 2px 4px;
+  color: var(--cs-fg-muted);
+  background: transparent;
+  border: 0;
+  border-radius: 4px;
+  font: inherit;
+  font-size: 10px;
+  cursor: pointer;
+}
+.tree-row-action:hover { color: var(--cs-fg); background: var(--cs-muted); }
+#unbind-session, #session-history { margin-top: 6px; }
+
 .drawer-search-box {
   position: relative;
   display: flex;
@@ -1404,6 +1447,45 @@ button.md-link-action { max-width: 100%; vertical-align: baseline; }
 #update-dialog a { color: var(--cs-primary); margin-right: 8px; }
 #update-dialog code { overflow-wrap: anywhere; font-family: var(--cs-mono); }
 #update-dialog form { display: flex; justify-content: flex-end; gap: 8px; }
+
+#rename-dialog {
+  width: min(390px, calc(100% - 24px));
+  border: 1px solid var(--cs-border);
+  border-radius: 10px;
+  padding: 14px;
+  color: var(--cs-fg);
+  background: var(--cs-surface);
+}
+#rename-dialog::backdrop { background: #0008; }
+#rename-dialog h2 { margin: 0; font-size: 15px; }
+#rename-target, #rename-alert { overflow-wrap: anywhere; }
+#rename-form { display: grid; gap: 7px; }
+#rename-name {
+  width: 100%;
+  padding: 6px 8px;
+  color: var(--cs-fg);
+  background: var(--cs-bg);
+  border: 1px solid var(--cs-border);
+  border-radius: 6px;
+  font: inherit;
+  resize: none;
+}
+#rename-alert { margin: 0; min-height: 1em; }
+.rename-buttons { display: flex; justify-content: flex-end; gap: 8px; }
+.panel-toast {
+  position: fixed;
+  z-index: 20;
+  right: 12px;
+  bottom: 34px;
+  max-width: min(440px, calc(100% - 24px));
+  padding: 8px 12px;
+  border: 1px solid var(--cs-border);
+  border-radius: 8px;
+  color: var(--cs-fg);
+  background: var(--cs-surface);
+  overflow-wrap: anywhere;
+}
+.panel-toast:empty { opacity: 0; pointer-events: none; }
 #thread { display: flex; flex-direction: column; flex: 1; min-height: 0; position: relative; }
 #chat-scroll { min-height: 0; }
 #panel-notice { margin: auto; }
