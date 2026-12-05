@@ -4,6 +4,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { readOfflineCodexRows } from "../../lib/codex-store.mjs";
 import {
   cleanPathPrefix,
   formatSubagentLabels,
@@ -21,7 +22,7 @@ const THREAD_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
 const pageSnapshots = new Map(); // token -> { query, orderedIds, createdAt }
 
 function getRuntimePaths() {
-  const stateDir = process.env.CODEX_BRIDGE_STATE_DIR || path.join(os.homedir(), ".gemini", "cache", "codex-supervisor");
+  const stateDir = process.env.CODEX_BRIDGE_STATE_DIR || process.env.CODEX_SUPERVISOR_STATE_DIR || path.join(os.homedir(), ".gemini", "cache", "codex-supervisor");
   const codexHome = process.env.CODEX_HOME || path.join(os.homedir(), ".codex");
   return {
     logsDir: path.join(stateDir, "logs"),
@@ -1260,6 +1261,32 @@ export function resetCachesForTest() {
   indexCache = { path: "", mtimeMs: 0, size: 0, titles: new Map() };
 }
 
+function offlineSessionMetadata(catalog, owner, rows) {
+  const active = (catalog?.bindings ?? []).filter(row => row.status === "active");
+  const bound = new Set(active.map(row => row.threadId));
+  const leased = new Set((catalog?.leases ?? []).map(row => row.threadId));
+  const archived = new Set((catalog?.archives ?? []).map(row => row.threadId));
+  const names = new Map((catalog?.renames ?? []).map(row => [row.threadId, row.name]));
+  const owners = new Map((catalog?.owners ?? []).map(row => [row.threadId, row.ownerConversationId]));
+  const fenced = new Set((catalog?.pendingOps ?? []).flatMap(op => [op.threadId, ...(op.observedState?.descendants ?? [])]));
+  const lineage = (catalog?.verifiedLineage ?? []).filter(row => row.revokedAt === null);
+  const blockedRoots = new Set(lineage.filter(row => fenced.has(row.threadId)).map(row => row.rootThreadId));
+  const meta = Object.create(null);
+  for (const { threadId, rootThreadId } of lineage) {
+    if (threadId !== rootThreadId) continue;
+    const row = rows.get(threadId);
+    meta[threadId] = {
+      archived: row ? row.archived === true : archived.has(threadId),
+      name: row?.displayName ?? row?.fallbackName ?? names.get(threadId) ?? null,
+      owned: owners.get(threadId) === owner,
+      idle: !blockedRoots.has(threadId),
+      historyEligible: !bound.has(threadId) && !leased.has(threadId),
+      sharedEligible: !leased.has(threadId),
+    };
+  }
+  return meta;
+}
+
 /**
  * Core read-only state builder:
  * 1. Merge ALL log indexes + live daemon threads;
@@ -1272,7 +1299,7 @@ export async function buildPanelState(data = {}, opts = {}) {
   const { models } = opts;
   const daemonInstanceId = opts.home?.daemonInstanceId ?? null;
   const explicitNullThread = data.threadId === null;
-  const requestedThread = typeof data.threadId === "string" ? data.threadId.trim() : "";
+  let requestedThread = typeof data.threadId === "string" ? data.threadId.trim() : "";
   const normalizedQuery = typeof data.query === "string" ? data.query.trim().toLowerCase() : "";
   const effectiveLimit = Number.isSafeInteger(data.limit)
     ? Math.min(MAX_PAGE_SIZE, Math.max(1, data.limit))
@@ -1280,8 +1307,8 @@ export async function buildPanelState(data = {}, opts = {}) {
   const rawOffset = Number.isSafeInteger(data.offset) && data.offset >= 0 ? data.offset : 0;
   const nowMs = Number.isFinite(opts.nowMs) ? opts.nowMs : Date.now();
   const liveStatus = opts.liveStatusOverride;
-  const managed = opts.sessionCatalog;
-  const managedMeta = managed?.sessionMeta ?? {};
+  const offline = opts.offlineCatalog;
+  const managed = opts.sessionCatalog ?? (offline && (offline.persisted ?? {}));
   const verifiedLineage = new Map((managed?.verifiedLineage ?? []).filter(row => row.revokedAt === null).map(row => [row.threadId, row]));
   const allowedRoots = opts.rootIds && new Set(opts.rootIds);
 
@@ -1319,7 +1346,7 @@ export async function buildPanelState(data = {}, opts = {}) {
       effectiveClassMap.set(tid, rec);
     }
   }
-  if (managed?.backfillComplete) {
+  if (managed?.backfillComplete || offline) {
     for (const [id, row] of verifiedLineage) {
       if (effectiveClassMap.get(id)?.kind === "ignored") continue;
       effectiveClassMap.set(id, { kind: row.threadId === row.rootThreadId ? "managed_root" : "managed_subagent", sourceVerified: true });
@@ -1344,12 +1371,17 @@ export async function buildPanelState(data = {}, opts = {}) {
   }
 
   const allIds = Array.from(new Set([...lightById.keys(), ...liveMap.keys()]));
+  const offlineRows = offline && readOfflineCodexRows([...allIds, ...verifiedLineage.keys()], offline.persisted?.startup);
+  const managedMeta = offline ? offlineSessionMetadata(offline.persisted, offline.owner, offlineRows) : managed?.sessionMeta ?? {};
   const dbQueryOpts = {
     dbPath: paths.stateDb,
     ...(Number.isFinite(opts.nowMs) ? { nowMs: opts.nowMs } : {}),
     ...(Number.isFinite(opts.dbCacheTtlMs) ? { cacheTtlMs: opts.dbCacheTtlMs } : {}),
   };
-  const consistentDb = managed && new Map((managed.codexRows ?? []).map(row => [row.id, {
+  const consistentDb = offline ? new Map([...offlineRows].map(([id, row]) => [id, {
+    cwd: row.cwd, model: row.model, sourceInfo: parseSessionSource(row.source), hasSourceColumn: Object.hasOwn(row, "source"),
+    agentNickname: row.agent_nickname, agentRole: row.agent_role,
+  }])) : managed && new Map((managed.codexRows ?? []).map(row => [row.id, {
     cwd: row.cwd, model: row.model, sourceInfo: parseSessionSource(row.source), hasSourceColumn: Object.hasOwn(row, "source"),
     agentNickname: row.agentNickname, agentRole: row.agentRole,
   }]));
@@ -1369,6 +1401,7 @@ export async function buildPanelState(data = {}, opts = {}) {
     const live = liveMap.get(tid) || null;
     const liveClass = effectiveClassMap.get(tid) || null;
     const dbRow = dbMetaMap.get(tid) || null;
+    const offlineRow = offlineRows?.get(tid);
     const dbSrc = dbRow?.sourceInfo || { kind: "unknown" };
 
     // Strict 4-tier classification: Live Bridge -> Explicit Log -> SQLite -> Legacy Fallback
@@ -1478,7 +1511,7 @@ export async function buildPanelState(data = {}, opts = {}) {
       name = labels.fullName;
     } else {
       name =
-        (Object.hasOwn(managedMeta, tid) && managedMeta[tid].name) || live?.name ||
+        (Object.hasOwn(managedMeta, tid) && managedMeta[tid].name) || offlineRow?.displayName || offlineRow?.fallbackName || live?.name ||
         light?.name ||
         titleMap.get(tid) ||
         light?.fallbackSnippet ||
@@ -1489,6 +1522,12 @@ export async function buildPanelState(data = {}, opts = {}) {
     const counts = light?.counts || { core: 0, narration: 0, tool: 0 };
     const status = live?.status || light?.status || "idle";
     const proj = normalizeProjectInfo(baseCwd);
+    // A logged root with positive local Codex evidence can request backfill on the first Bridge start.
+    const canBackfill = offline && !offline.persisted && rootVerified && dbSrc.kind === "top_level" &&
+      typeof offlineRow?.archived === "boolean";
+    const actionMeta = managedMeta[tid] ?? (canBackfill ? {
+      archived: offlineRow.archived, name, idle: true, owned: false, historyEligible: true, sharedEligible: true,
+    } : null);
 
     candidates.set(tid, {
       threadId: tid,
@@ -1497,7 +1536,8 @@ export async function buildPanelState(data = {}, opts = {}) {
       ...(isSubagent ? {} : rootVerified ? {} : { sourceVerified: false }),
       parentThreadId,
       rootParentThreadId: isSubagent ? (verifiedLineage.get(tid)?.rootThreadId || live?.rootParentThreadId || light?.rootParentThreadId || null) : null,
-      ...(Object.hasOwn(managedMeta, tid) ? { archived: managedMeta[tid].archived, sessionActions: managedMeta[tid] } : {}),
+      ...(actionMeta ? { archived: actionMeta.archived, sessionActions: actionMeta } :
+        typeof offlineRow?.archived === "boolean" ? { archived: offlineRow.archived } : {}),
       depth,
       agentPath,
       agentNickname,
@@ -1697,6 +1737,14 @@ export async function buildPanelState(data = {}, opts = {}) {
     return a.root.threadId.localeCompare(b.root.threadId);
   });
 
+  let homeState = opts.home;
+  const boundId = homeState?.currentThreadId;
+  if (boundId && (managedMeta[boundId]?.archived || rootsMap.get(boundId)?.archived || offlineRows?.get(boundId)?.archived === true)) {
+    homeState = { ...homeState, currentThreadId: null, currentModel: null, currentEffort: null, currentServiceTier: null,
+      ...(offline ? { selection: offline.unboundSelection } : {}) };
+    if (offline?.followBinding) requestedThread = "";
+  }
+
   // Step 3: Filter + stable pageToken snapshot cursor pagination + independent pinned root merging
   let requestedRootId = null;
   if (requestedThread) {
@@ -1714,7 +1762,7 @@ export async function buildPanelState(data = {}, opts = {}) {
   const archivedView = data.archived === true;
   const matchedRoots = rootEntries.filter(entry => Boolean(entry.root.archived) === archivedView &&
     (!normalizedQuery || entryMatchesQuery(entry, normalizedQuery)));
-  const snapshotQuery = managed ? JSON.stringify([archivedView, managed.storeInstanceId, managed.catalogRevision,
+  const snapshotQuery = managed ? JSON.stringify([archivedView, Boolean(offline), managed.storeInstanceId, managed.catalogRevision,
     managed.codexMetaVersion, managed.localMgmtVersion, normalizedQuery]) : normalizedQuery;
   const matchedById = new Map(matchedRoots.map((e) => [e.root.threadId, e]));
 
@@ -1769,7 +1817,7 @@ export async function buildPanelState(data = {}, opts = {}) {
   // Merge pinned roots (requested root + bound root when not searching) independently so page rows are never evicted
   const pinnedIds = [];
   if (requestedRootId) pinnedIds.push(requestedRootId);
-  if (!normalizedQuery && opts.home?.currentThreadId) pinnedIds.push(opts.home.currentThreadId);
+  if (!normalizedQuery && homeState?.currentThreadId) pinnedIds.push(homeState.currentThreadId);
   for (const pinId of pinnedIds) {
     if (selectedIds.has(pinId)) continue;
     const foundEntry = rootEntryById.get(pinId);
@@ -1904,23 +1952,23 @@ export async function buildPanelState(data = {}, opts = {}) {
   }
 
   const hasAuthoritativeBound =
-    opts.home &&
-    (Object.prototype.hasOwnProperty.call(opts.home, "currentModel") ||
-      Object.prototype.hasOwnProperty.call(opts.home, "currentEffort"));
-  const home = opts.home && {
-    currentThreadId: opts.home.currentThreadId ?? null,
-    ...(managed ? { bindingGen: opts.home.bindingGen ?? 0 } : {}),
+    homeState &&
+    (Object.prototype.hasOwnProperty.call(homeState, "currentModel") ||
+      Object.prototype.hasOwnProperty.call(homeState, "currentEffort"));
+  const home = homeState && {
+    currentThreadId: homeState.currentThreadId ?? null,
+    ...(managed ? { bindingGen: homeState.bindingGen ?? 0 } : {}),
     ...(hasAuthoritativeBound
       ? {
-          currentModel: opts.home.currentModel ?? null,
-          currentEffort: opts.home.currentEffort ?? null,
+          currentModel: homeState.currentModel ?? null,
+          currentEffort: homeState.currentEffort ?? null,
         }
       : {}),
-    ...(Object.hasOwn(opts.home, "currentServiceTier") ? { currentServiceTier: opts.home.currentServiceTier ?? null } : {}),
-    current: rootsMap.get(opts.home.currentThreadId) || null,
-    recent: rootEntries.filter(({ root }) => !root.archived && root.threadId !== opts.home.currentThreadId).slice(0, 8).map(entry => entry.root),
-    selection: opts.home.selection,
-    defaults: opts.home.defaults,
+    ...(Object.hasOwn(homeState, "currentServiceTier") ? { currentServiceTier: homeState.currentServiceTier ?? null } : {}),
+    current: rootsMap.get(homeState.currentThreadId) || null,
+    recent: rootEntries.filter(({ root }) => !root.archived && root.threadId !== homeState.currentThreadId).slice(0, 8).map(entry => entry.root),
+    selection: homeState.selection,
+    defaults: homeState.defaults,
   };
 
   // Step 6: Structured ETag covering tree identity/metadata, active message content, AND full draft text + draft itemIds
@@ -1982,6 +2030,7 @@ export async function buildPanelState(data = {}, opts = {}) {
     pageReset ? 1 : 0,
     data.pageToken ? (pageToken || "") : "",
     opts.sessionManagement && JSON.stringify(opts.sessionManagement),
+    opts.sessionManagement && archivedView,
     home && JSON.stringify(home),
   ].join("|");
 

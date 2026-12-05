@@ -16,6 +16,13 @@ export function matchesPanelOwner(ticket, owner) {
   try { return claims(ticket.split(".", 1)[0])[0] === owner; } catch { return false; }
 }
 
+// An unsigned claim can reject a read ticket early. It cannot authorize a write.
+export function hasPanelWriteClaim(ticket, capability) {
+  try {
+    return /^[\w-]{1,1024}\.[\w-]{43}$/.test(ticket) && claims(ticket.split(".", 1)[0])[4] === capability;
+  } catch { return false; }
+}
+
 // A token belongs to one owning conversation and one generation of its anchor thread.
 export function createPanelAccess(owners, identities, now = Date.now, hasHistory = () => false) {
   const key = randomBytes(32);
@@ -27,9 +34,11 @@ export function createPanelAccess(owners, identities, now = Date.now, hasHistory
       (identity ? identity.kind === "managed_root" && identity.sourceVerified !== false : record.restored && hasHistory(id));
   };
 
+  const capabilities = ["read", "manage", "preferences"];
+
   function issue(owner, threadId = null, cap = "read") {
     const entry = owners.get(threadId);
-    if (!owner || !["read", "manage"].includes(cap) || (cap === "manage" && threadId === null) ||
+    if (!owner || !capabilities.includes(cap) || (cap === "manage" && threadId === null) ||
         (threadId !== null && (typeof threadId !== "string" || !ownsRoot(owner, threadId)))) throw forbidden();
     const payload = Buffer.from(JSON.stringify([owner, threadId, entry?.ownerGen ?? null, now() + lifetimeMs, cap])).toString("base64url");
     return payload + "." + sign(payload).toString("base64url");
@@ -41,7 +50,7 @@ export function createPanelAccess(owners, identities, now = Date.now, hasHistory
     if (!timingSafeEqual(sign(payload), Buffer.from(signature, "base64url"))) throw forbidden();
     const [owner, anchor, ownerGen, expiresAt, cap = "read"] = claims(payload);
     const entry = owners.get(anchor);
-    if (!["read", "manage"].includes(cap) || now() >= expiresAt || (anchor !== null && (!ownsRoot(owner, anchor) || entry.ownerGen !== ownerGen))) throw forbidden();
+    if (!capabilities.includes(cap) || now() >= expiresAt || (anchor !== null && (!ownsRoot(owner, anchor) || entry.ownerGen !== ownerGen))) throw forbidden();
 
     const threadId = requestedThread === undefined ? anchor : requestedThread;
     if (requestedThread !== undefined && (typeof threadId !== "string" || !ownsRoot(owner, threadId))) throw forbidden();

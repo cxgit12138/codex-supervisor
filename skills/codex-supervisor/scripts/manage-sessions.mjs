@@ -20,6 +20,7 @@ function fresh(read, scope) {
 }
 
 const rpcMethods = { archive: "thread/archive", unarchive: "thread/unarchive", rename: "thread/name/set" };
+const localActor = mode => `${mode}:local`;
 
 export function createSessionController({ management, getStore, verifyConfig, lock, rpc, runtime, audit, legacyBound, legacyProtocol, backfill, observeArchived }) {
   const replies = new Map();
@@ -57,17 +58,28 @@ export function createSessionController({ management, getStore, verifyConfig, lo
     if (panel && (panel.cap !== "manage" || owned?.ownerConversationId !== panel.owner)) {
       throw error(403, "MANAGE_FORBIDDEN", "A managing ticket and verified ownership are required");
     }
-    if (context.mode === "history" && (snapshot.bindings.some(row => row.status === "active" && row.threadId === threadId) ||
-        snapshot.leases.some(row => row.threadId === threadId) || legacyBound(threadId))) {
-      throw error(409, "THREAD_IN_USE", "A binding or lease protects this thread");
+    if (context.mode === "history" || context.mode === "shared") {
+      const bindings = snapshot.bindings.filter(row => row.status === "active" && row.threadId === threadId);
+      const bindingProtected = context.mode === "history" ? bindings.length > 0 || legacyBound(threadId) :
+        bindings.some(row => row.owner !== owned?.ownerConversationId) || (!bindings.length && legacyBound(threadId));
+      if (bindingProtected || snapshot.leases.some(row => row.threadId === threadId)) {
+        throw error(409, "THREAD_IN_USE", "A binding or lease protects this thread");
+      }
     }
-    return { actorKey: panel ? `panel:${panel.owner}` : context.mode === "history" ? "history:local" : "cli:local", panel };
+    return { actorKey: panel ? `panel:${panel.owner}` : localActor(context.mode), panel };
   }
 
   function assertDeadline(options) {
     if (options.signal?.aborted || Date.now() >= options.deadlineMs) {
       throw error(options.signal?.aborted ? 503 : 408, options.signal?.aborted ? "OP_CANCELLED" : "OP_DEADLINE", "Operation expired before dispatch", { opId: options.opId, outcome: "not_dispatched" });
     }
+  }
+
+  function managementSubtree(store, local, threadId, options) {
+    const discovered = store.discoverDescendants(threadId, options);
+    if (discovered === null) throw error(503, "LINEAGE_UNAVAILABLE", "Could not verify the Codex subtree");
+    return [...new Set([...local.lineage.filter(row => row.rootThreadId === threadId && row.threadId !== threadId && row.revokedAt === null)
+      .map(row => row.threadId), ...discovered])].sort();
   }
 
   async function admission(options, work) {
@@ -176,6 +188,7 @@ export function createSessionController({ management, getStore, verifyConfig, lo
     return lock(threadId, () => {
       const options = { deadlineMs: Date.now() + 2000, signal, timeoutMs: rpcTimeoutMs, opId };
       return admission(options, async () => {
+        if (context.mode === "panel") authorizePanel(context.ticket, threadId);
         const { store, scope } = await getAuthority({ options });
         backfill?.(store, scope, options);
         let local = management.readSnapshot(scope, options);
@@ -188,11 +201,9 @@ export function createSessionController({ management, getStore, verifyConfig, lo
         }
         const root = local.lineage.find(row => row.threadId === threadId && row.rootThreadId === threadId && row.revokedAt === null);
         if (!root) throw error(409, "ROOT_UNVERIFIED", "Target is not a verified managed root");
-        const checkSubtree = action !== "rename" || context.mode === "history";
-        const discovered = checkSubtree ? store.discoverDescendants(threadId, options) : [];
-        if (discovered === null) throw error(503, "LINEAGE_UNAVAILABLE", "Could not verify the Codex subtree");
-        const subtree = !checkSubtree ? [] : [...new Set([...local.lineage.filter(row => row.rootThreadId === threadId && row.threadId !== threadId && row.revokedAt === null)
-          .map(row => row.threadId), ...discovered])];
+        const idleRequired = action === "archive" || context.mode === "history" || context.mode === "shared";
+        const checkSubtree = action !== "rename" || idleRequired;
+        const subtree = checkSubtree ? managementSubtree(store, local, threadId, options) : [];
         const descendants = action === "rename" ? [] : subtree;
         const ids = [threadId, ...descendants];
         const preflightIds = [threadId, ...subtree];
@@ -208,14 +219,16 @@ export function createSessionController({ management, getStore, verifyConfig, lo
         const baselineName = action === "rename" && !isLocal && main.row?.displayName == null ?
           await threadName(threadId, options) : main.row?.displayName;
         let loaded;
-        if (action === "archive" || context.mode === "history") {
+        if (idleRequired) {
           runtime.assertIdle(preflightIds);
           if (!isLocal) {
             loaded = await loadedThreads(options);
             for (const id of preflightIds) if (loaded.has(id)) {
               assertDeadline(options);
               const response = await rpc("thread/read", { threadId: id, includeTurns: false }, Math.max(1, options.deadlineMs - Date.now()));
-              if (response?.thread?.status?.type !== "idle") throw error(409, "THREAD_BUSY", "A thread in the subtree is active or unverified");
+              if (response?.thread?.id !== id || response.thread.status?.type !== "idle") {
+                throw error(409, "THREAD_BUSY", "A thread in the subtree is active or unverified");
+              }
             }
           }
           runtime.assertIdle(preflightIds);
@@ -227,6 +240,15 @@ export function createSessionController({ management, getStore, verifyConfig, lo
         if (store.readSnapshot(preflightIds, options).codexMetaVersion !== beforeStore.codexMetaVersion) throw error(409, "STORE_CHANGED", "Thread metadata changed before dispatch");
         local = management.readSnapshot(scope, options);
         authorize(context, threadId, local, authorizePanel);
+        if (checkSubtree && JSON.stringify(managementSubtree(store, local, threadId, options)) !== JSON.stringify(subtree)) {
+          throw error(409, "STORE_CHANGED", "Thread descendants changed before dispatch");
+        }
+        if (context.mode === "shared") {
+          const targets = new Set(preflightIds);
+          if (local.pendingOps.some(op => targets.has(op.threadId) || op.observedState?.descendants?.some(id => targets.has(id)))) {
+            throw error(409, "OP_STILL_BLOCKING", "A conflicting operation is unsettled");
+          }
+        }
         const knownOwner = local.owners.find(row => row.threadId === threadId);
         const activeBindings = local.bindings.filter(row => row.threadId === threadId && row.status === "active");
         const binding = knownOwner ? activeBindings.find(row => row.owner === knownOwner.ownerConversationId) :
@@ -286,7 +308,8 @@ export function createSessionController({ management, getStore, verifyConfig, lo
     return lock(op.threadId, async () => {
       const options = { opId, signal, deadlineMs: Date.now() + 2000 };
       assertDeadline(options);
-      const actorKey = context.mode === "panel" ? `panel:${authorizePanel(context.ticket, op.threadId).owner}` : "history:local";
+      const actorKey = context.mode === "panel" ? `panel:${authorizePanel(context.ticket, op.threadId).owner}` :
+        context.mode === "shared" && op.actorKey === "history:local" ? op.actorKey : localActor(context.mode);
       if (context.mode !== "cli" && actorKey !== op.actorKey) throw error(403, "OP_ACTOR", "Operation belongs to another actor");
       const reply = replies.get(opId) ?? op.observedState?.rpcReply;
       if (reply && getStore()?.getStatus().appServerConnId === op.appServerConnId && ["dispatched", "unknown"].includes(op.phase)) {

@@ -2,8 +2,9 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { once } from "node:events";
-import { spawn } from "node:child_process";
+import { EventEmitter, once } from "node:events";
+import childProcess, { spawn } from "node:child_process";
+import { syncBuiltinESMExports } from "node:module";
 import { createServer } from "node:net";
 import { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
@@ -82,6 +83,70 @@ test("Sidecar rejects every management write before dispatch without per-request
   }
 });
 
+test("Sidecar keeps a detached Bridge startup in flight after the requesting tab disconnects", async t => {
+  const state = fs.mkdtempSync(path.join(os.tmpdir(), "sidecar-startup-"));
+  const previous = process.env.CODEX_BRIDGE_STATE_DIR;
+  const tokenKey = "ANTIGRAVITY_SIDECAR_UI_TOKEN";
+  const previousTokenKey = Object.keys(process.env).find(key => key.toUpperCase() === tokenKey);
+  const previousToken = previousTokenKey && process.env[previousTokenKey];
+  if (previousTokenKey) delete process.env[previousTokenKey];
+  const fixtureTokenKey = process.platform === "win32" ? tokenKey.toLowerCase() : tokenKey;
+  process.env[fixtureTokenKey] = "host-only-fixture-token";
+  process.env.CODEX_BRIDGE_STATE_DIR = state;
+  let notifySpawn;
+  const spawned = new Promise(resolve => { notifySpawn = resolve; });
+  let unrefs = 0;
+  const launch = t.mock.method(childProcess, "spawn", (file, args, options) => {
+    assert.equal(file, process.execPath);
+    assert.equal(path.basename(args[0]), "bridge-daemon.mjs");
+    assert.deepEqual([options.detached, options.stdio, options.windowsHide, options.env.CODEX_BRIDGE_STATE_DIR],
+      [true, "ignore", true, state]);
+    assert.ok(Object.keys(options.env).every(key => key.toUpperCase() !== tokenKey));
+    const child = new EventEmitter();
+    child.unref = () => { unrefs++; notifySpawn(); };
+    return child;
+  });
+  syncBuiltinESMExports();
+  t.after(() => {
+    launch.mock.restore();
+    syncBuiltinESMExports();
+    if (previous === undefined) delete process.env.CODEX_BRIDGE_STATE_DIR;
+    else process.env.CODEX_BRIDGE_STATE_DIR = previous;
+    delete process.env[fixtureTokenKey];
+    if (previousTokenKey) process.env[previousTokenKey] = previousToken;
+    if (path.dirname(path.resolve(state)) === path.resolve(os.tmpdir())) fs.rmSync(state, { recursive: true, force: true });
+  });
+  const received = [];
+  t.mock.method(globalThis, "fetch", async (url, options) => {
+    switch (new URL(url).pathname) {
+      case "/health": return Response.json({ ok: true, capabilities: { sessionManagement: true } });
+      case "/manage/shared": {
+        const { opId } = JSON.parse(options.body);
+        received.push(opId);
+        return Response.json({ outcome: "synced", opId });
+      }
+      default: assert.fail(String(url));
+    }
+  });
+  const handle = createApiToolHandler({ enforceHttpAuthorization: true });
+  const request = (opId, signal) => handle({ name: "archive_session", args: { threadId: "main", opId } }, { writeAuthorized: true, signal });
+  const controller = new AbortController();
+  const first = request("cancelled-tab", controller.signal);
+  await spawned;
+  controller.abort();
+  const cancelled = await first;
+  assert.equal(cancelled.status, 503);
+  assert.equal(cancelled.body.code, "OP_CANCELLED");
+  assert.equal(cancelled.body.outcome, "not_dispatched");
+  const second = request("replacement-tab");
+  await new Promise(setImmediate);
+  fs.writeFileSync(path.join(state, "daemon.json"), JSON.stringify({ token: "fixture", port: 49152 }));
+  assert.equal((await second).body.result?.outcome, "synced");
+  assert.deepEqual(received, ["replacement-tab"]);
+  assert.equal(launch.mock.callCount(), 1);
+  assert.equal(unrefs, 1);
+});
+
 test("Bridge and native Sidecar enforce management eligibility, fork fences, fresh names and usage preservation", { timeout: 90_000 }, async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "stage2-management-"));
   const home = path.join(root, "codex");
@@ -140,8 +205,12 @@ test("Bridge and native Sidecar enforce management eligibility, fork fences, fre
         ANTIGRAVITY_SIDECAR_UI_TOKEN: token, ANTIGRAVITY_CONVERSATION_ID: fixedOwner } });
       sidecars.push(child);
       await child.ready;
-      return { url: `http://127.0.0.1:${port}`, send: (name, args, { header = false, query = false, conversationId = fixedOwner } = {}) =>
-        jsonPost(`http://127.0.0.1:${port}/api/tool${query ? `?token=${token}` : ""}`, { name, args, conversationId }, header ? { "X-Sidecar-Token": token } : {}) };
+      const url = `http://127.0.0.1:${port}`;
+      return { url, async sign(conversationId) {
+        const html = await (await fetch(`${url}/?conversationId=${conversationId}`, { headers: { "X-Sidecar-Token": token } })).text();
+        return html.match(/name="cs-conv-token" content="([^"]+)"/)?.[1];
+      }, send: (name, args, { header = false, query = false, conversationId = fixedOwner, convToken } = {}) =>
+        jsonPost(`${url}/api/tool${query ? `?token=${token}` : ""}`, { name, args, conversationId, convToken }, header ? { "X-Sidecar-Token": token } : {}) };
     }
 
     const owned = await addThread("owner-a");
@@ -149,13 +218,29 @@ test("Bridge and native Sidecar enforce management eligibility, fork fences, fre
     const manageGrant = (await api("/panel/manage-grant", { ownerConversationId: "owner-a", threadId: owned })).data.ticket;
     assert.ok(manageGrant);
     assert.equal((await api("/panel/archive", { threadId: owned }, `Panel ${readGrant}`)).status, 403);
+    assert.equal((await api("/panel/settings", { patch: { effort: "high" } }, `Panel ${readGrant}`)).status, 403);
+    assert.equal((await api("/panel/session-settings", { threadId: owned, patch: { effort: "high" } }, `Panel ${readGrant}`)).status, 403);
     assert.equal((await api("/panel/manage-grant", { ownerConversationId: "owner-b", threadId: owned })).status, 403);
     const preview = await sidecar("owner-a", "");
     assert.doesNotMatch(await (await fetch(preview.url)).text(), /name="cs-conv-token"/);
     assert.equal((await preview.send("archive_session", { threadId: owned, ticket: manageGrant })).status, 403);
     const shared = await sidecar("", "stage2-token");
+    const sharedAccess = { header: true, conversationId: "owner-a", convToken: await shared.sign("owner-a") };
+    assert.ok(sharedAccess.convToken);
+    assert.doesNotMatch(await (await fetch(`${shared.url}/?conversationId=owner-a`)).text(), /name="cs-conv-token"/);
     assert.equal((await shared.send("archive_session", { threadId: owned }, { query: true, conversationId: "owner-a" })).status, 403);
-    assert.equal((await shared.send("archive_session", { threadId: owned }, { header: true, conversationId: "owner-a" })).data.code, "THREAD_IN_USE");
+    const sharedHome = (await shared.send("read_panel", {}, sharedAccess)).data.result;
+    assert.equal(sharedHome.sessionManagement.canManageBound, true);
+    assert.equal(sharedHome.sessionManagement.canUnbind, true);
+    assert.equal(sharedHome.home.current.threadId, owned);
+    const unbindArgs = { threadId: owned, bindingGen: sharedHome.home.bindingGen };
+    assert.equal((await shared.send("unbind_session", unbindArgs, { ...sharedAccess, convToken: undefined })).status, 403);
+    assert.equal((await shared.send("unbind_session", unbindArgs, { ...sharedAccess, conversationId: "owner-b" })).status, 403);
+    debug({ active: owned });
+    const busy = await shared.send("archive_session", { threadId: owned }, sharedAccess);
+    assert.equal(busy.status, 409, JSON.stringify(busy));
+    assert.equal(busy.data.code, "THREAD_BUSY");
+    debug({});
     assert.equal((await shared.send("rename_session", { threadId: owned, name: "forbidden", ticket: readGrant }, { header: true })).status, 403);
 
     const fixed = await sidecar("owner-a", "fixed-token");
@@ -163,6 +248,9 @@ test("Bridge and native Sidecar enforce management eligibility, fork fences, fre
     const foreign = await addThread("owner-b");
     const foreignTicket = (await api("/panel/manage-grant", { ownerConversationId: "owner-b", threadId: foreign })).data.ticket;
     assert.equal((await fixed.send("archive_session", { threadId: foreign, ticket: foreignTicket }, { header: true })).status, 403);
+    assert.equal((await fixed.send("archive_session", { threadId: foreign }, { header: true })).status, 403);
+    assert.equal((await fixed.send("archive_session", { threadId: foreign, history: true }, { header: true })).status, 403);
+    assert.equal((await shared.send("archive_session", { threadId: foreign, ticket: foreignTicket }, sharedAccess)).status, 403);
     debug({ pauseLoadedMs: 2300 });
     const expired = await api("/archive", { threadId: foreign, opId: "timed-out-preflight" });
     assert.equal(expired.status, 408, JSON.stringify(expired));
@@ -267,8 +355,9 @@ test("Bridge and native Sidecar enforce management eligibility, fork fences, fre
     assert.equal((await api("/resume", { threadId: owned, ownerConversationId: "owner-a" })).status, 200);
     const rebound = (await api("/panel/scope", {}, `Panel ${readGrant}`)).data;
     assert.ok(rebound.bindingGen > active.bindingGen);
-    const cancelledBinding = await api("/panel/unbind", { threadId: owned, bindingGen: rebound.bindingGen }, `Panel ${manageGrant}`);
-    assert.equal(cancelledBinding.data.changed, true);
+    assert.equal((await shared.send("unbind_session", unbindArgs, sharedAccess)).data.result?.changed, false);
+    const cancelledBinding = await shared.send("unbind_session", { threadId: owned, bindingGen: rebound.bindingGen }, sharedAccess);
+    assert.equal(cancelledBinding.data.result?.changed, true);
     assert.equal((await api("/panel/lease", { threadId: owned, holderId: "window-a" }, `Panel ${manageGrant}`)).data.changed, true);
     assert.equal((await shared.send("archive_session", { threadId: owned }, { header: true, conversationId: "owner-a" })).data.code, "THREAD_IN_USE");
     assert.equal((await api("/panel/lease", { threadId: owned, holderId: "window-a", release: true }, `Panel ${manageGrant}`)).data.changed, true);
@@ -303,9 +392,26 @@ test("Bridge and native Sidecar enforce management eligibility, fork fences, fre
     try {
       locked.exec("BEGIN EXCLUSIVE");
       assert.deepEqual(await usage(), yearly);
+      const browseLocked = await fixed.send("read_panel", {}, { header: true });
+      assert.equal(browseLocked.status, 200, JSON.stringify(browseLocked));
+      assert.equal(browseLocked.data.result.sessionManagement.owned, false);
       locked.exec("ROLLBACK");
     } finally { locked.close(); }
     await delay(1600);
+
+    const managementWriter = new DatabaseSync(path.join(state, "session-mgmt.sqlite"));
+    sql(db => db.prepare("INSERT INTO threads(id,title,source) VALUES ('scope-backfill-lock','Locked scope','cli')").run());
+    fs.writeFileSync(path.join(state, "logs", "scope-backfill-lock.jsonl"), JSON.stringify({ kind: "thread_meta",
+      action: "start", threadId: "scope-backfill-lock" }) + "\n");
+    try {
+      managementWriter.exec("BEGIN IMMEDIATE");
+      const scopeWhileLocked = await api("/panel/scope", {}, `Panel ${readGrant}`);
+      assert.equal(scopeWhileLocked.data.code, "PANEL_STORE_UNAVAILABLE", JSON.stringify(scopeWhileLocked));
+      const panelWhileLocked = await fixed.send("read_panel", {}, { header: true });
+      assert.equal(panelWhileLocked.status, 200, JSON.stringify(panelWhileLocked));
+      assert.equal(panelWhileLocked.data.result.sessionManagement.owned, false);
+      assert.equal((await fixed.send("connect_panel", {}, { header: true })).status, 200);
+    } finally { managementWriter.close(); }
 
     debug({ lockAfterRename: true });
     const unverifiedName = await api("/rename", { threadId: owned, name: "Reply retained", opId: "rename-locked" });
@@ -318,6 +424,7 @@ test("Bridge and native Sidecar enforce management eligibility, fork fences, fre
     const interrupted = await api("/fork", { threadId: owned });
     assert.equal(interrupted.data.outcome, "unknown", JSON.stringify(interrupted));
     assert.equal((await api("/archive", { threadId: owned })).data.code, "OP_STILL_BLOCKING");
+    assert.equal((await shared.send("rename_session", { threadId: owned, name: "Cannot cross fork fence" }, sharedAccess)).data.code, "OP_STILL_BLOCKING");
     assert.equal((await api("/resume", { threadId: owned })).data.code, "OP_STILL_BLOCKING");
     assert.equal((await api("/send", { threadId: owned, prompt: "blocked" })).data.code, "OP_STILL_BLOCKING");
     assert.equal((await api("/steer", { threadId: owned, prompt: "blocked" })).data.code, "OP_STILL_BLOCKING");
@@ -336,8 +443,10 @@ test("Bridge and native Sidecar enforce management eligibility, fork fences, fre
     assert.deepEqual(await usage(), yearly);
     for (const archived of [false, true]) {
       const offline = await fixed.send("read_panel", { archived }, { header: true });
-      assert.equal(offline.status, 409, JSON.stringify(offline));
-      assert.equal(offline.data.code, "PANEL_RETRYABLE");
+      assert.equal(offline.status, 200, JSON.stringify(offline));
+      assert.equal(offline.data.result.sessionManagement.bridgeOffline, true);
+      assert.equal(offline.data.result.archivedView, archived);
+      assert.equal(offline.data.result.sessions.some(row => row.threadId === foreign), archived);
     }
     debug({});
     bridge = startBridge();
@@ -377,8 +486,10 @@ test("Bridge and native Sidecar enforce management eligibility, fork fences, fre
     bridge = startBridge();
     await connectBridge();
     const modernWithoutInitializeHome = await fixed.send("read_panel", {}, { header: true });
-    assert.equal(modernWithoutInitializeHome.status, 409, JSON.stringify(modernWithoutInitializeHome));
-    assert.equal(modernWithoutInitializeHome.data.code, "PANEL_RETRYABLE");
+    assert.equal(modernWithoutInitializeHome.status, 200, JSON.stringify(modernWithoutInitializeHome));
+    assert.equal(modernWithoutInitializeHome.data.result.sessionManagement.owned, false);
+    const unverifiedUsage = await fixed.send("read_usage", {}, { header: true });
+    assert.equal(unverifiedUsage.status, 409, JSON.stringify(unverifiedUsage));
     assert.equal((await api("/stop", {})).status, 200);
     await bridge.exit;
 

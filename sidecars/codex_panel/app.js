@@ -145,6 +145,11 @@ function chatRenderer(selectThread, refresh, replyActions, treeActions = {}) {
     if (access?.owned && info.owned) {
       return action === "archive" && !info.idle ? { reason: "归档需要会话及其子代理处于空闲状态。" } : { history: false };
     }
+    if (access?.canManageBound) {
+      if (!info.sharedEligible) return { reason: "有效绑定或宿主租约正在保护此会话。" };
+      if (!info.idle) return { reason: "会话及其子代理空闲后才可管理。" };
+      return { history: true };
+    }
     if (access?.history) {
       if (!info.historyEligible) return { reason: "当前绑定或租约仍有效，请在所属对话或 CLI 中管理。" };
       if (!info.idle) return { reason: "历史会话及其子代理空闲后才可管理。" };
@@ -193,9 +198,10 @@ function chatRenderer(selectThread, refresh, replyActions, treeActions = {}) {
   function rowManagementButtons(root) {
     if (!state.data?.sessionManagement || !root.sessionActions) return "";
     return ["rename", root.archived ? "unarchive" : "archive"].map(action => {
-      if (actionAvailability(root, action).reason) return "";
+      const { reason } = actionAvailability(root, action);
+      if (reason && !(root.archived && action === "rename")) return "";
       const label = `${actions[action]} ${rootLabel(root)}`;
-      return `<button type="button" class="tree-row-action" tabindex="-1" data-row-action="${action}" data-action-root="${esc(root.threadId)}" aria-label="${esc(label)}" title="${esc(label)}">${actions[action]}</button>`;
+      return `<button type="button" class="tree-row-action" tabindex="-1" data-row-action="${action}" data-action-root="${esc(root.threadId)}" aria-label="${esc(label)}" aria-disabled="${Boolean(reason)}" title="${esc(reason || label)}">${actions[action]}</button>`;
     }).join("");
   }
 

@@ -1,7 +1,7 @@
 // Native local Sidecar backend for Codex Supervisor.
 // Serves the panel directly from 127.0.0.1 with zero remote sandbox latency,
 // instant offline first-paint from local logs/preferences, and automatic live Bridge upgrade.
-import { execFile } from "node:child_process";
+import { spawn } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
@@ -9,6 +9,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { gunzipSync } from "node:zlib";
+import { setTimeout as delay } from "node:timers/promises";
 import { buildPanelState, readLoggedThreadSelection } from "./panel-state.mjs";
 import { secureDirectory, verifyAncestorsClean } from "../../lib/fs-security.mjs";
 import { validateSelection, isValidServiceTierString } from "../../lib/service-tier.mjs";
@@ -16,12 +17,13 @@ import { createPreferences } from "../../lib/preferences.mjs";
 import { loadThreadOwners, threadIdPattern } from "../../lib/thread-ownership.mjs";
 import { readUsage } from "../../lib/usage.mjs";
 import { createUpdateChecker, pluginVersion, repositoryUrl } from "../../lib/update.mjs";
-import { matchesPanelOwner } from "../../skills/codex-supervisor/scripts/panel-access.mjs";
-import { readConsistentPanel, readPersistedUsageLineage, validateAndNormalizeSessionName } from "../../lib/session-management.mjs";
+import { hasPanelWriteClaim, matchesPanelOwner } from "../../skills/codex-supervisor/scripts/panel-access.mjs";
+import { readConsistentPanel, readPersistedPanelCatalog, readPersistedUsageLineage, validateAndNormalizeSessionName } from "../../lib/session-management.mjs";
+import { readOfflineCodexRows } from "../../lib/codex-store.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const vendorDir = path.join(__dirname, "vendor");
-const bridgeCli = fileURLToPath(new URL("../../skills/codex-supervisor/scripts/codex-ctl.mjs", import.meta.url));
+const bridgeDaemon = fileURLToPath(new URL("../../skills/codex-supervisor/scripts/bridge-daemon.mjs", import.meta.url));
 const checkUpdate = createUpdateChecker();
 
 const NO_STORE = { "Cache-Control": "no-store" };
@@ -31,8 +33,7 @@ const { DatabaseSync } = await import("node:sqlite").catch(() => ({}));
 const onlineRetryAt = new Map();
 const emptyCatalog = { models: [], configuredModel: "", configuredEffort: "", configuredServiceTier: "",
   serviceTiersKnown: false, catalogComplete: false, daemonInstanceId: null, bridgeSupportsServiceTier: false };
-let catalogBootstrap;
-let catalogRetryAt = 0;
+const bridgeStartups = new Map();
 const sessionTools = new Map([["archive_session", "archive"], ["unarchive_session", "unarchive"], ["rename_session", "rename"],
   ["reconcile_session", "reconcile"], ["unbind_session", "unbind"], ["session_lease", "lease"]]);
 const writeTools = new Set(["save_settings", "save_session", ...sessionTools.keys()]);
@@ -85,7 +86,7 @@ function matchesType(value, spec) {
 }
 
 function getStateDir() {
-  return process.env.CODEX_BRIDGE_STATE_DIR || path.join(os.homedir(), ".gemini", "cache", "codex-supervisor");
+  return process.env.CODEX_BRIDGE_STATE_DIR || process.env.CODEX_SUPERVISOR_STATE_DIR || path.join(os.homedir(), ".gemini", "cache", "codex-supervisor");
 }
 
 const hardenedRoots = new Map(); // resolved -> { dev, ino }
@@ -234,9 +235,10 @@ function saveCachedModelCatalog(catalog, daemon, priorDiskId) {
   }
 }
 
-async function readBridgeHealth(daemon) {
+async function readBridgeHealth(daemon, signal, timeoutMs = 4000) {
+  const timeout = AbortSignal.timeout(timeoutMs);
   const response = await fetch(`http://127.0.0.1:${daemon.port}/health`, {
-    redirect: "error", signal: AbortSignal.timeout(4000),
+    redirect: "error", signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
   });
   if (!response.ok) throw new Error("无法读取 Bridge 能力。");
   const health = await response.json();
@@ -268,29 +270,10 @@ async function fetchOnlineCatalog(owner, explicitTicket, requestDaemon = readDae
   return { ...catalog, fromCache: false };
 }
 
-function offlineModelCatalog(owner) {
+function offlineModelCatalog() {
   const cached = readCachedModelCatalog();
-  if (cached) return { ...cached, fromCache: true, ...(catalogBootstrap ? { loading: true } : {}) };
-  if (owner && !catalogBootstrap && Date.now() >= catalogRetryAt) {
-    // Defer even the spawn until after returning the cold catalog response.
-    catalogBootstrap = new Promise(resolve => setImmediate(resolve)).then(async () => {
-      // `health` uses the same guarded auto-start as `panel`. Use the usual
-      // conversation-scoped authorization for the catalog once Bridge is ready.
-      await new Promise((resolve, reject) => {
-        execFile(process.execPath, [bridgeCli, "health"], { windowsHide: true, timeout: 20_000 }, err => {
-          if (err) reject(err);
-          else resolve();
-        });
-      });
-      if (!await fetchOnlineCatalog(owner)) throw new Error("Bridge 未就绪。");
-    }).catch(err => {
-      catalogRetryAt = Date.now() + CATALOG_RETRY_MS;
-      console.warn("[codex-supervisor sidecar] model catalog startup failed:", err.message);
-    }).finally(() => {
-      catalogBootstrap = undefined;
-    });
-  }
-  return { ...emptyCatalog, offline: true, fromCache: true, loading: Boolean(owner && catalogBootstrap) };
+  if (cached) return { ...cached, fromCache: true };
+  return { ...emptyCatalog, offline: true, fromCache: true };
 }
 
 function hasNonEmptyLog(logsDir, threadId) {
@@ -327,7 +310,7 @@ function readDiskThreadOwners(stateDir) {
   }
 }
 
-function readOfflineHome(owner) {
+function readOfflineHome(owner, catalog, { checkArchive = false } = {}) {
   const stateDir = getStateDir();
   const logsDir = path.join(stateDir, "logs");
   const preferences = getPreferences();
@@ -342,22 +325,28 @@ function readOfflineHome(owner) {
       defaults,
     };
   }
-  const owners = readDiskThreadOwners(stateDir);
   const excluded = readDiskExcludedIds(stateDir);
-  const candidate = preferences.bound(owner);
-  const rec = candidate ? owners.get(candidate) : null;
-  const currentThreadId =
+  const binding = catalog?.bindings?.find(row => row.owner === owner);
+  const candidate = catalog ? (binding?.status === "active" ? binding.threadId : null) : preferences.bound(owner);
+  const verifiedOwner = catalog ? catalog.owners?.find(row => row.threadId === candidate)?.ownerConversationId : readDiskThreadOwners(stateDir).get(candidate)?.ownerConversationId;
+  let currentThreadId =
     candidate &&
-    rec?.ownerConversationId === owner &&
+    verifiedOwner === owner &&
+    (!catalog || catalog.verifiedLineage?.some(row => row.threadId === candidate && row.rootThreadId === candidate && row.revokedAt === null)) &&
     !excluded.has(candidate) &&
     hasNonEmptyLog(logsDir, candidate)
       ? candidate
       : null;
+  if (currentThreadId && checkArchive) {
+    const row = readOfflineCodexRows([currentThreadId], catalog?.startup).get(currentThreadId);
+    if (row ? row.archived : catalog?.archives?.some(row => row.threadId === currentThreadId)) currentThreadId = null;
+  }
   const boundSel = currentThreadId
     ? readLoggedThreadSelection(path.join(logsDir, currentThreadId + ".jsonl"), currentThreadId)
     : { model: null, effort: null };
   return {
     currentThreadId,
+    bindingGen: binding?.bindingGen ?? 0,
     currentModel: boundSel.model,
     currentEffort: boundSel.effort,
     currentServiceTier: boundSel.serviceTier ?? null,
@@ -392,17 +381,17 @@ function verifyTicketOwner(ticket, owner) {
   }
 }
 
-// Per-(daemonInstance, owner) live ticket cache to avoid redundant /panel/grant round-trips
+// Separate read and preferences tickets per daemon and owner.
 const ticketCache = new Map();
 let cachedInstanceKey = "";
 
-function ticketCacheKey(daemon, owner) {
+function ticketCacheKey(daemon, owner, isWrite) {
   const inst = endpointId(daemon);
   if (inst !== cachedInstanceKey) {
     ticketCache.clear();
     cachedInstanceKey = inst;
   }
-  return owner;
+  return JSON.stringify([owner, isWrite]);
 }
 
 function isDefinitelyNotSent(err) {
@@ -432,12 +421,12 @@ async function rawBridgePost(daemon, route, body, authHeader, timeoutMs = 4500, 
   return { offline: false, ok: response.ok, status: response.status, payload };
 }
 
-async function issueLiveTicket(daemon, owner) {
+async function issueLiveTicket(daemon, owner, isWrite) {
   if (typeof daemon?.token !== "string" || !daemon.token) return { offline: true, notSent: true };
   const res = await rawBridgePost(
     daemon,
     "/panel/grant",
-    { ownerConversationId: owner },
+    { ownerConversationId: owner, ...(isWrite ? { cap: "preferences" } : {}) },
     `Bearer ${daemon.token}`,
     4000
   );
@@ -448,7 +437,7 @@ async function issueLiveTicket(daemon, owner) {
     if (typeof res.payload?.code === "string" && res.payload.code) err.code = res.payload.code;
     throw err;
   }
-  const key = ticketCacheKey(daemon, owner);
+  const key = ticketCacheKey(daemon, owner, isWrite);
   ticketCache.set(key, res.payload.ticket);
   return { offline: false, ticket: res.payload.ticket };
 }
@@ -513,13 +502,13 @@ async function callLivePanel(
   if (!owner) {
     throw Object.assign(new Error("当前为草稿对话，发送消息后自动连接。"), { statusCode: 400 });
   }
-  let key = ticketCacheKey(currentDaemon, owner);
+  let key = ticketCacheKey(currentDaemon, owner, isWrite);
   let ticket = ticketCache.get(key);
   let priorAuthErr = null;
 
   for (let attempt = 0; attempt < 2; attempt += 1) {
     if (!ticket) {
-      const issued = await issueLiveTicket(currentDaemon, owner);
+      const issued = await issueLiveTicket(currentDaemon, owner, isWrite);
       if (issued.offline) {
         if (priorAuthErr) throw priorAuthErr;
         if (allowOffline) return { offline: true, notSent: true };
@@ -548,8 +537,8 @@ async function callLivePanel(
       if (!freshDaemon) throw priorAuthErr;
       if (route === "models" && endpointId(freshDaemon) !== endpointId(requestDaemon)) throw instanceChanged();
       currentDaemon = freshDaemon;
-      key = ticketCacheKey(currentDaemon, owner);
-      const reissued = await issueLiveTicket(currentDaemon, owner);
+      key = ticketCacheKey(currentDaemon, owner, isWrite);
+      const reissued = await issueLiveTicket(currentDaemon, owner, isWrite);
       if (reissued.offline) throw priorAuthErr;
       ticket = reissued.ticket;
       continue;
@@ -579,6 +568,7 @@ const scopeSig = sc => JSON.stringify([
   sc.selection ?? null,
   sc.defaults ?? null,
 ]);
+const storeReadUnavailable = scope => scope.storeInstanceId ? !scope.codexMetaVersion : scope.managementConfigured === true;
 
 export function resetSidecarStateForTest() {
   ticketCache.clear();
@@ -586,38 +576,145 @@ export function resetSidecarStateForTest() {
   cachedInstanceKey = "";
   cachedPrefsDir = "";
   cachedPrefs = null;
-  catalogRetryAt = 0;
   onlineRetryAt.clear();
 }
 
-async function manageSession(action, args, access) {
-  if (!access?.authorized) throw Object.assign(new Error("缺少会话管理授权。"), { statusCode: 403 });
+async function probeManagementBridge(signal) {
   const daemon = readDaemonInfo();
-  if (!daemon?.token) throw Object.assign(new Error("监管 Bridge 未启动。"), { statusCode: 503 });
-  const health = await readBridgeHealth(daemon);
-  if (health?.capabilities?.sessionManagement !== true) throw Object.assign(new Error("当前 Bridge 不支持会话管理。"), { statusCode: 409, code: "SESSION_MANAGEMENT_UNSUPPORTED" });
-  const rawTicket = args.ticket && !isManagedHandle(args.ticket) ? args.ticket : null;
-  if (rawTicket && access.fixedOwner && !matchesPanelOwner(rawTicket, access.fixedOwner)) {
-    throw Object.assign(new Error("管理凭据与固定对话不匹配。"), { statusCode: 403 });
+  if (!daemon?.token || !isDaemonAlive(daemon)) return null;
+  const health = await readBridgeHealth(daemon, signal, 1000).catch(() => null);
+  return health && endpointId(readDaemonInfo()) === endpointId(daemon) ? { daemon, health } : null;
+}
+
+function bridgeStartupError(statusCode, code, message) {
+  return Object.assign(new Error(message), { statusCode, code });
+}
+
+function checkManagementCapability(health) {
+  if (health.capabilities?.sessionManagement !== true) {
+    throw bridgeStartupError(409, "SESSION_MANAGEMENT_UNSUPPORTED", "当前 Bridge 不支持会话管理。");
   }
-  const history = !rawTicket && (args.history === true || !access.fixedOwner);
-  if (history && ["unbind", "lease"].includes(action)) throw Object.assign(new Error("此操作需要所属对话的管理凭据。"), { statusCode: 403 });
-  const bearer = `Bearer ${daemon.token}`;
-  let ticket = rawTicket;
-  if (!history && !ticket) {
-    if (!access.fixedOwner || !args.threadId) throw Object.assign(new Error("缺少所属对话的管理凭据。"), { statusCode: 403 });
-    const grant = await rawBridgePost(daemon, "/panel/manage-grant", { ownerConversationId: access.fixedOwner, threadId: args.threadId }, bearer, 4500, {}, access.signal);
-    if (!grant.ok || !grant.payload?.ticket) throw Object.assign(new Error(grant.payload?.error || "无法签发会话管理凭据。"), { statusCode: grant.status || 503 });
-    ticket = grant.payload.ticket;
+}
+
+async function startManagementBridge(stateDir, flight) {
+  const signal = AbortSignal.any([flight.controller.signal, AbortSignal.timeout(15_000)]);
+  let spawnFailed = false;
+  let reachable = await probeManagementBridge(signal);
+  if (!signal.aborted && !reachable) {
+    try {
+      const cwd = readPersistedPanelCatalog(stateDir)?.startup?.cwd;
+      signal.throwIfAborted();
+      const env = { ...process.env, CODEX_BRIDGE_STATE_DIR: stateDir };
+      for (const key of Object.keys(env)) if (key.toUpperCase() === "ANTIGRAVITY_SIDECAR_UI_TOKEN") delete env[key];
+      const child = spawn(process.execPath, [bridgeDaemon], {
+        cwd, env,
+        detached: true, stdio: "ignore", windowsHide: true,
+      });
+      flight.spawned = true;
+      child.once("error", () => { spawnFailed = true; });
+      child.unref();
+    } catch {
+      throw bridgeStartupError(503, "BRIDGE_START_FAILED", "无法启动本地 Bridge，请检查 Codex 和 Bridge 的配置后重试。");
+    }
   }
+  while (!signal.aborted) {
+    if (reachable) {
+      checkManagementCapability(reachable.health);
+      if (reachable.health.ok === true) return reachable.daemon;
+    }
+    if (spawnFailed) throw bridgeStartupError(503, "BRIDGE_START_FAILED", "无法启动本地 Bridge，请检查 Codex 和 Bridge 的配置后重试。");
+    await delay(150, undefined, { signal }).catch(() => {});
+    reachable = signal.aborted ? null : await probeManagementBridge(signal);
+  }
+  throw bridgeStartupError(503, "BRIDGE_START_TIMEOUT", "等待本地 Bridge 就绪超时，请确认 Codex 可以启动后重试。");
+}
+
+function waitForManagementBridge(signal) {
+  const cancellation = () => bridgeStartupError(503, "OP_CANCELLED", "会话操作已取消。");
+  if (signal?.aborted) throw cancellation();
+  const stateDir = path.resolve(getStateDir());
+  let flight = bridgeStartups.get(stateDir);
+  if (!flight || flight.controller.signal.aborted) {
+    const controller = new AbortController();
+    flight = { controller, waiters: 0 };
+    const current = flight;
+    flight.ready = startManagementBridge(stateDir, flight).finally(() => {
+      if (bridgeStartups.get(stateDir) === current) bridgeStartups.delete(stateDir);
+    });
+    bridgeStartups.set(stateDir, flight);
+  }
+  flight.waiters++;
+  let cancelled;
+  return new Promise((resolve, reject) => {
+    cancelled = () => reject(cancellation());
+    signal?.addEventListener("abort", cancelled, { once: true });
+    flight.ready.then(resolve, reject);
+  }).finally(() => {
+    signal?.removeEventListener("abort", cancelled);
+    // A detached child may still be starting after its last caller disconnects.
+    if (--flight.waiters === 0 && !flight.spawned) flight.controller.abort();
+  });
+}
+
+function validateManagementArgs(action, args) {
+  if (((action !== "reconcile" || args.threadId !== undefined) && !threadIdPattern.test(args.threadId ?? "")) ||
+      (args.opId !== undefined && !threadIdPattern.test(args.opId)) ||
+      (action === "unbind" && (!Number.isSafeInteger(args.bindingGen) || args.bindingGen < 1)) ||
+      (action === "lease" && (!args.holderId || (args.leaseMs !== undefined &&
+        (!Number.isSafeInteger(args.leaseMs) || args.leaseMs < 1000 || args.leaseMs > 300_000))))) {
+    throw Object.assign(new Error("会话操作参数无效。"), { statusCode: 400 });
+  }
+}
+
+async function manageSession(action, args, access) {
+  if (access?.authorized !== true) throw Object.assign(new Error("缺少会话管理授权。"), { statusCode: 403 });
+  const owner = access.fixedOwner || access.conversationId;
+  if (args.ticket !== undefined) {
+    verifyTicketOwner(args.ticket, owner);
+    if (!isManagedHandle(args.ticket) && !hasPanelWriteClaim(args.ticket, "manage")) {
+      throw Object.assign(new Error("此面板票据没有会话管理权限。"), { statusCode: 403 });
+    }
+  }
+  const rawTicket = args.ticket !== undefined && !isManagedHandle(args.ticket);
+  const shared = !rawTicket && !access.fixedOwner;
+  const scopedAction = action === "unbind" || action === "lease";
+  if (shared && scopedAction && (action === "lease" || !access.conversationAuthorized)) {
+    throw Object.assign(new Error("此操作需要所属对话的管理凭据。"), { statusCode: 403 });
+  }
+  validateManagementArgs(action, args);
   const opId = args.opId ?? crypto.randomUUID();
   const { ticket: _ticket, history: _history, ...body } = args;
   if (action === "rename") body.name = validateAndNormalizeSessionName(body.name);
-  if (!["lease", "unbind", "reconcile"].includes(action)) body.opId = opId;
-  const route = action === "reconcile" ? `/ops/${encodeURIComponent(opId)}/reconcile` : history ? "/manage/history" : `/panel/${action}`;
+  if (!scopedAction && action !== "reconcile") body.opId = opId;
+  const sharedAction = shared && !scopedAction;
+  if (!sharedAction && !rawTicket && (!owner || !args.threadId)) {
+    throw Object.assign(new Error("缺少所属对话的管理凭据。"), { statusCode: 403 });
+  }
+
+  let daemon;
+  if (rawTicket) {
+    const live = await probeManagementBridge(access.signal);
+    if (!live?.health.ok) throw Object.assign(new Error("无法验证当前会话的管理凭据。"), { statusCode: 403 });
+    checkManagementCapability(live.health);
+    daemon = live.daemon;
+  } else {
+    try { daemon = await waitForManagementBridge(access.signal); }
+    catch (error) {
+      if (!scopedAction) Object.assign(error, { opId, outcome: "not_dispatched" });
+      throw error;
+    }
+  }
+  const bearer = `Bearer ${daemon.token}`;
+  let ticket = rawTicket ? args.ticket : null;
+  if (!sharedAction && !ticket) {
+    const grant = await rawBridgePost(daemon, "/panel/manage-grant", { ownerConversationId: owner, threadId: args.threadId }, bearer, 4500, {}, access.signal);
+    if (!grant.ok || !grant.payload?.ticket) throw Object.assign(new Error(grant.payload?.error || "无法签发会话管理凭据。"), { statusCode: grant.status || 503 });
+    ticket = grant.payload.ticket;
+  }
+  const route = action === "reconcile" ? `/ops/${encodeURIComponent(opId)}/reconcile` : sharedAction ? "/manage/shared" : `/panel/${action}`;
   if (access.signal?.aborted) throw Object.assign(new Error("会话操作已在派发前取消。"), { statusCode: 503, code: "OP_CANCELLED", opId, outcome: "not_dispatched" });
-  const res = await rawBridgePost(daemon, route, history ? { ...body, action } : body,
-    history ? bearer : `Panel ${ticket}`, 30_000, history ? { "X-Management-Origin": "sidecar-history" } : {}, access.signal);
+  const res = await rawBridgePost(daemon, route, sharedAction ? { ...body, action } : body,
+    sharedAction ? bearer : `Panel ${ticket}`, 30_000, sharedAction ? { "X-Management-Origin": "sidecar-shared" } : {}, access.signal);
   const tracksOperation = !["lease", "unbind"].includes(action);
   const hasOutcome = ["synced", "local_only", "failed", "unknown", "partial", "settled_unproven", "not_dispatched"].includes(res.payload?.outcome);
   if (res.ok && (tracksOperation ? hasOutcome && res.payload.opId === opId : typeof res.payload?.changed === "boolean")) return res.payload;
@@ -631,6 +728,34 @@ async function manageSession(action, args, access) {
     Object.assign(err, { opId, outcome: "unknown", stillBlocking: true });
   }
   throw err;
+}
+
+function panelManagementAccess(explicitTicket, access, { bridgeOffline = false, managementTicket = false } = {}) {
+  const raw = explicitTicket !== undefined && !isManagedHandle(explicitTicket);
+  const authorized = access?.authorized === true;
+  const hosted = authorized && !raw;
+  const owned = authorized && (raw ? managementTicket : Boolean(access.fixedOwner));
+  const canManageBound = hosted && !access.fixedOwner;
+  return { owned, history: canManageBound, canManageBound,
+    canUnbind: owned || (canManageBound && access.conversationAuthorized === true),
+    ...(bridgeOffline ? { bridgeOffline: true, canAutoStartBridge: hosted } : {}) };
+}
+
+function readLocalPanel(args, owner, sessionManagement) {
+  const persisted = readPersistedPanelCatalog(getStateDir());
+  const home = readOfflineHome(owner, persisted);
+  return buildPanelState({ ...args, threadId: args.threadId === undefined ? home.currentThreadId : args.threadId }, {
+    home, models: readCachedModelCatalog()?.models, sessionManagement,
+    offlineCatalog: { persisted, owner, followBinding: args.threadId === undefined, unboundSelection: getPreferences().selection(owner, null) },
+  });
+}
+
+async function readPanelScope(owner, explicitTicket, { allowOffline = false, allowLocalRead = false } = {}) {
+  try { return await callLivePanel(owner, "scope", {}, { allowOffline, explicitTicket }); }
+  catch (error) {
+    if (!allowLocalRead || error.code !== "PANEL_STORE_UNAVAILABLE") throw error;
+    return { localOnly: true };
+  }
 }
 
 export async function handleSidecarTool({ name, args = {}, conversationId = "", managementAccess } = {}) {
@@ -654,6 +779,10 @@ export async function handleSidecarTool({ name, args = {}, conversationId = "", 
   if (sessionTools.has(name)) return manageSession(sessionTools.get(name), args, managementAccess);
   const owner = typeof conversationId === "string" && conversationId.trim() ? conversationId.trim() : null;
   const explicitTicket = args.ticket;
+  const rawWrite = writeTools.has(name) && explicitTicket !== undefined && !isManagedHandle(explicitTicket);
+  if (rawWrite && !hasPanelWriteClaim(explicitTicket, "manage") && !hasPanelWriteClaim(explicitTicket, "preferences")) {
+    throw Object.assign(new Error("此面板票据没有写入权限。"), { statusCode: 403 });
+  }
   if (args.patch && Object.hasOwn(args.patch, "serviceTier") && !isValidServiceTierString(args.patch.serviceTier)) {
     throw Object.assign(new Error("速度档位格式无效。"), { statusCode: 400 });
   }
@@ -667,13 +796,14 @@ export async function handleSidecarTool({ name, args = {}, conversationId = "", 
       }
     }
     if (!owner) return { ticket: null, threadId: null };
-    const live = await callLivePanel(owner, "scope", {}, { allowOffline: true });
-    if (!live.offline) {
+    const live = await readPanelScope(owner, undefined, { allowOffline: true, allowLocalRead: true });
+    if (!live.offline && !live.localOnly) {
       const scope = live.data;
       return { ticket: `sidecar:${owner}`, threadId: scope.storeInstanceId ? (scope.currentThreadId ?? null) : (scope.threadId ?? scope.currentThreadId ?? null) };
     }
-    const offlineHome = readOfflineHome(owner);
-    return { ticket: `sidecar:${owner}`, threadId: offlineHome.currentThreadId, offline: true };
+    const catalog = readPersistedPanelCatalog(getStateDir());
+    const { currentThreadId } = readOfflineHome(owner, catalog, { checkArchive: true });
+    return { ticket: `sidecar:${owner}`, threadId: currentThreadId, ...(live.offline ? { offline: true } : {}) };
   }
 
   // Non-connect tools validate ticket if provided, and require either a ticket or an authenticated conversationId
@@ -690,10 +820,9 @@ export async function handleSidecarTool({ name, args = {}, conversationId = "", 
     if (args.offset !== undefined && (!Number.isSafeInteger(args.offset) || args.offset < 0)) {
       throw Object.assign(new Error("面板偏移参数无效。"), { statusCode: 400 });
     }
-    const readScope = () => callLivePanel(owner, "scope", {}, {
-      allowOffline: Boolean(owner),
-      explicitTicket,
-    });
+    const hostedRead = Boolean(owner) && (explicitTicket === undefined || isManagedHandle(explicitTicket));
+    const allowLocalRead = name === "read_panel" && hostedRead;
+    const readScope = () => readPanelScope(owner, explicitTicket, { allowOffline: hostedRead, allowLocalRead });
     let live, attempts = 2;
     try { live = await readScope(); }
     catch (error) {
@@ -701,27 +830,15 @@ export async function handleSidecarTool({ name, args = {}, conversationId = "", 
       attempts = 1;
       live = await readScope();
     }
+    if (live.localOnly) return readLocalPanel(args, owner, panelManagementAccess(explicitTicket, undefined));
     if (live.offline) {
       if (!owner) throw Object.assign(new Error("监管 Bridge 未启动。"), { statusCode: 503, code: "ENOENT" });
-      const sessionCatalog = readPersistedUsageLineage(getStateDir());
       if (name === "read_usage") {
+        const sessionCatalog = readPersistedUsageLineage(getStateDir());
         if (sessionCatalog?.usageProofUnavailable) throw Object.assign(new Error("用量谱系暂不可核实，请重试。"), { statusCode: 409, code: "PANEL_RETRYABLE" });
         return readUsage(await buildPanelState({}, { usagePaths: true, sessionCatalog }));
       }
-      if (sessionCatalog) throw Object.assign(new Error("会话目录暂不可核实，请重试。"), { statusCode: 409, code: "PANEL_RETRYABLE" });
-      const offlineHome = readOfflineHome(owner);
-      const reqTid = args.threadId === undefined ? offlineHome.currentThreadId : args.threadId;
-      return buildPanelState(
-        {
-          threadId: reqTid,
-          etag: args.etag,
-          query: args.query,
-          limit: args.limit,
-          offset: args.offset,
-          pageToken: args.pageToken,
-        },
-        { home: offlineHome, models: readCachedModelCatalog()?.models }
-      );
+      return readLocalPanel(args, owner, panelManagementAccess(explicitTicket, managementAccess, { bridgeOffline: true }));
     }
 
     let scope = { ...live.data, daemonInstanceId: live.data.daemonInstanceId || endpointId(live.daemon) };
@@ -754,6 +871,10 @@ export async function handleSidecarTool({ name, args = {}, conversationId = "", 
       return state;
     }
 
+    if (allowLocalRead && storeReadUnavailable(scope)) {
+      return readLocalPanel(args, owner, panelManagementAccess(explicitTicket, undefined));
+    }
+
     if (scope.storeInstanceId && !scope.codexMetaVersion) {
       if (name !== "read_usage") throw Object.assign(new Error("Codex 数据暂不可读，请重试。"), { statusCode: 409, code: "PANEL_RETRYABLE" });
       const state = await readUsage(await buildPanelState({}, { usagePaths: true, sessionCatalog: scope }));
@@ -771,19 +892,17 @@ export async function handleSidecarTool({ name, args = {}, conversationId = "", 
     if (scope.storeInstanceId && scope.codexMetaVersion && Number.isInteger(scope.localMgmtVersion)) {
       const checkScope = async () => {
         const checked = await callLivePanel(owner, "scope", {}, { allowOffline: false, explicitTicket: live.ticket });
+        if (allowLocalRead && storeReadUnavailable(checked.data)) {
+          throw Object.assign(new Error("会话目录暂不可核实。"), { code: "PANEL_STORE_UNAVAILABLE" });
+        }
         return { ...checked.data, daemonInstanceId: checked.data.daemonInstanceId || endpointId(checked.daemon) };
       };
       let pass = 0;
-      return readConsistentPanel(async () => {
+      const result = readConsistentPanel(async () => {
         const current = pass++ === 0 ? scope : await checkScope();
         return { version: current, current };
       }, async ({ current }) => {
-        const rawTicket = explicitTicket && !isManagedHandle(explicitTicket);
-        const authorized = managementAccess?.authorized === true;
-        const sessionManagement = {
-          owned: authorized && (rawTicket ? current.managementTicket === true : Boolean(managementAccess.fixedOwner)),
-          history: authorized && !rawTicket,
-        };
+        const sessionManagement = panelManagementAccess(explicitTicket, managementAccess, current);
         const options = { liveStatusOverride: current.liveStatus, home: current, models: readCachedModelCatalog()?.models,
           sessionCatalog: current, sessionManagement };
         if (name === "read_usage") return readUsage(await buildPanelState({}, { ...options, usagePaths: true }));
@@ -792,6 +911,11 @@ export async function handleSidecarTool({ name, args = {}, conversationId = "", 
         const latest = await checkScope();
         return scopeSig(current) === scopeSig(latest) && JSON.stringify(current.sessionMeta) === JSON.stringify(latest.sessionMeta) ? latest : {};
       }, { attempts });
+      return allowLocalRead ? result.catch(error => {
+        if (error.code !== "PANEL_STORE_UNAVAILABLE" && error.code !== "ENOENT") throw error;
+        const bridgeOffline = error.code === "ENOENT";
+        return readLocalPanel(args, owner, panelManagementAccess(explicitTicket, bridgeOffline ? managementAccess : undefined, { bridgeOffline }));
+      }) : result;
     }
 
     for (let attempt = 0; attempt < attempts; attempt += 1) {
@@ -832,11 +956,8 @@ export async function handleSidecarTool({ name, args = {}, conversationId = "", 
   }
 
   if (name === "model_catalog") {
-    const bootstrapOwner = explicitTicket === undefined || isManagedHandle(explicitTicket) ? owner : null;
     const requestDaemon = readDaemonInfo();
-    if (bootstrapOwner && !isDaemonAlive(requestDaemon)) {
-      return offlineModelCatalog(bootstrapOwner);
-    }
+    if (!isDaemonAlive(requestDaemon)) return offlineModelCatalog();
     const id = endpointId(requestDaemon);
     if (Date.now() < (onlineRetryAt.get(id) || 0)) {
       throw Object.assign(new Error("模型目录刷新失败，请稍后重试。"), { statusCode: 503 });
@@ -845,7 +966,7 @@ export async function handleSidecarTool({ name, args = {}, conversationId = "", 
       const catalog = await fetchOnlineCatalog(owner, explicitTicket, requestDaemon);
       if (catalog) return catalog;
       onlineRetryAt.set(id, Date.now() + CATALOG_RETRY_MS);
-      return offlineModelCatalog(bootstrapOwner);
+      return offlineModelCatalog();
     } catch (err) {
       if (err.code !== "PANEL_RETRYABLE" && ![401, 403].includes(err.statusCode)) onlineRetryAt.set(id, Date.now() + CATALOG_RETRY_MS);
       throw err;
@@ -858,7 +979,7 @@ export async function handleSidecarTool({ name, args = {}, conversationId = "", 
     const cameOnline = new Error("Bridge 已上线");
     for (let attempt = 0; attempt < 2; attempt++) {
       const live = await callLivePanel(owner, "settings", isWrite ? { patch } : {}, {
-        allowOffline: Boolean(owner), isWrite, explicitTicket,
+        allowOffline: Boolean(owner) && !rawWrite, isWrite, explicitTicket,
       });
       if (!live.offline) return live.data;
       const preferences = getPreferences();
@@ -882,7 +1003,7 @@ export async function handleSidecarTool({ name, args = {}, conversationId = "", 
         owner,
         "session-settings",
         { threadId: args.threadId, patch: args.patch },
-        { allowOffline: Boolean(owner), isWrite: true, explicitTicket }
+        { allowOffline: Boolean(owner) && !rawWrite, isWrite: true, explicitTicket }
       );
       if (!live.offline) return live.data;
       if (!owner) {
@@ -897,7 +1018,7 @@ export async function handleSidecarTool({ name, args = {}, conversationId = "", 
           bridgeCameOnline = true;
           return null;
         }
-        const offlineHome = readOfflineHome(owner);
+        const offlineHome = readOfflineHome(owner, readPersistedPanelCatalog(getStateDir()), { checkArchive: true });
         if ((args.threadId ?? null) !== (offlineHome.currentThreadId ?? null)) {
           throw Object.assign(new Error("当前会话已切换，请刷新后重试。"), { statusCode: 403 });
         }
@@ -1000,7 +1121,8 @@ export function createApiToolHandler({ trustedConversationId = "", verifyConvTok
         name: data.name,
         args: rawArgs,
         conversationId,
-        managementAccess: { authorized: credentials.writeAuthorized === true, fixedOwner: trustedConversationId, signal: credentials.signal },
+        managementAccess: { authorized: credentials.writeAuthorized === true, fixedOwner: trustedConversationId.trim(), conversationId,
+          conversationAuthorized: Boolean(verifyConvToken?.(data.convToken, conversationId)), signal: credentials.signal },
       });
       return { status: 200, body: { result } };
     } catch (err) {
@@ -1092,6 +1214,7 @@ async function startServer() {
     const provided = req.headers["x-sidecar-token"] || url.searchParams.get("token") || "";
     return safeEqualStr(String(provided), uiToken);
   };
+  const authorizeUiWrite = req => Boolean(uiToken) && safeEqualStr(req.headers["x-sidecar-token"], uiToken);
 
   const handleApiTool = createApiToolHandler({
     trustedConversationId,
@@ -1106,7 +1229,7 @@ async function startServer() {
       const urlConv = (url.searchParams.get("conversationId") || "").trim();
       const targetConv = trustedConversationId || urlConv;
       let convToken = "";
-      if (uiToken && targetConv && CONVERSATION_ID_RE.test(targetConv) && (!trustedConversationId || targetConv === trustedConversationId)) {
+      if (authorizeUiWrite(req) && targetConv && CONVERSATION_ID_RE.test(targetConv)) {
         convToken = convSigner.sign(targetConv);
       }
       res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", ...NO_STORE });
@@ -1163,7 +1286,7 @@ async function startServer() {
           return;
         }
         const { status, body: respBody } = await handleApiTool(parsed, {
-          readAuthorized: validateUiToken(req, url), writeAuthorized: Boolean(uiToken) && safeEqualStr(req.headers["x-sidecar-token"], uiToken), signal: abort.signal,
+          readAuthorized: validateUiToken(req, url), writeAuthorized: authorizeUiWrite(req), signal: abort.signal,
         });
         if (res.destroyed) return;
         res.off("close", disconnected);

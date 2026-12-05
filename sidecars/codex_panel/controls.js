@@ -205,7 +205,8 @@ function panelControls(invoke, selectThread, refresh, sessionActions = {}) {
     if (current && home?.current?.threadId === current.threadId && (home.current.model !== current.model || home.current.serviceTier !== current.serviceTier)) beam(sessionBox);
     home = { ...next, currentThreadId: boundId };
     card.hidden = !current;
-    if (unbind) unbind.hidden = !(capabilities?.owned && current?.sessionActions?.owned && Number.isInteger(home.bindingGen) && home.bindingGen > 0);
+    if (unbind) unbind.hidden = !((capabilities?.owned || capabilities?.canUnbind) &&
+      current?.sessionActions?.owned && Number.isInteger(home.bindingGen) && home.bindingGen > 0);
     if (history) history.hidden = !capabilities;
     unbound.hidden = Boolean(current);
     unbound.textContent = boundId && !current ? "当前会话记录暂不可用" : unboundText;

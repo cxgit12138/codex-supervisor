@@ -5567,7 +5567,8 @@ async function sessionCatalog(owner) {
     const idle = !subtree.some(id => fenced.has(id)) && !managementBusy(subtree);
     sessionMeta[row.threadId] = { archived: codexRow?.archived === true || archives.has(row.threadId),
       name: codexRow?.displayName ?? alternateNames.get(row.threadId) ?? (read?.rowStatus === "absent_confirmed" && rename?.source === "local_only" ? rename.name : null),
-      owned: belongs, idle, historyEligible: !bound.has(row.threadId) && !leased.has(row.threadId) && !legacyBound.has(row.threadId) };
+      owned: belongs, idle, historyEligible: !bound.has(row.threadId) && !leased.has(row.threadId) && !legacyBound.has(row.threadId),
+      sharedEligible: !leased.has(row.threadId) && (bound.has(row.threadId) || !legacyBound.has(row.threadId)) };
   }
   const binding = local.bindings.find(row => row.owner === owner);
   return { ...usageCatalog(scope, local), codexMetaVersion: codex.codexMetaVersion,
@@ -5584,10 +5585,11 @@ async function handleSessionManagementApi(req, res, pathname, auth) {
   const operation = pathname.match(/^\/ops\/([A-Za-z0-9_-]{1,128})\/reconcile$/);
   const manage = (pathname === `/${action}` || pathname === `/panel/${action}`) && sessionActions.has(action);
   const history = pathname === "/manage/history";
+  const shared = pathname === "/manage/shared";
   const grant = pathname === "/panel/manage-grant";
   const lease = pathname === "/panel/lease";
   const unbind = pathname === "/panel/unbind";
-  if (!manage && !history && !grant && !operation && !lease && !unbind) return false;
+  if (!manage && !history && !shared && !grant && !operation && !lease && !unbind) return false;
   const panelAuth = auth.startsWith("Panel ");
   const usePanel = (manage && panel) || lease || unbind || (operation && panelAuth);
   if (usePanel ? !panelAuth : auth !== `Bearer ${authToken}`) {
@@ -5614,8 +5616,8 @@ async function handleSessionManagementApi(req, res, pathname, auth) {
       if (!threadIdPattern.test(body.threadId ?? "")) throw Object.assign(new Error("Invalid thread ID"), { statusCode: 400 });
       const result = await withThreadLock(body.threadId, async () => {
         const options = { deadlineMs: Date.now() + 2000, signal: abort.signal };
-        const { scope } = await sessionController.getAuthority({ options });
         const { owner } = authorizeManagePanel(auth.slice(6), body.threadId);
+        const { scope } = await sessionController.getAuthority({ options });
         if (sessionManagement.getOwner(scope, body.threadId, options)?.ownerConversationId !== owner) throw Object.assign(new Error("Thread ownership is unverified"), { statusCode: 403 });
         if (options.signal.aborted || Date.now() >= options.deadlineMs) throw Object.assign(new Error("Operation expired before dispatch"), {
           statusCode: options.signal.aborted ? 503 : 408, outcome: "not_dispatched",
@@ -5632,9 +5634,11 @@ async function handleSessionManagementApi(req, res, pathname, auth) {
       }, { deadlineMs: Date.now() + 3000, signal: abort.signal });
       jsonResponse(res, 200, result);
     } else {
-      const context = usePanel ? { mode: "panel", ticket: auth.slice(6) } : { mode: history || (operation && req.headers["x-management-origin"] === "sidecar-history") ? "history" : "cli" };
+      const origin = operation && req.headers["x-management-origin"];
+      const context = usePanel ? { mode: "panel", ticket: auth.slice(6) } :
+        { mode: shared || origin === "sidecar-shared" ? "shared" : history || origin === "sidecar-history" ? "history" : "cli" };
       const result = operation ? await sessionController.reconcile(operation[1], context, authorizeManagePanel, { signal: abort.signal }) :
-        await sessionController.manage(history ? body.action : action, body, context, authorizeManagePanel, { signal: abort.signal, rpcTimeoutMs: managementRpcTimeout() });
+        await sessionController.manage(history || shared ? body.action : action, body, context, authorizeManagePanel, { signal: abort.signal, rpcTimeoutMs: managementRpcTimeout() });
       jsonResponse(res, result?.outcome === "unknown" ? 409 : result?.outcome === "failed" ? 409 : 200, result);
     }
   } catch (error) {
@@ -6709,6 +6713,10 @@ async function handleApi(req, res) {
         return jsonResponse(res, 403, { error: "没有这个会话的面板授权。" });
       }
       const scope = panelAccess.scope(auth.slice(6));
+      const writesPreferences = (panelRoute === "settings" && body.patch !== undefined) || panelRoute === "session-settings";
+      if (writesPreferences && scope.cap !== "preferences" && scope.cap !== "manage") {
+        return jsonResponse(res, 403, { error: "此面板票据没有设置写入权限。" });
+      }
       const currentThreadId = currentPanelThread(scope);
       const changedKeys = Object.keys(body.patch || {});
       if (body.patch) checkTierInput(body.patch, { allowEmpty: true });
@@ -6829,6 +6837,10 @@ async function handleApi(req, res) {
         defaults: preferences.settings(),
       });
     } catch (err) {
+      if (panelRoute === "scope" && ["SESSION_SQLITE_BUSY", "SESSION_DEADLINE", "SESSION_STATE_UNAVAILABLE",
+        "ERR_SQLITE_ERROR", "EACCES", "EPERM", "EIO"].includes(err.code)) {
+        return jsonResponse(res, 503, { code: "PANEL_STORE_UNAVAILABLE", error: "会话目录暂不可核实。" });
+      }
       return jsonResponse(res, err.statusCode || 500, { error: err.message });
     }
   }
@@ -6951,7 +6963,8 @@ async function handleApi(req, res) {
   try {
     if (url.pathname === "/panel/grant" && req.method === "POST") {
       const body = await readJsonBody(req);
-      const ticket = panelAccess.issue(normalizeConversationId(body.ownerConversationId), body.threadId);
+      const ticket = panelAccess.issue(normalizeConversationId(body.ownerConversationId), body.threadId,
+        body.cap === "preferences" ? "preferences" : "read");
       return jsonResponse(res, 200, { ticket });
     }
 

@@ -537,6 +537,7 @@ html, body {
   cursor: pointer;
 }
 .tree-row-action:hover { color: var(--cs-fg); background: var(--cs-muted); }
+.tree-row-action[aria-disabled="true"] { opacity: .5; cursor: default; }
 #unbind-session, #session-history { margin-top: 6px; }
 
 .drawer-search-box {

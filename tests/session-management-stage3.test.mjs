@@ -259,8 +259,8 @@ test("native Sidecar preserves the operation ID when an admitted write loses its
   const received = [];
   const upstream = http.createServer(async (req, res) => {
     const json = (status, payload) => res.writeHead(status, { "Content-Type": "application/json" }).end(JSON.stringify(payload));
-    if (req.url === "/health") return json(200, { capabilities: { sessionManagement: true } });
-    assert.equal(req.url, "/manage/history");
+    if (req.url === "/health") return json(200, { ok: true, capabilities: { sessionManagement: true } });
+    assert.equal(req.url, "/manage/shared");
     const chunks = [];
     for await (const chunk of req) chunks.push(chunk);
     const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
@@ -312,16 +312,23 @@ test("real Codex Store upgrades archived history and follows online, offline and
   const owner = "upgrade-owner";
   const token = "upgrade-sidecar-token";
   const binding = legacyBindingFile(state, owner);
-  let bridge, sidecar, desktop, bridgeCall;
+  let bridge, sidecar, desktop, bridgeCall, convToken;
   let bridgeStarts = 0;
   const dbPath = path.join(env.CODEX_HOME, "state_5.sqlite");
   const mgmtPath = path.join(state, "session-mgmt.sqlite");
+  const discoveryFile = path.join(state, "daemon.json");
 
   function sql(file, read) {
     const db = new DatabaseSync(file, { readOnly: true, timeout: 1000 });
     try { return read(db); } finally { db.close(); }
   }
   const row = id => sql(dbPath, db => db.prepare("SELECT history_mode, name, title, archived FROM threads WHERE id=?").get(id));
+  function connectBridge() {
+    const daemon = JSON.parse(fs.readFileSync(discoveryFile, "utf8"));
+    bridgeCall = (route, args, auth = `Bearer ${daemon.token}`) =>
+      jsonPost(`http://127.0.0.1:${daemon.port}${route}`, args, { Authorization: auth });
+    return daemon;
+  }
   async function startBridge() {
     bridgeStarts++;
     bridge = watchProcess(process.execPath, [path.join(repo, "skills/codex-supervisor/scripts/bridge-daemon.mjs")], { cwd: root, env });
@@ -331,20 +338,23 @@ test("real Codex Store upgrades archived history and follows online, offline and
       const lastLog = fs.existsSync(logFile) ? fs.readFileSync(logFile, "utf8").split(/\r?\n/).slice(-15).join("\n") : "";
       throw new Error(`Bridge start ${bridgeStarts} failed (${bridge.child.exitCode})\n${lastLog}`, { cause: error });
     }
-    const daemon = JSON.parse(fs.readFileSync(path.join(state, "daemon.json"), "utf8"));
-    bridgeCall = (route, args, auth = `Bearer ${daemon.token}`) =>
-      jsonPost(`http://127.0.0.1:${daemon.port}${route}`, args, { Authorization: auth });
+    connectBridge();
   }
   async function stopBridge() {
-    if (!bridge) return;
-    if (bridge.child.exitCode === null && bridgeCall) {
+    if (!bridge) {
+      if (fs.existsSync(discoveryFile)) {
+        connectBridge();
+        await bridgeCall("/stop", {});
+        await waitFor("detached Bridge shutdown", () => !fs.existsSync(discoveryFile));
+      }
+    } else if (bridge.child.exitCode === null && bridgeCall) {
       try { await bridgeCall("/stop", {}); } catch { bridge.child.kill(); }
       await bridge.exited;
     } else await stopProcess(bridge);
     bridge = null;
     bridgeCall = null;
   }
-  const sidecarResult = (name, args = {}) => jsonPost(`${sidecar.url}/api/tool`, { name, args }, { "X-Sidecar-Token": token });
+  const sidecarResult = (name, args = {}) => jsonPost(`${sidecar.url}/api/tool`, { name, args, conversationId: owner, convToken }, { "X-Sidecar-Token": token });
   async function tool(name, args) {
     const response = await sidecarResult(name, args);
     assert.equal(response.status, 200, `${name} ${JSON.stringify(args)} ${JSON.stringify(response)}`);
@@ -407,8 +417,36 @@ test("real Codex Store upgrades archived history and follows online, offline and
     fs.writeFileSync(binding, JSON.stringify(paginated));
     assert.equal(fs.existsSync(mgmtPath), false);
 
+    sidecar = await startSidecar(env, token);
+    const html = await (await fetch(`${sidecar.url}/?conversationId=${owner}`, { headers: { "X-Sidecar-Token": token } })).text();
+    convToken = html.match(/name="cs-conv-token" content="([^"]+)"/)?.[1];
+    assert.ok(convToken);
+    const beforeDatabase = await assertPlacement(paginated, true, "Pre-upgrade paginated name");
+    assert.equal(beforeDatabase.sessionManagement.bridgeOffline, true);
+    assert.equal(beforeDatabase.sessionManagement.canAutoStartBridge, true);
+    assert.equal(beforeDatabase.home.currentThreadId, null);
+    await assertPlacement(legacy, false, "Pre-upgrade legacy title");
+    const beforeDatabaseUsage = await tool("read_usage");
+    assert.equal(beforeDatabaseUsage.periods[3].totalTokens, 20);
+    const queryAuth = await jsonPost(`${sidecar.url}/api/tool?token=${token}`, { name: "read_panel", args: { archived: true }, conversationId: owner, convToken });
+    const readOnly = queryAuth.data.result?.sessionManagement;
+    assert.equal(queryAuth.status, 200, JSON.stringify(queryAuth));
+    assert.equal(readOnly.owned, false);
+    assert.equal(readOnly.history, false);
+    assert.equal(readOnly.canAutoStartBridge, false);
+    const preview = await startSidecar(env, "", owner);
+    try {
+      const view = await jsonPost(`${preview.url}/api/tool`, { name: "read_panel", args: { archived: true } });
+      assert.equal(view.data.result.sessionManagement.canAutoStartBridge, false);
+      const rejected = await jsonPost(`${preview.url}/api/tool`, { name: "unarchive_session", args: { threadId: paginated } },
+        { "X-Sidecar-Token": token });
+      assert.equal(rejected.status, 403, JSON.stringify(rejected));
+    } finally { await stopProcess(preview); }
+    assert.equal((await tool("model_catalog")).offline, true);
+    assert.equal(fs.existsSync(mgmtPath), false);
+    assert.equal(fs.existsSync(discoveryFile), false);
+
     await startBridge();
-    sidecar = await startSidecar(env, token, owner);
     assert.equal((await tool("connect_panel")).threadId, null);
     const firstArchived = await assertPlacement(paginated, true, "Pre-upgrade paginated name");
     assert.equal(firstArchived.home.currentThreadId, null);
@@ -424,6 +462,7 @@ test("real Codex Store upgrades archived history and follows online, offline and
     assert.deepEqual(new Set(initialLocal.lineage), new Set([paginated, legacy]));
     await assertPlacement(legacy, false, "Pre-upgrade legacy title");
     const usageBefore = await tool("read_usage");
+    assert.deepEqual(usageBefore, beforeDatabaseUsage);
     assert.equal(usageBefore.periods[3].totalTokens, 20);
     assert.ok(Object.values(usageBefore.days).some(day => day.totalTokens === 13));
 
@@ -451,10 +490,20 @@ test("real Codex Store upgrades archived history and follows online, offline and
     assert.equal((await bridgeCall("/resume", { threadId: paginated, ownerConversationId: owner, claimOwner: true })).status, 200);
     const beforeOffline = await assertPlacement(paginated, false, "Desktop replaces name");
     assert.equal(beforeOffline.home.currentThreadId, paginated);
+    const readTicket = (await bridgeCall("/panel/grant", { ownerConversationId: owner, threadId: paginated })).data.ticket;
     await stopBridge();
+    const offlineBound = await assertPlacement(paginated, false, "Desktop replaces name");
+    assert.equal(offlineBound.home.current?.threadId, paginated);
+    assert.equal(offlineBound.home.bindingGen, beforeOffline.home.bindingGen);
     await desktop.request("thread/archive", { threadId: paginated });
     await renameInDesktop(legacy, "Offline legacy rename", "title");
-    assert.equal((await sidecarResult("read_panel", {})).data.code, "PANEL_RETRYABLE");
+    const readOfflineArchive = await assertPlacement(paginated, true, "Desktop replaces name");
+    assert.equal(readOfflineArchive.sessionManagement.bridgeOffline, true);
+    assert.equal(readOfflineArchive.home.currentThreadId, null);
+    assert.equal(readOfflineArchive.home.current, null);
+    assert.equal((await sidecarResult("save_session", { threadId: paginated, patch: {} })).status, 403);
+    assert.deepEqual((await tool("save_session", { threadId: null, patch: {} })).selection, {});
+    await assertPlacement(legacy, false, "Offline legacy rename");
     assert.deepEqual(await tool("read_usage"), usageBefore);
     await startBridge();
     const offlineArchive = await assertPlacement(paginated, true, "Desktop replaces name");
@@ -483,6 +532,57 @@ test("real Codex Store upgrades archived history and follows online, offline and
     await desktop.request("thread/unarchive", { threadId: paginated });
     assert.equal((await assertPlacement(paginated, false, "Offline paginated rename")).home.currentThreadId, null);
     assert.deepEqual(await tool("read_usage"), usageBefore);
+
+    await stopBridge();
+    const useWrite = { threadId: paginated, name: "Renamed by offline Sidecar", history: true };
+    for (const [name, args] of [
+      ["rename_session", useWrite], ["archive_session", { threadId: paginated }],
+      ["unarchive_session", { threadId: paginated }], ["unbind_session", { threadId: paginated, bindingGen: 1 }],
+    ]) {
+      const withoutHeader = await jsonPost(`${sidecar.url}/api/tool?token=${token}`, { name, args });
+      assert.equal(withoutHeader.status, 403, JSON.stringify(withoutHeader));
+    }
+    assert.equal((await sidecarResult("rename_session", { ...useWrite, ticket: readTicket })).status, 403);
+    assert.equal((await sidecarResult("archive_session", { threadId: "../invalid" })).status, 400);
+    assert.equal((await sidecarResult("rename_session", { ...useWrite, name: " " })).status, 400);
+    assert.equal(fs.existsSync(discoveryFile), false);
+    const beforeStarts = sql(mgmtPath, db => db.prepare("SELECT count(*) AS n FROM upstream_connections").get().n);
+    const renamedOffline = await Promise.all([
+      tool("rename_session", useWrite),
+      tool("rename_session", { ...useWrite, threadId: legacy, name: "Renamed offline legacy title" }),
+    ]);
+    assert.deepEqual(renamedOffline.map(result => result.outcome), ["synced", "synced"]);
+    assert.equal(sql(mgmtPath, db => db.prepare("SELECT count(*) AS n FROM upstream_connections").get().n), beforeStarts + 1);
+    assert.equal(row(paginated).name, useWrite.name);
+    assert.equal(row(legacy).title, "Renamed offline legacy title");
+    const renameDaemon = connectBridge().instanceId;
+    assert.equal((await bridgeCall("/resume", { threadId: paginated, ownerConversationId: owner })).status, 200);
+    const beforeAutoArchive = await assertPlacement(paginated, false, useWrite.name);
+    await stopBridge();
+    assert.equal((await tool("archive_session", { threadId: paginated })).outcome, "synced");
+    const archiveDaemon = connectBridge().instanceId;
+    assert.notEqual(archiveDaemon, renameDaemon);
+    assert.equal(row(paginated).archived, 1);
+    const afterAutoArchive = await assertPlacement(paginated, true, useWrite.name);
+    assert.equal(afterAutoArchive.home.currentThreadId, null);
+    assert.ok(afterAutoArchive.home.bindingGen > beforeAutoArchive.home.bindingGen);
+    assert.equal(fs.existsSync(binding), false);
+    await stopBridge();
+    assert.equal((await tool("unarchive_session", { threadId: paginated, history: true })).outcome, "synced");
+    const restoreDaemon = connectBridge().instanceId;
+    assert.notEqual(restoreDaemon, archiveDaemon);
+    assert.equal(row(paginated).archived, 0);
+    assert.equal((await bridgeCall("/resume", { threadId: paginated, ownerConversationId: owner })).status, 200);
+    const beforeAutoUnbind = await assertPlacement(paginated, false, useWrite.name);
+    await stopBridge();
+    assert.equal((await tool("unbind_session", { threadId: paginated, bindingGen: beforeAutoUnbind.home.bindingGen })).changed, true);
+    assert.notEqual(connectBridge().instanceId, restoreDaemon);
+    const afterAutoUnbind = await assertPlacement(paginated, false, useWrite.name);
+    assert.equal(afterAutoUnbind.home.currentThreadId, null);
+    assert.ok(afterAutoUnbind.home.bindingGen > beforeAutoUnbind.home.bindingGen);
+    assert.equal(fs.existsSync(binding), false);
+    assert.deepEqual(await tool("read_usage"), usageBefore);
+
     const residue = sql(mgmtPath, db => db.prepare(`SELECT
       (SELECT count(*) FROM local_archives) AS localArchives,
       (SELECT count(*) FROM pending_ops WHERE phase NOT IN ('settled', 'settled_unproven')) AS blockingOps,
@@ -560,10 +660,14 @@ test("real Codex app-server and Chromium verify the session management lifecycle
     const beforeBinding = (await bridgeCall("/panel/scope", {}, `Panel ${readTicket}`)).data.bindingGen;
     assert.ok(beforeBinding > 0);
 
-    sidecar = await startSidecar(env, sidecarToken, owner);
+    sidecar = await startSidecar(env, sidecarToken);
     const sidecarUrl = sidecar.url;
+    const panelUrl = `${sidecarUrl}/?conversationId=${owner}`;
+    const html = await (await fetch(panelUrl, { headers: { "X-Sidecar-Token": sidecarToken } })).text();
+    const convToken = html.match(/name="cs-conv-token" content="([^"]+)"/)?.[1];
+    assert.ok(convToken);
     async function sidecarTool(name, args = {}) {
-      const result = await jsonPost(`${sidecarUrl}/api/tool`, { name, args }, { "X-Sidecar-Token": sidecarToken });
+      const result = await jsonPost(`${sidecarUrl}/api/tool`, { name, args, conversationId: owner, convToken }, { "X-Sidecar-Token": sidecarToken });
       assert.equal(result.status, 200, JSON.stringify(result));
       return result.data.result;
     }
@@ -583,12 +687,13 @@ test("real Codex app-server and Chromium verify the session management lifecycle
       await send("Input.dispatchKeyEvent", { type: "rawKeyDown", ...params });
       await send("Input.dispatchKeyEvent", { type: "keyUp", ...params });
     };
-    await send("Page.navigate", { url: `${sidecarUrl}/` });
+    await send("Page.navigate", { url: panelUrl });
     await dom("panel binding", `${el("panel")}.dataset.page === "thread"`);
     await click("drawer-toggle-btn");
     await dom("tree root and overlay", `${rootRow} && ${el("session-drawer")}.getAttribute("aria-modal") === "true"`);
     assert.equal(await evaluate(`${el("session-action-bar")}.parentElement === ${el("session-tree")}.parentElement`), true);
     assert.equal(await evaluate(`document.querySelector('[data-row-action="rename"]').tabIndex`), -1);
+    assert.equal(await evaluate(`document.querySelector('[data-row-action="archive"]').getAttribute("aria-disabled")`), "false");
     await evaluate(`${rootRow}.focus()`);
     await key("Tab", 9);
     assert.equal(await evaluate("document.activeElement.id"), "tree-rename-action");
@@ -676,6 +781,7 @@ test("real Codex app-server and Chromium verify the session management lifecycle
     await evaluate(`${rootRow}.focus()`);
     assert.equal(await evaluate(`${el("tree-rename-action")}.getAttribute("aria-disabled")`), "true");
     assert.match(await evaluate(`${el("tree-rename-reason")}.textContent`), /无法重命名/);
+    assert.equal(await evaluate(`document.querySelector('[data-row-action="unarchive"]').getAttribute("aria-disabled")`), "false");
     await click("tree-archive-action");
     await dom("restored root and active view", `${rootRow} && ${el("tree-active-view")}.getAttribute("aria-pressed") === "true" && ${el("panel-toast")}.textContent.includes("已取消归档")`);
     assert.equal(persisted().archived, 0);

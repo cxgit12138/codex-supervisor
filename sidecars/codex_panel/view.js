@@ -13,7 +13,7 @@ function startPanel(call, openLink, openFile) {
   const renameInput = $("rename-name");
   const actionLabels = { archive: "归档", unarchive: "取消归档", rename: "重命名" };
   const pendingSessionActions = new Set();
-  let renameState, toastTimer;
+  let renameState, toastTimer, bridgeOffline = false;
   const invoke = (name, args = {}) => call(name, { ...args, ticket }, scope.signal);
   const render = chatRenderer(selectThread, refresh, { openLink, openFile }, {
     onQueryChange(nextQuery) {
@@ -86,6 +86,9 @@ function startPanel(call, openLink, openFile) {
     if (!persistent && message) toastTimer = setTimeout(() => { host.textContent = ""; }, 8000);
   }
 
+  const syncMessage = (action, onlineMessage) =>
+    bridgeOffline ? `正在连接本地 Bridge，准备${action}…` : onlineMessage;
+
   function actionMessage(action, result, label) {
     const verb = actionLabels[action];
     const observed = result.observedState ?? {};
@@ -151,6 +154,7 @@ function startPanel(call, openLink, openFile) {
     const parent = scope;
     const submittedBinding = lastBinding?.threadId === root.threadId ? lastBinding.key : null;
     pendingSessionActions.add(root.threadId);
+    toast(syncMessage(actionLabels[action], `正在同步${actionLabels[action]}…`), true);
     try {
       const result = await changeSession(action, root.threadId, history);
       if (scope !== parent || parent.signal.aborted) return;
@@ -176,6 +180,7 @@ function startPanel(call, openLink, openFile) {
     if (pendingSessionActions.has(threadId)) return;
     const parent = scope;
     pendingSessionActions.add(threadId);
+    toast(syncMessage("解除绑定", "正在解除绑定…"), true);
     try {
       let message, changed;
       try {
@@ -248,7 +253,7 @@ function startPanel(call, openLink, openFile) {
         return;
       }
       if (renameState !== target) return;
-      $("rename-alert").textContent = "正在保存名称…";
+      $("rename-alert").textContent = syncMessage("保存名称", "正在保存名称…");
       await finishRename(target, await changeSession("rename", target.root.threadId, target.history, { name }));
     });
     $("rename-reconcile").addEventListener("click", async () => {
@@ -256,7 +261,7 @@ function startPanel(call, openLink, openFile) {
       if (!target?.opId || target.busy) return;
       target.busy = true;
       syncRenameControls();
-      $("rename-alert").textContent = "正在核对改名结果…";
+      $("rename-alert").textContent = syncMessage("核对改名结果", "正在核对改名结果…");
       await finishRename(target, await changeSession("reconcile", target.root.threadId, target.history, { opId: target.opId }), true);
     });
     $("rename-cancel").addEventListener("click", () => renameDialog.close());
@@ -530,6 +535,7 @@ function startPanel(call, openLink, openFile) {
         lastNextOffset = state.nextOffset ?? 0;
         notice.hidden = true;
         nav.hidden = false;
+        bridgeOffline = state.sessionManagement?.bridgeOffline === true;
         controls.update(state.home, state.sessionManagement);
         const nextIgnored = state.home.defaults?.ignoredUpdateVersion ?? "";
         const prevIgnored = ignoredVersion;
@@ -628,6 +634,7 @@ function startPanel(call, openLink, openFile) {
     selectedThreadId = initialTarget = null;
     etag = lastBinding = undefined;
     wasDaemonOnline = false;
+    bridgeOffline = false;
     treeQuery = "";
     treeOffset = 0;
     treePageToken = undefined;

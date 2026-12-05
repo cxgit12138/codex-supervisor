@@ -25,6 +25,8 @@ const settingsFile = path.join(configDir, "codex-supervisor", "settings.json");
 const rpcLog = path.join(temp, "rpc.jsonl");
 process.env.CODEX_BRIDGE_STATE_DIR = stateDir;
 process.env.CODEX_HOME = path.join(temp, "codex");
+process.env.CODEX_SQLITE_HOME = process.env.CODEX_HOME;
+process.env.CODEX_STATE_DB = "";
 process.env.AGY_CONFIG_DIR = configDir;
 const nativeFetch = globalThis.fetch;
 let latestTag = "v1.5.9";
@@ -287,6 +289,11 @@ async function bridgeRequest(route, body, ticket) {
   });
   return { status: response.status, data: await response.json() };
 }
+async function preferencesTicket(ownerConversationId, threadId) {
+  const response = await bridgeRequest("/panel/grant", { ownerConversationId, threadId, cap: "preferences" });
+  assert.equal(response.status, 200, JSON.stringify(response));
+  return response.data.ticket;
+}
 function threadLog(tid) {
   return fs.readFileSync(path.join(stateDir, "logs", tid + ".jsonl"), "utf8").trim().split("\n").map(line => JSON.parse(line));
 }
@@ -355,7 +362,7 @@ test("service tier preferences, dispatch precedence, wire omissions, and session
   const health = cli("", "health");
   assert.equal(health.capabilities.serviceTier, true);
   assert.equal(cli("", "models", "--limit", "2").models.length, 2);
-  const { ticket } = cli("a", "panel");
+  const ticket = await preferencesTicket("a");
   const panel = (route, body) => bridgeRequest("/panel/" + route, body, ticket);
   const catalog = (await panel("models", {})).data;
   assert.equal(catalog.daemonInstanceId, health.instanceId);
@@ -413,8 +420,8 @@ test("service tier preferences, dispatch precedence, wire omissions, and session
 test("service tier constraint failures preserve the binding and report recoverable CLI errors", () => withTierBridge(async cli => {
   const original = cli("a", "start", "--model", "gpt-6.2-sol", "--service-tier", "default");
   const { ticket } = cli("a", "panel", original.threadId);
-  const prior = cli("b", "panel");
-  await bridgeRequest("/panel/session-settings", { threadId: null, patch: { model: "gpt-6.2-astra", serviceTier: "fast" } }, prior.ticket);
+  const prior = await preferencesTicket("b");
+  await bridgeRequest("/panel/session-settings", { threadId: null, patch: { model: "gpt-6.2-astra", serviceTier: "fast" } }, prior);
   function cliError(...args) {
     try { cli(...args); } catch (err) { return JSON.parse(err.stderr.toString().trim()); }
     assert.fail("expected CLI error");
@@ -425,7 +432,7 @@ test("service tier constraint failures preserve the binding and report recoverab
   assert.deepEqual([failure.code, failure.stage, failure.threadId, failure.bound, failure.requested.serviceTier, failure.effective.serviceTier],
     ["CONSTRAINT_MISMATCH", "constraint_check", "recover", false, "priority", null]);
   assert.equal(rpcCalls("turn/start").length, startCount);
-  const unbound = (await bridgeRequest("/panel/scope", {}, prior.ticket)).data;
+  const unbound = (await bridgeRequest("/panel/scope", {}, prior)).data;
   assert.equal(unbound.currentThreadId, null);
   assert.equal(unbound.selection.serviceTier, "priority");
   assert.equal(cli("b", "send", failure.threadId, "--prompt", "recover").committed, true);
@@ -524,7 +531,7 @@ test("service tier notifications keep orthogonal thread and turn fields across r
 
 test("service tier races replan send and both fallback routes against the latest owner and idle epoch", () => withTierBridge(async cli => {
   const { threadId: id } = cli("a", "start", "--model", "gpt-6.2-astra", "--service-tier", "priority");
-  const { ticket } = cli("a", "panel", id);
+  const ticket = await preferencesTicket("a", id);
   const selection = patch => bridgeRequest("/panel/session-settings", { threadId: id, patch }, ticket);
   const dispatch = (route, extra) => bridgeRequest("/" + route, { threadId: id, ownerConversationId: "a", prompt: "test", ...extra });
   const catalogStep = (...notifications) => ({ method: "config/read", notifications });
@@ -636,14 +643,14 @@ test("legacy tier evidence drives cross-model send and both fallback paths until
 test("service tier timeouts invalidate only the thread, preserve pending sends, and never retry mutations", () => withTierBridge(async cli => {
   const source = cli("a", "start", "--model", "gpt-6.2-sol", "--service-tier", "priority");
   const resume = cli("b", "start", "--model", "gpt-6.2-astra", "--service-tier", "priority");
-  const { ticket } = cli("a", "panel");
-  const cTicket = cli("c", "panel").ticket;
+  const ticket = await preferencesTicket("a");
+  const cTicket = await preferencesTicket("c");
   await bridgeRequest("/panel/session-settings", { threadId: source.threadId, patch: { serviceTier: "default" } }, ticket);
   await bridgeRequest("/panel/session-settings", { threadId: null, patch: { model: "gpt-6.2-sol", serviceTier: "priority" } }, cTicket);
   const fallbacks = [];
   for (const owner of ["idle-fallback", "ended-fallback"]) {
     const { threadId } = cli(owner, "start", "--model", "gpt-6.2-sol", "--service-tier", "priority");
-    const { ticket } = cli(owner, "panel");
+    const ticket = await preferencesTicket(owner);
     await bridgeRequest("/panel/session-settings", { threadId, patch: { serviceTier: "default" } }, ticket);
     if (owner === "ended-fallback") {
       scriptRpc({ method: "turn/start", result: { turn: { id: "active" } } });
@@ -732,7 +739,7 @@ test("service tier CLI validates before spawn and checks the connected Bridge be
 });
 
 test("service tier start reports a binding warning, honors committed false, and caps catalog pagination", () => withTierBridge(async cli => {
-  const { ticket } = cli("a", "panel");
+  const ticket = await preferencesTicket("a");
   const set = await bridgeRequest("/panel/session-settings", { threadId: null,
     patch: { model: "gpt-6.2-astra", serviceTier: "turbo_x" } }, ticket);
   assert.equal(set.status, 200);
@@ -1249,9 +1256,9 @@ test("pending session choices and global defaults apply to a new thread, and hom
 
 test("implicit send inherits; session choices are owner-scoped and explicit send wins", () => withBridge(async cli => {
   const { threadId } = cli("a", "start", "--model", "original", "--effort", "high");
-  const { ticket } = cli("a", "panel", threadId);
+  const ticket = await preferencesTicket("a", threadId);
   const other = cli("b", "start");
-  const otherTicket = cli("b", "panel", other.threadId).ticket;
+  const otherTicket = await preferencesTicket("b", other.threadId);
   await result("save_settings", { ticket, patch: { model: "global", effort: "low" } });
   cli("a", "send", threadId, "--prompt", "inherit original");
   assert.equal(Object.hasOwn(rpcCalls("turn/start").at(-1), "model"), false);
@@ -1320,7 +1327,9 @@ test("a claim with rejected overrides keeps the previous owner and ticket", () =
 }));
 
 test("global and session effort saves use the selected model's catalog", () => withBridge(async cli => {
-  const { ticket } = cli("a", "panel");
+  const { ticket: readTicket } = cli("a", "panel");
+  assert.equal((await tool("save_settings", { ticket: readTicket, patch: { effort: "max" } })).isError, true);
+  const ticket = await preferencesTicket("a");
   assert.equal((await tool("save_settings", { ticket, patch: { effort: "max" } })).isError, true);
   const settings = await result("save_settings", { ticket, patch: { model: "gpt-6.2-astra", effort: "ultra" } });
   assert.equal(settings.effort, "ultra");
@@ -1404,7 +1413,7 @@ test("thread settings notifications do not rewrite an active turn without its ID
 }));
 
 test("global settings survive concurrent patches and corrupt settings do not block dispatch", () => withBridge(async cli => {
-  const { ticket } = cli("a", "panel");
+  const ticket = await preferencesTicket("a");
   await Promise.all([
     result("save_settings", { ticket, patch: { model: "global" } }),
     result("save_settings", { ticket, patch: { effort: "low" } }),
@@ -1423,7 +1432,7 @@ test("global settings survive concurrent patches and corrupt settings do not blo
 
 test("session settings cannot be redirected outside the private state directory", () => withBridge(async cli => {
   const { threadId } = cli("a", "start");
-  const { ticket } = cli("a", "panel", threadId);
+  const ticket = await preferencesTicket("a", threadId);
   const selectionDir = path.join(stateDir, "session-settings");
   const outside = fs.mkdtempSync(path.join(temp, "outside-"));
   fs.renameSync(selectionDir, selectionDir + "-backup");
@@ -1565,8 +1574,8 @@ test("update checks recover from API failure and hide non-upgrades", async () =>
   assert.deepEqual(await check(), { current: pluginVersion, next: null, ignored: false });
 });
 
-test("sidecar ignores only the selected version and exposes no install tool", () => withBridge(async cli => {
-  const { ticket } = cli("a", "panel");
+test("sidecar ignores only the selected version and exposes no install tool", () => withBridge(async () => {
+  const ticket = await preferencesTicket("a");
   const release = await result("check_updates", { ticket });
   assert.equal(release.next.version, "1.5.9");
   await result("save_settings", { ticket, patch: { ignoredUpdateVersion: release.next.version } });
@@ -1580,7 +1589,7 @@ test("sidecar ignores only the selected version and exposes no install tool", ()
 }));
 
 test("cross-model session selection drops incompatible global default effort on start", () => withBridge(async cli => {
-  const { ticket } = cli("a", "panel");
+  const ticket = await preferencesTicket("a");
   await result("save_settings", { ticket, patch: { model: "gpt-6.2-sol", effort: "max" } });
   await result("save_session", { ticket, threadId: null, patch: { model: "gpt-6.2-astra" } });
   cli("a", "start", "--prompt", "cross model start");

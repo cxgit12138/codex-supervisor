@@ -1,8 +1,7 @@
 import assert from "node:assert/strict";
-import childProcess, { execFileSync, spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
 import fs from "node:fs";
-import { syncBuiltinESMExports } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -28,6 +27,8 @@ fs.mkdirSync(codexHome, { recursive: true });
 process.env.CODEX_BRIDGE_STATE_DIR = stateDir;
 process.env.AGY_CONFIG_DIR = configDir;
 process.env.CODEX_HOME = codexHome;
+process.env.CODEX_SQLITE_HOME = codexHome;
+process.env.CODEX_STATE_DB = "";
 process.env.CODEX_BIN = process.execPath;
 
 const {
@@ -48,26 +49,6 @@ function mockCli(owner, ...args) {
     windowsHide: true,
     timeout: 15000,
   }));
-}
-
-function trackCatalogBootstrap(t, options) {
-  const execFile = childProcess.execFile;
-  const tracked = t.mock.method(childProcess, "execFile", (file, args, launchOptions, callback) =>
-    execFile(file, args, { ...launchOptions, ...options }, callback));
-  syncBuiltinESMExports();
-  t.after(() => {
-    tracked.mock.restore();
-    syncBuiltinESMExports();
-  });
-  return tracked.mock;
-}
-
-async function waitUntil(predicate, message) {
-  const deadline = performance.now() + 15000;
-  while (!await predicate()) {
-    assert.ok(performance.now() < deadline, message);
-    await new Promise(resolve => setTimeout(resolve, 50));
-  }
 }
 
 async function withMockBridge(run, extraEnv = {}) {
@@ -181,7 +162,6 @@ test("API tool handler enforces trusted conversationId, strict args validation, 
 });
 
 test("offline Home, history, usage and settings work with a cached catalog without starting Bridge", async t => {
-  const launches = trackCatalogBootstrap(t, { cwd: fixturesDir });
   resetSidecarStateForTest();
   resetCachesForTest();
   const logsDir = path.join(stateDir, "logs");
@@ -232,7 +212,6 @@ test("offline Home, history, usage and settings work with a cached catalog witho
     ["", false, false]);
   await new Promise(setImmediate);
   assert.equal(cachedCatalog.models[0].id, "gpt-5.4");
-  assert.equal(launches.callCount(), 0);
   assert.equal(fs.existsSync(discoveryFile), false);
 
   const usage = await handleSidecarTool({ name: "read_usage", args: { ticket: conn.ticket }, conversationId: "conv-offline" });
@@ -298,84 +277,27 @@ test("offline Home, history, usage and settings work with a cached catalog witho
   }
 });
 
-test("empty-cache catalog returns loading immediately and concurrent reads bootstrap one mock Bridge", async t => {
-  resetSidecarStateForTest();
-  fs.rmSync(catalogFile, { force: true });
-  const rpcLog = path.join(temp, "catalog-rpc.jsonl");
-  const launches = trackCatalogBootstrap(t, {
-    cwd: fixturesDir,
-    env: { ...process.env, CODEX_BIN: process.execPath, MOCK_PANEL_RPC_LOG: rpcLog },
+test("offline history reads titles and archive state from a Codex database without history_mode", async t => {
+  const file = path.join(codexHome, "state_5.sqlite");
+  const log = path.join(stateDir, "logs", "old-store-root.jsonl");
+  fs.writeFileSync(log, JSON.stringify({ kind: "thread_meta", action: "start", threadId: "old-store-root", name: "Old log title" }) + "\n");
+  const db = new DatabaseSync(file);
+  t.after(() => {
+    db.close();
+    fs.unlinkSync(file);
+    fs.unlinkSync(log);
   });
-  const request = (owner = "conv-cold") => handleSidecarTool({
-    name: "model_catalog", args: { ticket: `sidecar:${owner}` }, conversationId: owner,
-  });
-  try {
-    const t0 = performance.now();
-    const results = await Promise.all([request(), request(), request("conv-cold-other")]);
-    const elapsedMs = performance.now() - t0;
-    for (const catalog of results) {
-      assert.equal(catalog.loading, true);
-      assert.equal(catalog.offline, true);
-      assert.deepEqual(catalog.models, []);
-    }
-    assert.ok(elapsedMs < 1500, `empty catalog took too long: ${Math.round(elapsedMs)}ms`);
-    assert.equal(launches.callCount(), 0, "cold responses must precede the background launch");
-    assert.equal(fs.existsSync(discoveryFile), false);
-
-    await waitUntil(() => launches.callCount() > 0, "Sidecar did not start the bootstrap process");
-    await Promise.all([request(), request("conv-cold-other")]);
-    await waitUntil(() => fs.existsSync(catalogFile), "background bootstrap did not write the model cache");
-    assert.equal(launches.callCount(), 1);
-    const cached = JSON.parse(fs.readFileSync(catalogFile, "utf8"));
-    assert.equal(cached.schemaVersion, 2);
-    assert.equal(cached.serviceTiersKnown, true);
-    assert.equal(cached.catalogComplete, true);
-    assert.equal(cached.models[0].serviceTiersKnown, true);
-    assert.equal(cached.models[0].id, "mock-model");
-    assert.deepEqual(cached.models[0].supportedReasoningEfforts, ["low", "medium", "high"]);
-    assert.equal(cached.configuredEffort, "medium");
-    const rpcMethods = fs.readFileSync(rpcLog, "utf8").trim().split("\n").map(line => JSON.parse(line).method);
-    assert.equal(rpcMethods.filter(method => method === "initialize").length, 1);
-
-    const panel = await handleSidecarTool({ name: "read_panel", args: { threadId: null }, conversationId: "conv-cold" });
-    assert.equal(panel.daemonOnline, true);
-    const catalog = await request();
-    assert.equal(catalog.fromCache, false);
-    assert.deepEqual(catalog.models, cached.models);
-  } finally {
-    await new Promise(setImmediate);
-    const child = launches.calls[0]?.result;
-    if (child && child.exitCode === null && child.signalCode === null) await once(child, "close");
-    if (fs.existsSync(discoveryFile)) {
-      mockCli("", "stop");
-      await waitUntil(() => !fs.existsSync(path.join(stateDir, "daemon.lock")), "mock Bridge did not stop");
-    }
-  }
-});
-
-test("catalog bootstrap throttles failed spawns and allows a retry after the cooldown", async t => {
-  resetSidecarStateForTest();
-  fs.rmSync(catalogFile, { force: true });
-  const launches = trackCatalogBootstrap(t, { cwd: path.join(temp, "missing-cwd") });
-  const warn = t.mock.method(console, "warn", () => {}).mock;
-  let now = Date.now();
-  t.mock.method(Date, "now", () => now);
-  const request = () => handleSidecarTool({ name: "model_catalog", args: {}, conversationId: "conv-retry" });
-
-  assert.equal((await request()).loading, true);
-  await waitUntil(async () => !(await request()).loading, "failed spawn did not end loading");
-  const results = await Promise.all([request(), request(), request()]);
-  assert.ok(results.every(catalog => catalog.offline && !catalog.loading));
-  assert.equal(launches.callCount(), 1);
-  assert.equal(warn.callCount(), 1);
-  assert.equal(fs.existsSync(catalogFile), false);
+  db.exec("CREATE TABLE threads (id TEXT PRIMARY KEY, title TEXT, archived INTEGER, source TEXT)");
+  db.prepare("INSERT INTO threads VALUES (?, ?, ?, ?)").run("old-store-root", "Latest SQLite title", 1, "cli");
+  const request = archived => handleSidecarTool({ name: "read_panel", args: { archived }, conversationId: "legacy-owner" });
+  const placement = await request(true);
+  assert.equal(placement.sessions.find(row => row.threadId === "old-store-root")?.name, "Latest SQLite title");
+  assert.ok(!(await request(false)).sessions.some(row => row.threadId === "old-store-root"));
+  assert.ok(!placement.home.recent.some(row => row.threadId === "old-store-root"));
+  db.exec("BEGIN EXCLUSIVE");
+  assert.equal((await request(false)).sessions.find(row => row.threadId === "old-store-root")?.name, "Old log title");
+  db.exec("ROLLBACK");
   assert.equal(fs.existsSync(discoveryFile), false);
-
-  now += 30_000;
-  assert.equal((await request()).loading, true);
-  await waitUntil(async () => !(await request()).loading, "retried spawn did not end loading");
-  assert.equal(launches.callCount(), 2);
-  assert.equal(warn.callCount(), 2);
 });
 
 test("sidecar seamlessly upgrades across mock Bridge start, restart (reusing same handle), and stop", async () => {
@@ -998,22 +920,15 @@ const modelList = [
 const newCatalog = { models: modelList, schemaVersion: 2, configuredModel: "A", configuredServiceTier: "default",
   catalogComplete: true, serviceTiersKnown: true, bridgeSupportsServiceTier: true };
 
-test("a healthy replacement can serve its catalog while the offline bootstrap is still pending", async t => {
+test("an empty offline model catalog stays read-only and refreshes when Bridge comes online", async t => {
   resetSidecarStateForTest();
   fs.rmSync(catalogFile, { force: true });
-  let finish;
-  const launch = t.mock.method(childProcess, "execFile", (_file, _args, _opts, callback) => { finish = callback; });
-  syncBuiltinESMExports();
-  t.mock.method(console, "warn", () => {});
-  t.after(async () => {
-    finish?.(new Error("earlier launch ended"));
-    await new Promise(setImmediate);
-    launch.mock.restore();
-    syncBuiltinESMExports();
-    fs.rmSync(discoveryFile, { force: true });
-  });
-  assert.equal((await sidecar("model_catalog")).loading, true);
-  await waitUntil(() => finish, "bootstrap did not start");
+  t.after(() => fs.rmSync(discoveryFile, { force: true }));
+  const invokeCatalog = () => sidecar("model_catalog");
+  const offline = await Promise.all([invokeCatalog(), invokeCatalog()]);
+  assert.ok(offline.every(catalog => catalog.offline && !catalog.loading && catalog.models.length === 0));
+  assert.equal(fs.existsSync(discoveryFile), false);
+  assert.equal(fs.existsSync(catalogFile), false);
   discover("healthy", 40001);
   t.mock.method(globalThis, "fetch", async url => {
     switch (new URL(url).pathname) {
