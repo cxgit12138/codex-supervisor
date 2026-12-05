@@ -1150,6 +1150,16 @@ function getMarkdownItJs() {
   return cachedMarkdownItJs;
 }
 
+let cachedSessionNameJs = null;
+function getSessionNameScript() {
+  if (cachedSessionNameJs === null) {
+    const src = fs.readFileSync(path.resolve(__dirname, "../../lib/session-name.mjs"), "utf8")
+      .replace(/^\s*export\s+/m, "");
+    cachedSessionNameJs = `(function(){${src}\nglobalThis.codexSessionName = { validateAndNormalizeSessionName };})();\n`;
+  }
+  return cachedSessionNameJs;
+}
+
 export function renderSidecarHtml({ convToken = "" } = {}) {
   const rawHtml = fs.readFileSync(path.join(__dirname, "index.html"), "utf8");
   const metaTag = convToken
@@ -1160,6 +1170,7 @@ export function renderSidecarHtml({ convToken = "" } = {}) {
     '<script src="/vendor/markdown-it.js"></script>',
     '<script src="/reply.js"></script>',
     '<script src="/service-tier-ui.js"></script>',
+    '<script src="/session-name.js"></script>',
     '<script src="/app.js"></script>',
     '<script src="/controls.js"></script>',
     '<script src="/view.js"></script>',
@@ -1246,6 +1257,12 @@ async function startServer() {
     if (req.method === "GET" && url.pathname === "/vendor/markdown-it.js") {
       res.writeHead(200, { "Content-Type": "application/javascript; charset=utf-8", ...NO_STORE });
       res.end(getMarkdownItJs());
+      return;
+    }
+
+    if (req.method === "GET" && url.pathname === "/session-name.js") {
+      res.writeHead(200, { "Content-Type": "application/javascript; charset=utf-8", ...NO_STORE });
+      res.end(getSessionNameScript());
       return;
     }
 

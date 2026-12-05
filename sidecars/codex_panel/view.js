@@ -78,12 +78,35 @@ function startPanel(call, openLink, openFile) {
     if (page === "thread" && browsingSessions) render.openSessions?.();
   }
 
-  function toast(message, persistent = false) {
+  function toast(message, persistent = false, tone = "") {
     const host = $("panel-toast");
     if (!host) return;
     clearTimeout(toastTimer);
+    if (host.dataset) host.dataset.tone = message ? tone : "";
     host.textContent = message;
-    if (!persistent && message) toastTimer = setTimeout(() => { host.textContent = ""; }, 8000);
+    if (!persistent && message) {
+      toastTimer = setTimeout(() => {
+        host.textContent = "";
+        if (host.dataset) host.dataset.tone = "";
+      }, 8000);
+    }
+  }
+
+  function setRenameAlert(message, tone = "error") {
+    const alert = $("rename-alert");
+    if (!alert) return;
+    if (alert.dataset) alert.dataset.tone = message ? tone : "";
+    alert.textContent = message;
+  }
+
+  function validateSessionName(raw) {
+    if (typeof globalThis.codexSessionName?.validateAndNormalizeSessionName === "function") {
+      return globalThis.codexSessionName.validateAndNormalizeSessionName(raw);
+    }
+    if (typeof raw !== "string" || /[\x00-\x1F\x7F]/.test(raw) || raw.length > 120 || !raw.trim()) {
+      throw Object.assign(new Error("Invalid session name"), { statusCode: 400, code: "INVALID_SESSION_NAME" });
+    }
+    return raw.trim();
   }
 
   const syncMessage = (action, onlineMessage) =>
@@ -141,7 +164,7 @@ function startPanel(call, openLink, openFile) {
       renameState = target;
       $("rename-target").textContent = sessionLabel(root);
       renameInput.value = root.sessionActions?.name ?? "";
-      $("rename-alert").textContent = "";
+      setRenameAlert("");
       syncRenameControls();
       renameDialog.showModal();
       renameInput.select();
@@ -154,15 +177,15 @@ function startPanel(call, openLink, openFile) {
     const parent = scope;
     const submittedBinding = lastBinding?.threadId === root.threadId ? lastBinding.key : null;
     pendingSessionActions.add(root.threadId);
-    toast(syncMessage(actionLabels[action], `正在同步${actionLabels[action]}…`), true);
+    toast(syncMessage(actionLabels[action], `正在将${actionLabels[action]}同步到 Codex…`), true, "syncing");
     try {
       const result = await changeSession(action, root.threadId, history);
       if (scope !== parent || parent.signal.aborted) return;
       const archived = action === "archive";
       const observedChange = result.observedState?.archived === archived && (confirmedAction(result) || result.outcome === "partial");
-      if (observedChange) {
+      if (observedChange && !archived) {
         const followingTarget = selectedThreadId === root.threadId && lastBinding?.threadId === root.threadId;
-        if (page === "thread" && !followingTarget) setArchivedView(archived);
+        if (page === "thread" && !followingTarget) setArchivedView(false);
       }
       etag = undefined;
       await refresh();
@@ -180,7 +203,7 @@ function startPanel(call, openLink, openFile) {
     if (pendingSessionActions.has(threadId)) return;
     const parent = scope;
     pendingSessionActions.add(threadId);
-    toast(syncMessage("解除绑定", "正在解除绑定…"), true);
+    toast(syncMessage("解除绑定", "正在解除绑定…"), true, "syncing");
     try {
       let message, changed;
       try {
@@ -213,7 +236,7 @@ function startPanel(call, openLink, openFile) {
       actionMessage("rename", result, sessionLabel(target.root));
     if (!confirmed) {
       if (!reconcileFailed) target.opId = result.outcome === "unknown" || result.stillBlocking ? result.opId : null;
-      $("rename-alert").textContent = message;
+      setRenameAlert(message, "error");
       target.busy = false;
       syncRenameControls();
       if (target.opId) $("rename-reconcile").focus();
@@ -242,18 +265,17 @@ function startPanel(call, openLink, openFile) {
       syncRenameControls();
       let name;
       try {
-        const { validateAndNormalizeSessionName } = await import("/session-name.mjs");
-        name = validateAndNormalizeSessionName(raw);
+        name = validateSessionName(raw);
       } catch {
         if (renameState !== target) return;
-        $("rename-alert").textContent = "请输入非空名称，最多 120 个字符，且不能包含控制字符。";
+        setRenameAlert("请输入非空名称，最多 120 个字符，且不能包含控制字符。", "error");
         target.busy = false;
         syncRenameControls();
         renameInput.focus();
         return;
       }
       if (renameState !== target) return;
-      $("rename-alert").textContent = syncMessage("保存名称", "正在保存名称…");
+      setRenameAlert(syncMessage("保存名称", "正在将重命名同步到 Codex…"), "info");
       await finishRename(target, await changeSession("rename", target.root.threadId, target.history, { name }));
     });
     $("rename-reconcile").addEventListener("click", async () => {
@@ -261,7 +283,7 @@ function startPanel(call, openLink, openFile) {
       if (!target?.opId || target.busy) return;
       target.busy = true;
       syncRenameControls();
-      $("rename-alert").textContent = syncMessage("核对改名结果", "正在核对改名结果…");
+      setRenameAlert(syncMessage("核对改名结果", "正在核对改名结果…"), "info");
       await finishRename(target, await changeSession("reconcile", target.root.threadId, target.history, { opId: target.opId }), true);
     });
     $("rename-cancel").addEventListener("click", () => renameDialog.close());
