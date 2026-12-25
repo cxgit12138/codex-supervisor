@@ -84,6 +84,7 @@ test("sidecar advertises one local panel and an anonymous open does not disclose
   const manifest = JSON.parse(fs.readFileSync(path.join(root, "sidecars", "codex_panel", "sidecar.json"), "utf8"));
   assert.equal(manifest.has_web_ui, true);
   assert.equal(manifest.ui_config.views.filter(v => v.entrypoint === "SIDECAR_UI_ENTRYPOINT_AUX_PANE").length, 1);
+  assert.equal(manifest.ui_config.views[0].show_in_toolbar, true);
   assert.deepEqual((await result("connect_panel", {})), { ticket: null, threadId: null });
   assert.equal((await tool("connect_panel", { conversationId: "a" })).isError, true);
   assert.equal((await tool("read_panel")).isError, true);
@@ -1184,6 +1185,8 @@ test("a mounted sidecar pane survives transient retryable state and connects whe
             return { ok: false, status: 409, json: async () => ({ isError: true, error: "busy", code: "PANEL_RETRYABLE" }) };
           }
           if (name === "connect_panel") return { ok: true, status: 200, json: async () => ({ result: { ticket: hasOwner ? "grant" : null, threadId: hasOwner ? "bound" : null } }) };
+          if (name === "read_settings") return { ok: true, status: 200, json: async () => ({ result: { model: "", effort: "", serviceTier: "", openDesktop: false, ignoredUpdateVersion: "" } }) };
+          if (name === "read_draft") return { ok: true, status: 200, json: async () => ({ result: { supported: false, selection: {}, expiresAt: null, daemonOnline: false, daemonInstanceId: null } }) };
           if (name === "read_panel") return { ok: true, status: 200, json: async () => ({ result: { activeThreadId: "bound", home: { defaults: {} } } }) };
           return { ok: true, status: 200, json: async () => ({ result: {} }) };
         },

@@ -1,11 +1,17 @@
 
-function startPanel(call, openLink, openFile) {
+function startPanel(call, openLink, openFile, hostBridge) {
   const $ = id => document.getElementById(id);
+  const host = hostBridge || {
+    getWorkspaceUris: () => Promise.resolve({ ok: true, uris: [] }),
+    onWorkspaceChange: () => () => {},
+  };
   const notice = $("panel-notice");
   const pages = ["home", "thread", "prefs", "usage"];
   const nav = $("panel-nav");
   const empty = { sessions: [], active: null, activeThreadId: null };
   let launchTicket, ticket, selectedThreadId = null, initialTarget = null, etag, timer, request, scope, page, opening, lastBinding, passiveReconnect, wasDaemonOnline = false;
+  let initialConnectPending = true, draftApplyAttempted = false, draftApplyPromise = null, appliedDraftSelection = null, pendingVisibleToast = null;
+  let draftWorkspaceUris = [], draftWorkspaceResolved = false, draftWorkspaceSeq = 0, wasDraftMode = false;
   let treeQuery = "", treeOffset = 0, treePageToken, offsetHistory = [], lastNextOffset = 0;
   let archivedView = false, browsingSessions = false;
   let usageRequest, usageTimer;
@@ -15,7 +21,7 @@ function startPanel(call, openLink, openFile) {
   const pendingSessionActions = new Set();
   let renameState, toastTimer, toastSeq = 0, bridgeOffline = false;
   const activeSyncToasts = new Map();
-  const invoke = (name, args = {}) => call(name, { ...args, ticket }, scope.signal);
+  const invoke = (name, args = {}) => call(name, ticket ? { ...args, ticket } : { ...args }, scope.signal);
   const render = chatRenderer(selectThread, refresh, { openLink, openFile }, {
     onQueryChange(nextQuery) {
       const normalized = String(nextQuery || "").trim();
@@ -559,9 +565,121 @@ function startPanel(call, openLink, openFile) {
     request = undefined;
   }
 
+  function syncAuthoritativeDefaults(defaults) {
+    const nextIgnored = defaults?.ignoredUpdateVersion ?? "";
+    const prevIgnored = ignoredVersion;
+    const ignoredChanged = prevIgnored !== undefined && nextIgnored !== prevIgnored;
+    if (nextIgnored !== prevIgnored) {
+      ignoredVersion = nextIgnored;
+      ignoredSeq++;
+    }
+    authoritativePrefsEpoch++;
+    resolvePrefsWaiters(true);
+    if (ignoredChanged) {
+      if (!latestUpdate && lastCheckIgnored && !nextIgnored) lastCheckIgnored = false;
+      syncUpdateUi();
+      if (dialog.open) {
+        if (dialogVersion && dialogVersion === ignoredVersion && prevIgnored !== dialogVersion) {
+          dialog.close();
+        } else {
+          syncIgnoreButton();
+        }
+      }
+    }
+  }
+
+  function formatSelectionSummary(sel) {
+    const parts = [];
+    if (sel?.model) parts.push(sel.model);
+    if (sel?.effort) parts.push(sel.effort);
+    if (sel?.serviceTier) {
+      parts.push(globalThis.codexServiceTier?.label?.(sel.serviceTier) || (sel.serviceTier === "default" ? "标准" : sel.serviceTier));
+    }
+    return parts.join(" · ");
+  }
+
+  function showOrDeferToast(message, duration = 6500, tone = "") {
+    if (!message) return;
+    if (document.hidden) {
+      pendingVisibleToast = { message, duration, tone };
+      return;
+    }
+    toast(message, duration, tone);
+  }
+
+  function flushPendingVisibleToast() {
+    if (!pendingVisibleToast || document.hidden) return;
+    const next = pendingVisibleToast;
+    pendingVisibleToast = null;
+    toast(next.message, next.duration, next.tone);
+  }
+
+  function delayWithAbort(ms, signal) {
+    if (signal?.aborted) return Promise.resolve(false);
+    return new Promise(resolve => {
+      const id = setTimeout(() => {
+        signal?.removeEventListener?.("abort", onAbort);
+        resolve(true);
+      }, ms);
+      function onAbort() {
+        clearTimeout(id);
+        resolve(false);
+      }
+      signal?.addEventListener?.("abort", onAbort, { once: true });
+    });
+  }
+
+  function ensurePendingDraftApplied(grantTicket, hasPendingDraft) {
+    if (draftApplyPromise) return draftApplyPromise;
+    if (!grantTicket || hasPendingDraft !== true || draftApplyAttempted) return null;
+    draftApplyAttempted = true;
+    const parent = scope;
+    const run = (async () => {
+      const ws = await host.getWorkspaceUris(1500);
+      if (scope !== parent || parent.signal.aborted) return;
+      if (!ws?.ok || !Array.isArray(ws.uris) || ws.uris.length === 0) return;
+      const callOnce = () => call("apply_draft", { ticket: grantTicket, workspaceUris: ws.uris }, parent.signal);
+      let res;
+      try {
+        res = await callOnce();
+      } catch (err) {
+        if (scope !== parent || parent.signal.aborted) return;
+        showOrDeferToast(`草稿预选同步失败：${err.message}`, 6500, "error");
+        return;
+      }
+      if (scope !== parent || parent.signal.aborted) return;
+      if (res?.status === "retryable") {
+        const waited = await delayWithAbort(250, parent.signal);
+        if (!waited || scope !== parent || parent.signal.aborted) return;
+        try {
+          res = await callOnce();
+        } catch (err) {
+          if (scope !== parent || parent.signal.aborted) return;
+          showOrDeferToast(`草稿预选同步失败：${err.message}`, 6500, "error");
+          return;
+        }
+        if (scope !== parent || parent.signal.aborted) return;
+      }
+      if (res?.status === "applied") {
+        appliedDraftSelection = res.selection || null;
+      } else if (res?.status === "retryable") {
+        showOrDeferToast("草稿预选暂未同步，请确认当前会话配置。", 6500, "error");
+      } else if (res?.status === "already_bound" && res.message) {
+        showOrDeferToast(res.message, 6500, "");
+      } else if ((res?.status === "rejected" || res?.status === "unknown") && res.message) {
+        showOrDeferToast(res.message, 6500, "error");
+      }
+    })().finally(() => {
+      if (draftApplyPromise === run) draftApplyPromise = null;
+    });
+    draftApplyPromise = run;
+    return run;
+  }
+
   async function refresh() {
     cancelRequest();
-    if (!scope || document.hidden) return;
+    const allowHiddenBootstrap = Boolean(initialConnectPending && !ticket);
+    if (!scope || (document.hidden && !allowHiddenBootstrap)) return;
     const pending = new AbortController();
     request = pending;
     let retryDelay;
@@ -572,16 +690,68 @@ function startPanel(call, openLink, openFile) {
         const grant = await call("connect_panel", connectArgs, pending.signal);
         if (request !== pending) return;
         if (!grant.ticket) {
-          controls.draft();
+          initialConnectPending = false;
+          if (document.hidden) return;
+          wasDraftMode = true;
+          nav.hidden = false;
+          const usageNav = $("usage-nav");
+          if (usageNav) usageNav.hidden = true;
           notice.hidden = true;
-          show("home");
+          if (page === undefined) show("home");
+          const wsSeq = draftWorkspaceSeq;
+          if (!draftWorkspaceResolved) {
+            const ws = await host.getWorkspaceUris(1500);
+            if (request !== pending) return;
+            if (wsSeq === draftWorkspaceSeq) {
+              draftWorkspaceResolved = true;
+              draftWorkspaceUris = ws?.ok && Array.isArray(ws.uris) ? ws.uris : [];
+            }
+          }
+          const currentUris = draftWorkspaceUris;
+          const [settings, draftInfo] = await Promise.all([
+            call("read_settings", {}, pending.signal),
+            call("read_draft", { workspaceUris: currentUris }, pending.signal),
+          ]);
+          if (request !== pending) return;
+          const nowDaemonOnline = Boolean(draftInfo?.daemonOnline);
+          const nextInstanceId = draftInfo?.daemonInstanceId ?? null;
+          if (nextInstanceId && controls.needsOnlineRefresh?.(nextInstanceId)) {
+            controls.loadModels(true, nextInstanceId);
+          } else if (nowDaemonOnline
+            ? !nextInstanceId && (!wasDaemonOnline || controls.needsOnlineRefresh?.())
+            : wasDaemonOnline || controls.needsOfflineRefresh?.()) {
+            controls.loadModels(true, nextInstanceId);
+          }
+          wasDaemonOnline = nowDaemonOnline;
+          controls.draft({
+            defaults: settings && typeof settings === "object" ? settings : {},
+            selection: draftInfo?.selection || {},
+            supported: Boolean(draftInfo?.supported),
+            workspaceUris: currentUris,
+            expiresAt: draftInfo?.expiresAt ?? null,
+          });
+          syncAuthoritativeDefaults(settings);
           return;
         }
         ticket = grant.ticket;
+        if (wasDraftMode) {
+          wasDraftMode = false;
+          wasDaemonOnline = false;
+          const usageNav = $("usage-nav");
+          if (usageNav) usageNav.hidden = false;
+        }
         initialTarget = grant.threadId ?? null;
         if (opening && initialTarget) selectedThreadId = initialTarget;
         passiveReconnect = false;
+        initialConnectPending = false;
+        ensurePendingDraftApplied(grant.ticket, grant.hasPendingDraft);
       }
+      if (draftApplyPromise) {
+        await draftApplyPromise.catch(() => {});
+        if (request !== pending) return;
+      }
+      if (document.hidden) return;
+      flushPendingVisibleToast();
       const wantThread = page === "thread" || (opening && selectedThreadId !== null);
       const readArgs = { ticket, threadId: wantThread ? selectedThreadId : null, etag };
       if (archivedView) readArgs.archived = true;
@@ -609,25 +779,39 @@ function startPanel(call, openLink, openFile) {
         lastNextOffset = state.nextOffset ?? 0;
         notice.hidden = true;
         nav.hidden = false;
+        const usageNav = $("usage-nav");
+        if (usageNav) usageNav.hidden = false;
         bridgeOffline = state.sessionManagement?.bridgeOffline === true;
         controls.update(state.home, state.sessionManagement);
-        const nextIgnored = state.home.defaults?.ignoredUpdateVersion ?? "";
-        const prevIgnored = ignoredVersion;
-        const ignoredChanged = prevIgnored !== undefined && nextIgnored !== prevIgnored;
-        if (nextIgnored !== prevIgnored) {
-          ignoredVersion = nextIgnored;
-          ignoredSeq++;
-        }
-        authoritativePrefsEpoch++;
-        resolvePrefsWaiters(true);
-        if (ignoredChanged) {
-          if (!latestUpdate && lastCheckIgnored && !nextIgnored) lastCheckIgnored = false;
-          syncUpdateUi();
-          if (dialog.open) {
-            if (dialogVersion && dialogVersion === ignoredVersion && prevIgnored !== dialogVersion) {
-              dialog.close();
+        syncAuthoritativeDefaults(state.home.defaults);
+        if (appliedDraftSelection) {
+          const applied = appliedDraftSelection;
+          appliedDraftSelection = null;
+          const boundId = state.home.currentThreadId ?? state.home.current?.threadId ?? null;
+          if (!boundId) {
+            const summary = formatSelectionSummary(applied);
+            toast(summary ? `已应用草稿预选：${summary}` : "已应用草稿预选。", 4000);
+          } else {
+            const tierUtil = globalThis.codexServiceTier;
+            const normTier = raw => {
+              const c = tierUtil?.canonical ? tierUtil.canonical(raw) : (raw || "");
+              return /^(fast|priority)$/i.test(c) ? "fast" : c;
+            };
+            const mismatches = [];
+            if (applied.model && state.home.currentModel && state.home.currentModel !== applied.model) mismatches.push("model");
+            if (applied.effort && state.home.currentEffort && state.home.currentEffort !== applied.effort) mismatches.push("effort");
+            if (applied.serviceTier && Object.hasOwn(state.home, "currentServiceTier") && state.home.currentServiceTier &&
+                normTier(state.home.currentServiceTier) !== normTier(applied.serviceTier)) mismatches.push("serviceTier");
+            const stillPending = Boolean(
+              (applied.model && state.home.selection?.model === applied.model) ||
+              (applied.effort && state.home.selection?.effort === applied.effort) ||
+              (applied.serviceTier && normTier(state.home.selection?.serviceTier) === normTier(applied.serviceTier))
+            );
+            if (mismatches.length > 0 || stillPending) {
+              toast("当前会话已开始执行，草稿预选将在下一轮生效。", 6500);
             } else {
-              syncIgnoreButton();
+              const summary = formatSelectionSummary(applied);
+              toast(summary ? `已应用草稿预选：${summary}` : "已应用草稿预选。", 4000);
             }
           }
         }
@@ -667,10 +851,10 @@ function startPanel(call, openLink, openFile) {
       launchTicket = undefined;
       clear({ preserveToast: true });
       notice.textContent = err.message;
-      // clear() resets `request`, so schedule the single reconnect timer explicitly here
-      timer = setTimeout(refresh, 5000);
+      // clear() resets `request`, so schedule the single reconnect timer explicitly only while visible
+      if (!document.hidden) timer = setTimeout(refresh, 5000);
     } finally {
-      if (request === pending) timer = setTimeout(refresh, retryDelay ?? (ticket ? 1400 : 3000));
+      if (request === pending && !document.hidden) timer = setTimeout(refresh, retryDelay ?? (ticket ? 1400 : 3000));
     }
   }
 
@@ -709,6 +893,15 @@ function startPanel(call, openLink, openFile) {
     selectedThreadId = initialTarget = null;
     etag = lastBinding = undefined;
     wasDaemonOnline = false;
+    initialConnectPending = true;
+    draftApplyAttempted = false;
+    draftApplyPromise = null;
+    appliedDraftSelection = null;
+    pendingVisibleToast = null;
+    draftWorkspaceUris = [];
+    draftWorkspaceResolved = false;
+    draftWorkspaceSeq++;
+    wasDraftMode = false;
     bridgeOffline = false;
     treeQuery = "";
     treeOffset = 0;
@@ -726,6 +919,8 @@ function startPanel(call, openLink, openFile) {
     controls.reset();
     show();
     nav.hidden = true;
+    const usageNav = $("usage-nav");
+    if (usageNav) usageNav.hidden = false;
   }
 
   function reset(nextTicket) {
@@ -779,11 +974,25 @@ function startPanel(call, openLink, openFile) {
     $("usage-status").textContent = "正在读取用量…";
     loadUsage(parent, reqToken);
   };
+  const disposeWorkspaceChange = host.onWorkspaceChange(nextUris => {
+    draftWorkspaceSeq++;
+    if (Array.isArray(nextUris)) {
+      draftWorkspaceUris = nextUris;
+      draftWorkspaceResolved = true;
+    } else {
+      draftWorkspaceResolved = false;
+    }
+    if (!ticket && scope && !document.hidden) refresh();
+  });
   document.addEventListener("visibilitychange", () => {
-    if (!document.hidden && page === "thread") render.refreshLayout?.(true);
+    if (!document.hidden) {
+      flushPendingVisibleToast();
+      if (page === "thread") render.refreshLayout?.(true);
+    }
     return refresh();
   });
   window.addEventListener("pagehide", () => {
+    disposeWorkspaceChange?.();
     cancelRequest();
     clearTimeout(usageTimer);
     scope?.abort();

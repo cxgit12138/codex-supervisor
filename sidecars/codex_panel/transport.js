@@ -6,6 +6,7 @@
     "read_panel",
     "read_usage",
     "read_settings",
+    "read_draft",
     "model_catalog",
     "check_updates",
   ]);
@@ -116,6 +117,36 @@
     return false;
   }
 
-  const panel = startPanel(callPanelTool, openExternalLink, openPanelFile);
+  function getWorkspaceUris(timeoutMs = 1500) {
+    const getter = window.sidecar?.getWorkspaceUris;
+    if (typeof getter !== "function") {
+      return Promise.resolve({ ok: true, uris: [] });
+    }
+    let timeoutId;
+    return Promise.race([
+      Promise.resolve()
+        .then(() => getter.call(window.sidecar))
+        .then(uris => ({ ok: true, uris: Array.isArray(uris) ? uris : [] }))
+        .catch(() => ({ ok: false, uris: [] })),
+      new Promise(resolve => {
+        timeoutId = setTimeout(() => resolve({ ok: false, timedOut: true, uris: [] }), timeoutMs);
+      }),
+    ]).finally(() => clearTimeout(timeoutId));
+  }
+
+  function onWorkspaceChange(listener) {
+    const sub = window.sidecar?.onWorkspaceChange;
+    if (typeof sub !== "function" || typeof listener !== "function") return () => {};
+    try {
+      const dispose = sub.call(window.sidecar, listener);
+      if (typeof dispose === "function") return dispose;
+      if (typeof dispose?.dispose === "function") return () => dispose.dispose();
+      return () => {};
+    } catch {
+      return () => {};
+    }
+  }
+
+  const panel = startPanel(callPanelTool, openExternalLink, openPanelFile, { getWorkspaceUris, onWorkspaceChange });
   panel.reset();
 })();

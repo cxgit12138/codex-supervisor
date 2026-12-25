@@ -1615,11 +1615,12 @@ test("compact two-row header states, modal isolation, and prototype-safe sandbox
   assert.equal(panel.get("panel").dataset.page, "");
   assert.equal(panel.get("panel-nav").hidden, true);
   assert.equal(panel.get("back").hidden, true);
-  // Draft state (!grant.ticket) switches to home without revealing nav
+  // Draft state (!grant.ticket) switches to home, reveals nav with prefs only (usage hidden)
   resolveConnect({ ticket: null });
   await new Promise(setImmediate);
   assert.equal(panel.get("panel").dataset.page, "home");
-  assert.equal(panel.get("panel-nav").hidden, true);
+  assert.equal(panel.get("panel-nav").hidden, false);
+  assert.equal(panel.get("usage-nav").hidden, true);
   assert.equal(panel.get("back").hidden, true);
 });
 

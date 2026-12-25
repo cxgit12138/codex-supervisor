@@ -2,6 +2,19 @@
 
 All notable changes to **Codex Supervisor** are documented in this file.
 
+## [1.5.3] - 2026-12-25
+
+- **Native Antigravity Titlebar Shortcut Button (`show_in_toolbar: true`, [#9](https://github.com/cxgit12138/codex-supervisor/issues/9))**:
+  - Enabled Antigravity's native `show_in_toolbar: true` declaration on the `AUX_PANE` view in `sidecars/codex_panel/sidecar.json`—providing a built-in conversation titlebar toggle icon with active-state highlighting, tooltip, and 4-state panel open/switch/collapse behavior across both regular and draft conversations, with zero CDP injection or host DOM patching.
+  - Refined `assets/logo.svg` stroke contrast and inner bubble/symbol proportions for crisp legibility at 16–18px toolbar icon sizes across both light and dark themes.
+- **Draft-Conversation Model/Effort/Speed Pre-Selection & Global Defaults Access ([#10](https://github.com/cxgit12138/codex-supervisor/issues/10))**:
+  - **Global Defaults Available in Draft Mode**: Opened the Sidecar **Settings** view (`#prefs-nav`) in new draft conversations (while keeping conversation-scoped **Usage** hidden until started), enabling reading and saving global default model, reasoning effort, speed tier, `openDesktop`, and update checks/ignores without forcing Bridge startup. Added Bearer-authenticated `POST /global/models` and `POST /global/settings` endpoints (advertised via `/health` `capabilities.globalPreferences: true`) with safe legacy-Bridge fallback (`409` on writes instead of bypassing live validation; cached read without poisoning `onlineRetryAt`).
+  - **Workspace-Scoped Draft Pre-Selection with Automatic First-Turn Apply**: Added `lib/draft-selection.mjs` and Sidecar `read_draft` / `save_draft` / `apply_draft` endpoints so users can pre-select model, reasoning effort, and speed tier in a draft conversation (staged in Sidecar memory per canonicalized workspace with a 5-minute TTL, revision conflict retry, and fail-closed handling for workspace-less drafts).
+  - **Five-Gate Fail-Closed Auto-Sync**: When the first message starts a new conversation (including when the side pane is collapsed on the Codex Supervisor tab), the panel automatically applies the staged draft selection before the first Codex dispatch after verifying: (1) matching non-expired workspace bucket, (2) loopback-only `ConversationService/GetConversation` proof that the conversation is a freshly created root thread (non-subagent, non-fork, `createTime >= updatedAt - 250ms` within 60s; never mutating existing conversations), (3) clean target state (unbound, no prior `bindings_v2` / legacy binding history, and no existing `session-settings` file, checked under `withSessionLock` offline and double-checked online), (4) atomic `pending -> claiming -> consumed / release` state machine (expired claims are deleted fail-closed rather than rolled back), and (5) transparent toast feedback (deferred until visible when collapsed) if a turn raced ahead or a selection became invalid.
+- **Upgrade Notes**:
+  - After upgrading, disable and re-enable `codex-supervisor` in Antigravity's **Plugins Manager** (or restart Antigravity) so the host reloads `sidecar.json` (activating the native titlebar shortcut on Antigravity v2.43.1+) and restarts the Sidecar backend.
+  - Finish active tasks and restart the local Bridge daemon (`codex-ctl.mjs stop`) if you want draft-mode global default writes while Bridge is already online (`capabilities.globalPreferences: true`). On Windows, exit Antigravity (or disable the plugin) before running `agy plugin install` or extracting a release ZIP.
+
 ## [1.5.2] - 2026-12-05
 
 - **Session Management (Archive / Unarchive / Rename) with Bidirectional Codex Sync**:
