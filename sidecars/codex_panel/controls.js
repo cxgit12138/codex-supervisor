@@ -498,24 +498,118 @@ function renderUsage(data) {
     card.append(title, value, cache);
     return card;
   }));
+
+  const heatmap = $("heatmap");
+  heatmap._usageCleanup?.();
+  heatmap._usageCleanup = null;
+  const monthsEl = $("heatmap-months");
+  const detailEl = $("day-detail");
   const days = document.createDocumentFragment();
   const peak = Math.max(1, ...Object.values(data.days).map(day => day.totalTokens));
   const date = new Date(data.start + "T12:00:00");
-  for (let i = 0; i < (date.getDay() + 6) % 7; i++) days.append(document.createElement("span"));
+  const startMonth = date.getMonth() + 1;
+  const lead = (date.getDay() + 6) % 7;
+  const totalCols = Math.ceil((lead + 365) / 7);
+  for (let i = 0; i < lead; i++) days.append(document.createElement("span"));
+
+  const monthMarks = [];
+  const cellDetails = new Map();
+  let selectedCell = null;
+  let selectedDetail = "";
+  let lastCell = null;
+  let lastDetail = "";
+
+  const selectCell = (cell, detail) => {
+    if (selectedCell && selectedCell !== cell) {
+      selectedCell.classList?.remove?.("is-selected");
+      selectedCell.setAttribute?.("aria-pressed", "false");
+    }
+    selectedCell = cell;
+    selectedDetail = detail;
+    if (cell) {
+      cell.classList?.add?.("is-selected");
+      cell.setAttribute?.("aria-pressed", "true");
+    }
+    detailEl.textContent = detail;
+  };
+
   for (let i = 0; i < 365; i++, date.setDate(date.getDate() + 1)) {
+    const col = Math.floor((lead + i) / 7);
+    if (date.getDate() === 1) {
+      monthMarks.push({ col, label: (date.getMonth() + 1) + "月" });
+    }
     const key = [date.getFullYear(), String(date.getMonth() + 1).padStart(2, "0"), String(date.getDate()).padStart(2, "0")].join("-");
     const day = data.days[key];
     const cell = document.createElement("button");
     cell.type = "button";
+    cell.dataset.date = key;
     cell.dataset.level = day?.totalTokens ? Math.min(4, Math.ceil(4 * Math.sqrt(day.totalTokens / peak))) : 0;
     const detail = key + (day ? " · 共 " + millions(day.totalTokens) + " · 输入 " + millions(day.inputTokens) +
       " · 缓存读取 " + (day.cacheSamples ? millions(day.cachedInputTokens) : "—") + " · 输出 " + millions(day.outputTokens) +
       " · 推理 " + (day.reasoningSamples ? millions(day.reasoningOutputTokens) : "—") : " · 无用量记录");
     cell.title = detail;
     cell.setAttribute("aria-label", detail);
-    for (const event of ["mouseenter", "focus", "click"]) cell.addEventListener(event, () => { $("day-detail").textContent = detail; });
+    cell.setAttribute("aria-pressed", "false");
+    cellDetails.set(cell, detail);
+    cell.addEventListener("mouseenter", () => { detailEl.textContent = detail; });
+    cell.addEventListener("focus", () => { detailEl.textContent = detail; });
+    cell.addEventListener("click", () => { selectCell(cell, detail); });
     days.append(cell);
+    lastCell = cell;
+    lastDetail = detail;
+    if (key === data.today) {
+      selectedCell = cell;
+      selectedDetail = detail;
+    }
   }
-  $("heatmap").replaceChildren(days);
-  $("day-detail").textContent = "";
+
+  heatmap.replaceChildren(days);
+  const onMouseLeave = () => {
+    const focused = document.activeElement;
+    detailEl.textContent = (focused && cellDetails.has(focused)) ? cellDetails.get(focused) : selectedDetail;
+  };
+  const onFocusOut = event => {
+    if (!heatmap.contains?.(event?.relatedTarget)) detailEl.textContent = selectedDetail;
+  };
+  heatmap.addEventListener?.("mouseleave", onMouseLeave);
+  heatmap.addEventListener?.("focusout", onFocusOut);
+
+  if (monthsEl) {
+    if (!monthMarks.length || monthMarks[0].col >= 3) {
+      monthMarks.unshift({ col: 0, label: startMonth + "月" });
+    }
+    const monthsFrag = document.createDocumentFragment();
+    if (monthsEl.style) monthsEl.style.gridTemplateColumns = `repeat(${totalCols}, var(--hm-cell))`;
+    let prevCol = -Infinity;
+    for (const mark of monthMarks) {
+      if (mark.col - prevCol < 3) continue;
+      prevCol = mark.col;
+      const span = document.createElement("span");
+      span.textContent = mark.label;
+      if (span.style) span.style.gridColumn = String(mark.col + 1);
+      if (mark.col >= totalCols - 1) span.className = "is-end";
+      monthsFrag.append(span);
+    }
+    monthsEl.replaceChildren(monthsFrag);
+  }
+
+  selectCell(selectedCell || lastCell, selectedCell ? selectedDetail : lastDetail);
+
+  let rafId = null;
+  const scrollLatest = () => {
+    rafId = null;
+    if ($("usage-data")?.hidden) return;
+    const scroller = $("heatmap-scroll");
+    if (scroller && typeof scroller.scrollWidth === "number") {
+      scroller.scrollLeft = scroller.scrollWidth;
+    }
+  };
+  scrollLatest();
+  if (typeof requestAnimationFrame === "function") rafId = requestAnimationFrame(scrollLatest);
+  heatmap._usageCleanup = () => {
+    heatmap.removeEventListener?.("mouseleave", onMouseLeave);
+    heatmap.removeEventListener?.("focusout", onFocusOut);
+    if (rafId !== null && typeof cancelAnimationFrame === "function") cancelAnimationFrame(rafId);
+    rafId = null;
+  };
 }

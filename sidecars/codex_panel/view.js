@@ -909,7 +909,13 @@ function startPanel(call, openLink, openFile, hostBridge) {
     clearTimeout(usageTimer);
     resetUsageActions();
     $("usage-data").hidden = true;
-    for (const id of ["usage-status", "usage-periods", "usage-coverage", "heatmap", "day-detail"]) $(id).textContent = "";
+    const heatmapEl = $("heatmap");
+    heatmapEl?._usageCleanup?.();
+    if (heatmapEl) heatmapEl._usageCleanup = null;
+    for (const id of ["usage-status", "usage-periods", "usage-coverage", "heatmap-months", "heatmap", "day-detail"]) {
+      const el = $(id);
+      if (el) el.textContent = "";
+    }
     latestUpdate = null;
     lastCheckIgnored = false;
     hasCheckedUpdates = false;
@@ -1000,6 +1006,8 @@ function startPanel(call, openLink, openFile, hostBridge) {
       if (scope !== parent || parent.signal.aborted || page !== "usage" || usageRequest !== reqToken) return;
       renderUsage(data);
       $("usage-data").hidden = false;
+      const scroller = $("heatmap-scroll");
+      if (scroller && typeof scroller.scrollWidth === "number") scroller.scrollLeft = scroller.scrollWidth;
       status.textContent = "";
       resetUsageActions();
     } catch (err) {
@@ -1045,6 +1053,8 @@ function startPanel(call, openLink, openFile, hostBridge) {
       if (scope !== parent || parent.signal.aborted || page !== "usage" || usageRequest !== reqToken) return;
       renderUsage(data);
       $("usage-data").hidden = false;
+      const scroller = $("heatmap-scroll");
+      if (scroller && typeof scroller.scrollWidth === "number") scroller.scrollLeft = scroller.scrollWidth;
       status.textContent = "";
       resetUsageActions();
     } catch (err) {

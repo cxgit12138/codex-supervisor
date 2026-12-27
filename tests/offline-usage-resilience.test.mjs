@@ -777,3 +777,167 @@ test("readPersistedCatalog classifies backfill_incomplete, reconcile_required, s
     fs.rmSync(sb.dir, { recursive: true, force: true });
   }
 });
+
+test("renderUsage renders month labels, defaults selection to today, supports hover/focusout/click pinning, and cleans up listeners", () => {
+  const makeNode = (tag) => {
+    const attrs = new Map();
+    const classes = new Set();
+    const listeners = new Map();
+    const children = [];
+    const node = {
+      tagName: tag.toUpperCase(),
+      dataset: {},
+      style: {},
+      textContent: "",
+      title: "",
+      className: "",
+      hidden: false,
+      children,
+      scrollLeft: 0,
+      scrollWidth: 792,
+      classList: {
+        add(c) { classes.add(c); },
+        remove(c) { classes.delete(c); },
+        contains(c) { return classes.has(c); },
+      },
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.get(k); },
+      addEventListener(type, fn) {
+        const list = listeners.get(type) || [];
+        list.push(fn);
+        listeners.set(type, list);
+      },
+      removeEventListener(type, fn) {
+        const list = listeners.get(type);
+        if (!list) return;
+        listeners.set(type, list.filter(item => item !== fn));
+      },
+      listenerCount(type) { return (listeners.get(type) || []).length; },
+      dispatch(type, evt = {}) {
+        for (const fn of [...(listeners.get(type) || [])]) fn(evt);
+      },
+      append(...items) {
+        for (const item of items) {
+          if (item?.tagName === "#FRAGMENT") children.push(...item.children);
+          else children.push(item);
+        }
+      },
+      replaceChildren(...items) {
+        children.length = 0;
+        node.append(...items);
+      },
+      contains(other) { return children.includes(other); },
+    };
+    return node;
+  };
+
+  const els = new Map();
+  for (const id of ["usage-data", "usage-coverage", "usage-periods", "heatmap", "heatmap-months", "heatmap-scroll", "day-detail"]) {
+    els.set(id, makeNode("div"));
+  }
+  const rafMap = new Map();
+  let nextRafId = 1;
+  const doc = {
+    activeElement: null,
+    getElementById(id) { return els.get(id) || null; },
+    createElement(tag) { return makeNode(tag); },
+    createDocumentFragment() { return makeNode("#fragment"); },
+  };
+  const ctx = vm.createContext({
+    document: doc,
+    requestAnimationFrame(fn) {
+      const id = nextRafId++;
+      rafMap.set(id, fn);
+      return id;
+    },
+    cancelAnimationFrame(id) { rafMap.delete(id); },
+  });
+  vm.runInContext(fs.readFileSync(path.join(root, "sidecars/codex_panel/controls.js"), "utf8"), ctx);
+
+  const payload = {
+    today: "2026-12-27",
+    start: "2025-12-28",
+    periods: [
+      { totalTokens: 13800000, hitRate: 0.684, partial: 0 },
+      { totalTokens: 53900000, hitRate: 0.712, partial: 0 },
+      { totalTokens: 218000000, hitRate: 0.695, partial: 0 },
+      { totalTokens: 245000000, hitRate: 0.691, partial: 0 },
+    ],
+    days: {
+      "2026-12-27": { inputTokens: 9940000, cachedInputTokens: 6760000, outputTokens: 3860000, reasoningOutputTokens: 1740000, totalTokens: 13800000, cacheSamples: 1, reasoningSamples: 1 },
+      "2026-12-20": { inputTokens: 3000000, cachedInputTokens: 1500000, outputTokens: 1000000, reasoningOutputTokens: 400000, totalTokens: 4000000, cacheSamples: 1, reasoningSamples: 1 },
+      "2026-12-19": { inputTokens: 1500000, cachedInputTokens: 700000, outputTokens: 500000, reasoningOutputTokens: 200000, totalTokens: 2000000, cacheSamples: 1, reasoningSamples: 1 },
+    },
+  };
+  ctx.renderUsage(payload);
+
+  const heatmap = els.get("heatmap");
+  const months = els.get("heatmap-months");
+  const scroller = els.get("heatmap-scroll");
+  const detail = els.get("day-detail");
+  const buttons = heatmap.children.filter(c => c.tagName === "BUTTON");
+  assert.equal(buttons.length, 365);
+
+  // Scrolled to latest right away and in rAF (when usage-data is visible)
+  assert.equal(scroller.scrollLeft, 792);
+  scroller.scrollLeft = 0;
+  for (const fn of [...rafMap.values()]) fn();
+  rafMap.clear();
+  assert.equal(scroller.scrollLeft, 792);
+
+  // Month labels cover 1月..12月 without colliding with col 0 (since Jan 1 is col 1 < 3)
+  assert.equal(months.children.length, 12);
+  assert.equal(months.children[0].textContent, "1月");
+  assert.equal(months.children.at(-1).textContent, "12月");
+
+  // Default selection is today (2026-12-27)
+  const todayBtn = buttons.find(b => b.dataset.date === "2026-12-27");
+  const dec20Btn = buttons.find(b => b.dataset.date === "2026-12-20");
+  const dec19Btn = buttons.find(b => b.dataset.date === "2026-12-19");
+  assert.equal(todayBtn.classList.contains("is-selected"), true);
+  assert.equal(todayBtn.getAttribute("aria-pressed"), "true");
+  assert.match(detail.textContent, /^2026-12-27 · 共 13\.80M/);
+
+  // Hover previews another day; mouseleave reverts to pinned selection when focus is outside
+  dec20Btn.dispatch("mouseenter");
+  assert.match(detail.textContent, /^2026-12-20 · 共 4\.00M/);
+  heatmap.dispatch("mouseleave");
+  assert.match(detail.textContent, /^2026-12-27 · 共 13\.80M/);
+
+  // Keyboard focus inside heatmap stays visible across mouseleave and internal focusout
+  doc.activeElement = dec19Btn;
+  dec19Btn.dispatch("focus");
+  assert.match(detail.textContent, /^2026-12-19 · 共 2\.00M/);
+  dec20Btn.dispatch("mouseenter");
+  assert.match(detail.textContent, /^2026-12-20 · 共 4\.00M/);
+  heatmap.dispatch("mouseleave");
+  assert.match(detail.textContent, /^2026-12-19 · 共 2\.00M/);
+  heatmap.dispatch("focusout", { relatedTarget: dec20Btn });
+  assert.match(detail.textContent, /^2026-12-19 · 共 2\.00M/);
+
+  // Tabbing outside heatmap reverts to pinned selection
+  doc.activeElement = null;
+  heatmap.dispatch("focusout", { relatedTarget: null });
+  assert.match(detail.textContent, /^2026-12-27 · 共 13\.80M/);
+
+  // Click pins dec20 and updates aria-pressed + is-selected
+  dec20Btn.dispatch("click");
+  assert.equal(dec20Btn.classList.contains("is-selected"), true);
+  assert.equal(dec20Btn.getAttribute("aria-pressed"), "true");
+  assert.equal(todayBtn.classList.contains("is-selected"), false);
+  assert.equal(todayBtn.getAttribute("aria-pressed"), "false");
+  heatmap.dispatch("mouseleave");
+  assert.match(detail.textContent, /^2026-12-20 · 共 4\.00M/);
+
+  // Repeated renderUsage cleans up prior listeners & pending rAF without leaking
+  assert.equal(heatmap.listenerCount("mouseleave"), 1);
+  assert.equal(heatmap.listenerCount("focusout"), 1);
+  ctx.renderUsage(payload);
+  assert.equal(heatmap.listenerCount("mouseleave"), 1);
+  assert.equal(heatmap.listenerCount("focusout"), 1);
+  assert.equal(rafMap.size, 1);
+  heatmap._usageCleanup();
+  assert.equal(heatmap.listenerCount("mouseleave"), 0);
+  assert.equal(heatmap.listenerCount("focusout"), 0);
+  assert.equal(rafMap.size, 0);
+});

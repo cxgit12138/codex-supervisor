@@ -112,9 +112,26 @@
     <div id="usage-data" hidden>
       <div id="usage-periods"></div>
       <p id="usage-coverage"></p>
-      <h2>近一年每日 Token</h2>
-      <div id="heatmap"></div>
-      <p id="day-detail" role="status"></p>
+      <div class="heatmap-head">
+        <h2>近一年每日 Token</h2>
+        <div class="heatmap-legend" aria-hidden="true">
+          <span>少</span><i data-level="0"></i><i data-level="1"></i><i data-level="2"></i><i data-level="3"></i><i data-level="4"></i><span>多</span>
+        </div>
+      </div>
+      <div class="heatmap-card">
+        <div class="heatmap-frame">
+          <div class="heatmap-weekdays" aria-hidden="true">
+            <span>一</span><span></span><span>三</span><span></span><span>五</span><span></span><span></span>
+          </div>
+          <div id="heatmap-scroll" class="heatmap-scroll">
+            <div class="heatmap-track">
+              <div id="heatmap-months" class="heatmap-months" aria-hidden="true"></div>
+              <div id="heatmap" role="group" aria-label="近一年每日 Token 热力图"></div>
+            </div>
+          </div>
+        </div>
+        <p id="day-detail" role="status"></p>
+      </div>
     </div>
   </section>
       <div id="thread" hidden>
