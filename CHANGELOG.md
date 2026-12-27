@@ -2,17 +2,22 @@
 
 All notable changes to **Codex Supervisor** are documented in this file.
 
-## [1.5.4] - Unreleased
+## [1.5.4] - 2026-12-27
 
 - **Offline Usage Page Resilience & Semantic Store Proof (`lib/toml.mjs`, `lib/codex-store.mjs`, `lib/session-management.mjs`, `sidecars/codex_panel/*`)**:
   - Added a zero-dependency strict RFC 1.0 (+ TOML 1.1) TOML parser (`lib/toml.mjs`) and upgraded `store_startup_proofs.fingerprint` to `v2:` store-routing semantic proofs across user, system, `requirements.toml`, and ancestor `.codex/config.toml` layers (falling back safely to legacy `v1` byte-stamp hashes when needed, while keeping online `sameStartupConfig` TOCTOU checks unchanged). Benign `config.toml` edits (e.g. changing default model or trusting new projects while Bridge is offline) no longer break offline Usage, Home/History snapshots, or `apply_draft`.
   - Classified offline catalog proof failures into transient (`409 PANEL_RETRYABLE`, e.g. `sqlite_busy`, `pending_lineage`, mid-save config capture) vs. persistent (`409 USAGE_REVERIFY_REQUIRED` with `reason` and `canAutoStartBridge`), added `readPersistedStartupCwd` for `startManagementBridge()`, and blocked online `read_usage` from falling through on `!backfillComplete`.
   - Eliminated the infinite `正在读取用量…` silent retry hang in Sidecar **Usage**: capped `PANEL_RETRYABLE` auto-retries to 5 backed-off attempts (preserving remaining budget across `visibilitychange`), stopped immediately on `USAGE_REVERIFY_REQUIRED` with actionable status text, and added an `X-Sidecar-Token`-gated `verify_usage` action (**启动 Bridge 并核实用量**) + **重试** button with per-request abort cancellation and focus accessibility.
+- **Usage Heatmap Narrow-Pane Layout Polish (`sidecars/codex_panel/*`)**:
+  - Upgraded the 365-day Token Usage heatmap from squeezed fluid columns to fixed `12×12px` squares (`3px` gap) inside a horizontally scrollable track that auto-scrolls to the latest dates on load, with a pinned weekday axis (`一/三/五`), aligned month labels, a compact color-scale legend (`少 … 多`), default selection on today, and hover-preview / click-to-pin day details.
 - **Redesigned Plugin Icon & Sidecar Mascot Artwork**:
   - Replaced `assets/logo.svg` with a high-contrast `256x256` anti-aliased transparent squircle PNG (`assets/logo.png`) combining the OpenAI/Codex 6-loop knot and Antigravity rainbow arch for instant legibility from 16–20px toolbar buttons up to plugin manager detail cards; updated `plugin.json`, `README.md`, and `.github/workflows/release-package.yml`.
   - Added a frameless transparent chibi supervisor sticker (`assets/mascot.png`, `368x304`, with adaptive dark-theme CSS outline lighting) integrated into the Sidecar **Home** unbound placeholder (`#unbound::before`, preserving dynamic `controls.js` text/visibility updates) and the **Settings** About card (`.about-card`, displaying the synced plugin version alongside update controls).
   - Removed the redundant in-panel top-bar brand icon in `sidecars/codex_panel/index.html` (leaving clean text-only `Codex Supervisor` so it no longer repeats the adjacent host toolbar and Aux Pane tab logos).
   - Hardened Sidecar static asset serving in `sidecars/codex_panel/main.mjs` to stream raw binary `Buffer` responses with `404` on `ENOENT` and logged `500` on unexpected read errors, updated `renderSidecarHtml` to substitute all `<!-- VERSION -->` placeholders via `replaceAll`, and added live HTTP binary-asset regression tests in `tests/sidecar.test.mjs`.
+- **Upgrade Notes**:
+  - After upgrading, disable and re-enable `codex-supervisor` in Antigravity's **Plugins Manager** (or restart Antigravity) to reload the Sidecar backend, updated icon (`assets/logo.png`), and mascot artwork (`assets/mascot.png`).
+  - If the Usage page reports a config change while Bridge is offline on first open after upgrading from `v1.5.3` or earlier, click **启动 Bridge 并核实用量** once to migrate your local store proof to `v2:` semantic fingerprints; subsequent benign `config.toml` edits will stay readable offline. On Windows, exit Antigravity (or disable the plugin) before running `agy plugin install` or extracting `codex-supervisor.zip`.
 
 ## [1.5.3] - 2026-12-25
 
