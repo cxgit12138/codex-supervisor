@@ -1706,7 +1706,7 @@ test("real Chromium DOM & computed styles for 2-row header, drawer isolation, an
   `;
   const testHtml = rawHtml
     .replace("<style><!-- STYLES --></style>", '<link rel="stylesheet" href="/styles.css">')
-    .replace("<!-- VERSION -->", "v1.5.1")
+    .replaceAll("<!-- VERSION -->", "v1.5.1")
     .replace("<!-- REPOSITORY -->", "https://example.invalid")
     .replace("<script><!-- SCRIPTS --></script>", [
       '<script src="/vendor/markdown-it.js"></script>',
@@ -1728,6 +1728,11 @@ test("real Chromium DOM & computed styles for 2-row header, drawer isolation, an
     if (pathname === "/vendor/markdown-it.js") {
       res.writeHead(200, { "Content-Type": "application/javascript; charset=utf-8" });
       res.end(gunzipSync(fs.readFileSync(path.join(panelDir, "vendor/markdown-it-15.0.3.js.gz"))));
+      return;
+    }
+    if (pathname === "/mascot.png") {
+      res.writeHead(200, { "Content-Type": "image/png" });
+      res.end(fs.readFileSync(path.join(root, "assets/mascot.png")));
       return;
     }
     const rel = pathname.replace(/^\/+/, "");
@@ -2479,4 +2484,80 @@ test("manual update check races, visit tokens, cross-conversation sync, and save
   assert.equal(get("ignore-update").disabled, true);
   assert.equal(get("ignore-update").textContent, "已忽略本版本");
   get("update-dialog").close();
+});
+
+test("plugin logo asset is valid PNG and mascot binary asset is served cleanly by real sidecar server", async () => {
+  const manifest = JSON.parse(fs.readFileSync(path.join(root, "plugin.json"), "utf8"));
+  assert.equal(manifest.logo, "assets/logo.png");
+  const expectedLogo = fs.readFileSync(path.join(root, manifest.logo));
+  assert.deepEqual([...expectedLogo.subarray(0, 4)], [0x89, 0x50, 0x4e, 0x47], "assets/logo.png must have valid PNG header");
+  const expectedMascot = fs.readFileSync(path.join(root, "assets/mascot.png"));
+  const expectedVer = "v" + manifest.version;
+
+  const rendered = renderSidecarHtml();
+  assert.ok(!rendered.includes("<!-- VERSION -->"), "all <!-- VERSION --> placeholders must be substituted");
+  assert.match(rendered, new RegExp(`class="about-version">${expectedVer.replace(/\./g, "\\.")}<\\/span>`));
+  assert.match(rendered, new RegExp(`id="version">${expectedVer.replace(/\./g, "\\.")}<\\/span>`));
+  assert.match(rendered, /<b class="panel-brand">Codex Supervisor<\/b>/);
+  assert.match(rendered, /class="about-mascot"[^>]*src="\/mascot\.png"/);
+
+  // Boot real sidecar HTTP server on an ephemeral port in an isolated temp state dir
+  const probe = http.createServer();
+  probe.listen(0, "127.0.0.1");
+  await once(probe, "listening");
+  const port = probe.address().port;
+  await new Promise(r => probe.close(r));
+
+  const isolatedState = fs.mkdtempSync(path.join(os.tmpdir(), "cs-asset-test-"));
+  const env = {
+    ...process.env,
+    ANTIGRAVITY_SIDECAR_WEB_PORT: String(port),
+    ANTIGRAVITY_SIDECAR_UI_TOKEN: "test-ui-token",
+    CODEX_BRIDGE_STATE_DIR: isolatedState,
+    CODEX_SUPERVISOR_STATE_DIR: isolatedState,
+  };
+  delete env.ANTIGRAVITY_CONVERSATION_ID;
+
+  const child = spawn(process.execPath, [path.join(root, "sidecars/codex_panel/main.mjs")], {
+    env,
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  let stderr = "";
+  child.stdout.on("data", () => {});
+  child.stderr.on("data", chunk => { stderr += chunk.toString("utf8"); });
+
+  try {
+    let ready = false;
+    for (let i = 0; i < 60; i++) {
+      if (child.exitCode !== null || child.signalCode !== null) {
+        throw new Error(`sidecar exited early (code=${child.exitCode}, signal=${child.signalCode}): ${stderr}`);
+      }
+      try {
+        const res = await fetch(`http://127.0.0.1:${port}/`);
+        if (res.status === 200) { ready = true; break; }
+      } catch {}
+      await new Promise(r => setTimeout(r, 100));
+    }
+    assert.ok(ready, `sidecar server did not start in time: ${stderr}`);
+
+    const htmlRes = await fetch(`http://127.0.0.1:${port}/`);
+    assert.equal(htmlRes.status, 200);
+    const htmlText = await htmlRes.text();
+    assert.ok(!htmlText.includes("<!-- VERSION -->"), "served HTML must substitute every VERSION placeholder");
+    assert.match(htmlText, new RegExp(`class="about-version">${expectedVer.replace(/\./g, "\\.")}<\\/span>`));
+    assert.match(htmlText, new RegExp(`id="version">${expectedVer.replace(/\./g, "\\.")}<\\/span>`));
+
+    const mascotRes = await fetch(`http://127.0.0.1:${port}/mascot.png`);
+    assert.equal(mascotRes.status, 200);
+    assert.equal(mascotRes.headers.get("content-type"), "image/png");
+    const mascotBuf = Buffer.from(await mascotRes.arrayBuffer());
+    assert.deepEqual([...mascotBuf.subarray(0, 4)], [0x89, 0x50, 0x4e, 0x47], "/mascot.png must preserve valid PNG binary header");
+    assert.ok(mascotBuf.equals(expectedMascot), "/mascot.png response must match assets/mascot.png byte-for-byte");
+  } finally {
+    if (child.exitCode === null && child.signalCode === null) {
+      child.kill();
+      await once(child, "exit").catch(() => {});
+    }
+    fs.rmSync(isolatedState, { recursive: true, force: true });
+  }
 });

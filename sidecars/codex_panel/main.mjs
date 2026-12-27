@@ -1557,7 +1557,7 @@ export function renderSidecarHtml({ convToken = "" } = {}) {
   ].join("\n  ");
   return rawHtml
     .replace("<style><!-- STYLES --></style>", `${metaTag}<link rel="stylesheet" href="/styles.css">`)
-    .replace("<!-- VERSION -->", () => "v" + pluginVersion)
+    .replaceAll("<!-- VERSION -->", () => "v" + pluginVersion)
     .replace("<!-- REPOSITORY -->", () => repositoryUrl)
     .replace("<script><!-- SCRIPTS --></script>", () => scriptTags);
 }
@@ -1590,6 +1590,7 @@ async function startServer() {
 
   const staticRoutes = new Map([
     ["/styles.css", [path.join(__dirname, "styles.css"), "text/css; charset=utf-8"]],
+    ["/mascot.png", [path.resolve(__dirname, "../../assets/mascot.png"), "image/png"]],
     ["/reply.js", [path.join(__dirname, "reply.js"), "application/javascript; charset=utf-8"]],
     ["/service-tier-ui.js", [path.join(__dirname, "service-tier-ui.js"), "application/javascript; charset=utf-8"]],
     ["/session-name.mjs", [path.resolve(__dirname, "../../lib/session-name.mjs"), "application/javascript; charset=utf-8"]],
@@ -1647,8 +1648,20 @@ async function startServer() {
 
     if (req.method === "GET" && staticRoutes.has(url.pathname)) {
       const [filePath, contentType] = staticRoutes.get(url.pathname);
-      res.writeHead(200, { "Content-Type": contentType, ...NO_STORE });
-      res.end(fs.readFileSync(filePath, "utf8"));
+      try {
+        const body = fs.readFileSync(filePath);
+        res.writeHead(200, { "Content-Type": contentType, ...NO_STORE });
+        res.end(body);
+      } catch (err) {
+        if (err && err.code === "ENOENT") {
+          res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8", ...NO_STORE });
+          res.end("Not Found");
+        } else {
+          console.error(`[codex-panel] failed to read static asset ${url.pathname}:`, err?.message || err);
+          res.writeHead(500, { "Content-Type": "text/plain; charset=utf-8", ...NO_STORE });
+          res.end("Internal Server Error");
+        }
+      }
       return;
     }
 

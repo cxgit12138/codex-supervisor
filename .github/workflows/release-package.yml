@@ -30,7 +30,7 @@ jobs:
           }
           NODE
           git archive --format=zip --output=codex-supervisor.zip HEAD \
-            plugin.json hooks.json assets/logo.svg LICENSE hooks lib sidecars skills
+            plugin.json hooks.json assets/logo.png assets/mascot.png LICENSE hooks lib sidecars skills
           sha256sum codex-supervisor.zip > codex-supervisor.zip.sha256
 
       - name: Attach package to release

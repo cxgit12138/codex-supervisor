@@ -8,7 +8,7 @@
 </head>
 <body><div class="shell" id="panel">
   <header id="panel-header" class="panel-header">
-    <b class="panel-brand"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="m12 3 8 4.5v9L12 21l-8-4.5v-9zM4 7.5l8 4.5 8-4.5M12 12v9"/></svg>Codex Supervisor</b>
+    <b class="panel-brand">Codex Supervisor</b>
     <div class="session-row">
       <span id="status-dot" class="dot dot-idle" title="会话状态"></span>
       <button
@@ -94,8 +94,16 @@
       <label class="desktop-toggle"><input type="checkbox" id="open-desktop" disabled> 派单后打开 Codex 桌面会话</label>
     </div>
     <small id="settings-feedback" role="status"></small>
-    <p class="update-actions"><button id="check-update" type="button">检查更新</button><button id="open-update" type="button" hidden>查看更新</button></p>
-    <small id="update-status" role="status"></small>
+    <h2 class="prefs-about-heading">关于插件</h2>
+    <div class="about-card">
+      <img class="about-mascot" src="/mascot.png" width="98" height="80" alt="Codex Supervisor 监工插画">
+      <div class="about-meta">
+        <div class="about-title"><strong>Codex Supervisor</strong><span class="about-version"><!-- VERSION --></span></div>
+        <p class="about-desc">Antigravity 实时派单、插队纠偏与监工面板</p>
+        <p class="update-actions"><button id="check-update" type="button">检查更新</button><button id="open-update" type="button" hidden>查看更新</button></p>
+        <small id="update-status" role="status"></small>
+      </div>
+    </div>
   </section>
   <section id="usage" hidden>
     <h2>监管会话用量</h2>

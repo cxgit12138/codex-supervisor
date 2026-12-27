@@ -17,7 +17,7 @@
     "app-server",
     "steering"
   ],
-  "logo": "assets/logo.svg",
+  "logo": "assets/logo.png",
   "suggestedPrompts": [
     "派 Codex 在当前仓库里做这个任务，你来全程监工验收",
     "列出我本地 Codex 可用的模型和最近的会话",

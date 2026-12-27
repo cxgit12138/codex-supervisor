@@ -2,6 +2,14 @@
 
 All notable changes to **Codex Supervisor** are documented in this file.
 
+## [1.5.4] - Unreleased
+
+- **Redesigned Plugin Icon & Sidecar Mascot Artwork**:
+  - Replaced `assets/logo.svg` with a high-contrast `256x256` anti-aliased transparent squircle PNG (`assets/logo.png`) combining the OpenAI/Codex 6-loop knot and Antigravity rainbow arch for instant legibility from 16–20px toolbar buttons up to plugin manager detail cards; updated `plugin.json`, `README.md`, and `.github/workflows/release-package.yml`.
+  - Added a frameless transparent chibi supervisor sticker (`assets/mascot.png`, `368x304`, with adaptive dark-theme CSS outline lighting) integrated into the Sidecar **Home** unbound placeholder (`#unbound::before`, preserving dynamic `controls.js` text/visibility updates) and the **Settings** About card (`.about-card`, displaying the synced plugin version alongside update controls).
+  - Removed the redundant in-panel top-bar brand icon in `sidecars/codex_panel/index.html` (leaving clean text-only `Codex Supervisor` so it no longer repeats the adjacent host toolbar and Aux Pane tab logos).
+  - Hardened Sidecar static asset serving in `sidecars/codex_panel/main.mjs` to stream raw binary `Buffer` responses with `404` on `ENOENT` and logged `500` on unexpected read errors, updated `renderSidecarHtml` to substitute all `<!-- VERSION -->` placeholders via `replaceAll`, and added live HTTP binary-asset regression tests in `tests/sidecar.test.mjs`.
+
 ## [1.5.3] - 2026-12-25
 
 - **Native Antigravity Titlebar Shortcut Button (`show_in_toolbar: true`, [#9](https://github.com/cxgit12138/codex-supervisor/issues/9))**:

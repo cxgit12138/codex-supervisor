@@ -126,7 +126,8 @@ codex-supervisor/
 ├── hooks/
 │   └── codex-hook.mjs                  # 零依赖快路径 Hook（独立 hook-daemon.json 鉴权 + 固定模板提醒）
 ├── assets/
-│   ├── logo.svg                        # 插件图标
+│   ├── logo.png                        # 插件图标
+│   ├── mascot.png                      # Sidecar 面板透明 Q 版监工贴纸
 │   └── demo.gif                        # 实时监工与双边对话演示动图
 ├── sidecars/codex_panel/               # 原生本地 127.0.0.1 Sidecar 面板（三级会话树、聊天流、设置、用量热力图、markdown-it）
 ├── skills/codex-supervisor/            # 渐进式披露 Skill（低上下文开销）
