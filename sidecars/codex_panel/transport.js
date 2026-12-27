@@ -65,7 +65,11 @@
       } catch (err) {
         if (err?.name === "AbortError" || signal?.aborted) throw err;
         if (attempt === maxAttempts) {
-          const msg = READ_ONLY_TOOLS.has(name) ? "正在重新连接本地面板服务…" : "本地面板服务连接中断，请刷新确认是否已保存。";
+          const msg = READ_ONLY_TOOLS.has(name)
+            ? "正在重新连接本地面板服务…"
+            : name === "verify_usage"
+              ? "本地面板服务连接中断，请重试核实用量。"
+              : "本地面板服务连接中断，请刷新确认是否已保存。";
           throw Object.assign(new Error(msg), READ_ONLY_TOOLS.has(name) ? { code: "PANEL_RETRYABLE" } : {});
         }
         await new Promise(resolve => setTimeout(resolve, 500));
@@ -89,7 +93,7 @@
       if (!response.ok || payload?.isError) {
         const err = new Error(payload?.error || `面板请求失败（HTTP ${response.status}）。`);
         err.status = response.status;
-        for (const key of ["opId", "outcome", "descendants", "observedState", "stillBlocking"]) {
+        for (const key of ["opId", "outcome", "descendants", "observedState", "stillBlocking", "reason", "canAutoStartBridge"]) {
           if (payload?.[key] !== undefined) err[key] = payload[key];
         }
         if (payload?.code) err.code = payload.code;

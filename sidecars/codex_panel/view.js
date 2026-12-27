@@ -14,7 +14,45 @@ function startPanel(call, openLink, openFile, hostBridge) {
   let draftWorkspaceUris = [], draftWorkspaceResolved = false, draftWorkspaceSeq = 0, wasDraftMode = false;
   let treeQuery = "", treeOffset = 0, treePageToken, offsetHistory = [], lastNextOffset = 0;
   let archivedView = false, browsingSessions = false;
-  let usageRequest, usageTimer;
+  let usageRequest, usageTimer, usageVerifying = false, usageDeferredRetryCount = null, usageVerifyAbort = null;
+  const USAGE_RETRY_DELAYS = [1000, 1500, 2000, 3000, 4000];
+
+  function abortUsageVerify() {
+    if (usageVerifyAbort) {
+      try { usageVerifyAbort.abort(); } catch {}
+      usageVerifyAbort = null;
+    }
+  }
+
+  function setUsageActions({ showVerify = false, showRetry = false, busy = false } = {}) {
+    const actions = $("usage-actions");
+    const verifyBtn = $("usage-verify-bridge");
+    const retryBtn = $("usage-retry");
+    const verifyHadFocus = Boolean(verifyBtn && document.activeElement === verifyBtn);
+    if (verifyBtn) {
+      verifyBtn.hidden = !showVerify;
+      verifyBtn.disabled = busy;
+    }
+    if (retryBtn) {
+      retryBtn.hidden = !showRetry;
+      retryBtn.disabled = busy;
+    }
+    if (actions) {
+      actions.hidden = !(showVerify || showRetry);
+      actions.setAttribute?.("aria-busy", String(busy));
+    }
+    if (verifyHadFocus && (!showVerify || busy)) {
+      if (retryBtn && showRetry && !busy) retryBtn.focus?.({ preventScroll: true });
+      else $("usage-status")?.focus?.({ preventScroll: true });
+    }
+  }
+
+  function resetUsageActions() {
+    abortUsageVerify();
+    usageVerifying = false;
+    usageDeferredRetryCount = null;
+    setUsageActions();
+  }
   const renameDialog = $("rename-dialog");
   const renameInput = $("rename-name");
   const actionLabels = { archive: "归档", unarchive: "取消归档", rename: "重命名" };
@@ -539,7 +577,11 @@ function startPanel(call, openLink, openFile, hostBridge) {
   };
 
   function show(next) {
-    if (next !== "usage") clearTimeout(usageTimer);
+    if (next !== "usage") {
+      clearTimeout(usageTimer);
+      usageRequest = undefined;
+      resetUsageActions();
+    }
     if (next !== page) prefsVisitToken++;
     const enteringThread = next === "thread" && page !== next;
     page = next;
@@ -865,6 +907,7 @@ function startPanel(call, openLink, openFile, hostBridge) {
     scope = new AbortController();
     usageRequest = undefined;
     clearTimeout(usageTimer);
+    resetUsageActions();
     $("usage-data").hidden = true;
     for (const id of ["usage-status", "usage-periods", "usage-coverage", "heatmap", "day-detail"]) $(id).textContent = "";
     latestUpdate = null;
@@ -948,8 +991,9 @@ function startPanel(call, openLink, openFile, hostBridge) {
     show("prefs");
     controls.loadModels();
   };
-  async function loadUsage(parent, reqToken) {
+  async function loadUsage(parent, reqToken, retryCount = 0) {
     clearTimeout(usageTimer);
+    usageDeferredRetryCount = null;
     const status = $("usage-status");
     try {
       const data = await invoke("read_usage");
@@ -957,22 +1001,86 @@ function startPanel(call, openLink, openFile, hostBridge) {
       renderUsage(data);
       $("usage-data").hidden = false;
       status.textContent = "";
+      resetUsageActions();
     } catch (err) {
       if (scope !== parent || parent.signal.aborted || page !== "usage" || usageRequest !== reqToken) return;
       if (err.code === "PANEL_RETRYABLE") {
-        usageTimer = setTimeout(() => loadUsage(parent, reqToken), 1000);
+        if (retryCount < USAGE_RETRY_DELAYS.length) {
+          if (document.hidden) {
+            usageDeferredRetryCount = retryCount + 1;
+            return;
+          }
+          usageTimer = setTimeout(() => loadUsage(parent, reqToken, retryCount + 1), USAGE_RETRY_DELAYS[retryCount]);
+          return;
+        }
+        status.textContent = err.message || "用量暂不可读，请重试。";
+        setUsageActions({ showVerify: err.canAutoStartBridge === true, showRetry: true });
         return;
       }
-      status.textContent = err.message;
+      if (err.code === "USAGE_REVERIFY_REQUIRED") {
+        status.textContent = err.message || "离线暂无法核实用量谱系。";
+        setUsageActions({ showVerify: err.canAutoStartBridge === true, showRetry: true });
+        return;
+      }
+      status.textContent = err.message || "读取用量失败，请重试。";
+      setUsageActions({ showRetry: true });
     }
   }
-  $("usage-nav").onclick = () => {
-    show("usage");
+  async function verifyUsageWithBridge() {
+    if (usageVerifying || !scope || scope.signal.aborted) return;
+    clearTimeout(usageTimer);
+    abortUsageVerify();
+    usageVerifying = true;
+    usageDeferredRetryCount = null;
+    const parent = scope;
+    const reqToken = usageRequest = Symbol();
+    const reqAbort = usageVerifyAbort = new AbortController();
+    const onParentAbort = () => reqAbort.abort();
+    parent.signal.addEventListener?.("abort", onParentAbort, { once: true });
+    const status = $("usage-status");
+    status.textContent = "正在启动 Bridge 并核实用量…";
+    setUsageActions({ showVerify: true, showRetry: true, busy: true });
+    try {
+      const data = await call("verify_usage", ticket ? { ticket } : {}, reqAbort.signal);
+      if (scope !== parent || parent.signal.aborted || page !== "usage" || usageRequest !== reqToken) return;
+      renderUsage(data);
+      $("usage-data").hidden = false;
+      status.textContent = "";
+      resetUsageActions();
+    } catch (err) {
+      if (scope !== parent || parent.signal.aborted || page !== "usage" || usageRequest !== reqToken) return;
+      usageVerifying = false;
+      if (usageVerifyAbort === reqAbort) usageVerifyAbort = null;
+      status.textContent = err.message || "核实用量失败，请重试。";
+      setUsageActions({ showVerify: err.canAutoStartBridge === true, showRetry: true, busy: false });
+    } finally {
+      parent.signal.removeEventListener?.("abort", onParentAbort);
+      if (usageVerifyAbort === reqAbort) usageVerifyAbort = null;
+    }
+  }
+  function startUsageLoad() {
+    if (!scope || scope.signal.aborted) return;
+    clearTimeout(usageTimer);
+    abortUsageVerify();
+    usageVerifying = false;
+    usageDeferredRetryCount = null;
     const parent = scope;
     const reqToken = usageRequest = Symbol();
     $("usage-data").hidden = true;
     $("usage-status").textContent = "正在读取用量…";
-    loadUsage(parent, reqToken);
+    setUsageActions();
+    loadUsage(parent, reqToken, 0);
+  }
+  $("usage-nav").onclick = () => {
+    show("usage");
+    startUsageLoad();
+  };
+  const usageVerifyBtn = $("usage-verify-bridge");
+  if (usageVerifyBtn) usageVerifyBtn.onclick = () => verifyUsageWithBridge();
+  const usageRetryBtn = $("usage-retry");
+  if (usageRetryBtn) usageRetryBtn.onclick = () => {
+    if (usageVerifying || !scope || scope.signal.aborted) return;
+    startUsageLoad();
   };
   const disposeWorkspaceChange = host.onWorkspaceChange(nextUris => {
     draftWorkspaceSeq++;
@@ -988,6 +1096,14 @@ function startPanel(call, openLink, openFile, hostBridge) {
     if (!document.hidden) {
       flushPendingVisibleToast();
       if (page === "thread") render.refreshLayout?.(true);
+      if (page === "usage" && usageDeferredRetryCount !== null && !usageVerifying && scope && !scope.signal.aborted) {
+        const nextCount = usageDeferredRetryCount;
+        usageDeferredRetryCount = null;
+        const parent = scope;
+        const reqToken = usageRequest = Symbol();
+        const delayMs = USAGE_RETRY_DELAYS[Math.min(nextCount - 1, USAGE_RETRY_DELAYS.length - 1)];
+        usageTimer = setTimeout(() => loadUsage(parent, reqToken, nextCount), delayMs);
+      }
     }
     return refresh();
   });

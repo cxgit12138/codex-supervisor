@@ -18,7 +18,7 @@ import { loadThreadOwners, threadIdPattern } from "../../lib/thread-ownership.mj
 import { readUsage } from "../../lib/usage.mjs";
 import { createUpdateChecker, pluginVersion, repositoryUrl } from "../../lib/update.mjs";
 import { hasPanelWriteClaim, matchesPanelOwner } from "../../skills/codex-supervisor/scripts/panel-access.mjs";
-import { legacyBindingFile, readConsistentPanel, readPersistedPanelCatalog, readPersistedUsageLineage, validateAndNormalizeSessionName } from "../../lib/session-management.mjs";
+import { legacyBindingFile, readConsistentPanel, readPersistedPanelCatalog, readPersistedStartupCwd, readPersistedUsageLineage, validateAndNormalizeSessionName } from "../../lib/session-management.mjs";
 import { createDraftStore, fetchConversationMeta, isFreshRootConversation, normalizeWorkspaceKey } from "../../lib/draft-selection.mjs";
 import { readOfflineCodexRows } from "../../lib/codex-store.mjs";
 
@@ -39,13 +39,14 @@ const emptyCatalog = { models: [], configuredModel: "", configuredEffort: "", co
 const bridgeStartups = new Map();
 const sessionTools = new Map([["archive_session", "archive"], ["unarchive_session", "unarchive"], ["rename_session", "rename"],
   ["reconcile_session", "reconcile"], ["unbind_session", "unbind"], ["session_lease", "lease"]]);
-const writeTools = new Set(["save_settings", "save_session", "save_draft", "apply_draft", ...sessionTools.keys()]);
+const writeTools = new Set(["save_settings", "save_session", "save_draft", "apply_draft", "verify_usage", ...sessionTools.keys()]);
 const sessionFields = { threadId: "string", ticket: "string", opId: "string", history: "boolean" };
 
 export const ALLOWED_SIDECAR_TOOLS = Object.freeze([
   "connect_panel",
   "read_panel",
   "read_usage",
+  "verify_usage",
   "read_settings",
   "save_settings",
   "save_session",
@@ -73,6 +74,7 @@ const TOOL_SCHEMAS = {
     required: [],
   },
   read_usage: { fields: { ticket: "string" }, required: [] },
+  verify_usage: { fields: { ticket: "string" }, required: [] },
   read_settings: { fields: { ticket: "string" }, required: [] },
   save_settings: { fields: { ticket: "string", patch: "object" }, required: ["patch"] },
   save_session: { fields: { ticket: "string", threadId: ["string", "null"], patch: "object" }, required: ["threadId", "patch"] },
@@ -430,15 +432,18 @@ async function rawBridgePost(daemon, route, body, authHeader, timeoutMs = 4500, 
   return { offline: false, ok: response.ok, status: response.status, payload };
 }
 
-async function issueLiveTicket(daemon, owner, isWrite) {
+async function issueLiveTicket(daemon, owner, isWrite, signal) {
   if (typeof daemon?.token !== "string" || !daemon.token) return { offline: true, notSent: true };
   const res = await rawBridgePost(
     daemon,
     "/panel/grant",
     { ownerConversationId: owner, ...(isWrite ? { cap: "preferences" } : {}) },
     `Bearer ${daemon.token}`,
-    4000
+    4000,
+    {},
+    signal
   );
+  if (signal?.aborted) throw bridgeStartupError(503, "OP_CANCELLED", "请求已取消。");
   if (res.offline) return { offline: true, notSent: res.notSent };
   if (!res.ok || typeof res.payload?.ticket !== "string" || !res.payload.ticket) {
     const err = new Error(res.payload?.error || "无法申请面板授权。");
@@ -451,11 +456,13 @@ async function issueLiveTicket(daemon, owner, isWrite) {
   return { offline: false, ticket: res.payload.ticket };
 }
 
-async function panelPost(daemon, route, body, ticket, timeoutMs) {
+async function panelPost(daemon, route, body, ticket, timeoutMs, signal) {
   if (body.patch?.serviceTier && !await bridgeTierCapability(daemon)) {
     throw Object.assign(new Error("当前 Bridge 不支持速度档位，请重启升级 Bridge。"), { statusCode: 409 });
   }
-  return rawBridgePost(daemon, `/panel/${route}`, body, `Panel ${ticket}`, timeoutMs);
+  const res = await rawBridgePost(daemon, `/panel/${route}`, body, `Panel ${ticket}`, timeoutMs, {}, signal);
+  if (signal?.aborted) throw bridgeStartupError(503, "OP_CANCELLED", "请求已取消。");
+  return res;
 }
 
 async function callLiveWithExplicitTicket(
@@ -493,7 +500,7 @@ async function callLivePanel(
   owner,
   route,
   body = {},
-  { allowOffline = true, isWrite = false, timeoutMs = 4500, explicitTicket, requestDaemon = readDaemonInfo() } = {}
+  { allowOffline = true, isWrite = false, timeoutMs = 4500, explicitTicket, requestDaemon = readDaemonInfo(), signal } = {}
 ) {
   // Explicit raw Bridge tickets (non-managed handles) are verified strictly and NEVER silently re-issued
   if (explicitTicket !== undefined && !isManagedHandle(explicitTicket)) {
@@ -517,7 +524,7 @@ async function callLivePanel(
 
   for (let attempt = 0; attempt < 2; attempt += 1) {
     if (!ticket) {
-      const issued = await issueLiveTicket(currentDaemon, owner, isWrite);
+      const issued = await issueLiveTicket(currentDaemon, owner, isWrite, signal);
       if (issued.offline) {
         if (priorAuthErr) throw priorAuthErr;
         if (allowOffline) return { offline: true, notSent: true };
@@ -525,7 +532,7 @@ async function callLivePanel(
       }
       ticket = issued.ticket;
     }
-    const res = await panelPost(currentDaemon, route, body, ticket, timeoutMs);
+    const res = await panelPost(currentDaemon, route, body, ticket, timeoutMs, signal);
     if (res.offline) {
       ticketCache.delete(key);
       if (priorAuthErr) throw priorAuthErr;
@@ -547,7 +554,7 @@ async function callLivePanel(
       if (route === "models" && endpointId(freshDaemon) !== endpointId(requestDaemon)) throw instanceChanged();
       currentDaemon = freshDaemon;
       key = ticketCacheKey(currentDaemon, owner, isWrite);
-      const reissued = await issueLiveTicket(currentDaemon, owner, isWrite);
+      const reissued = await issueLiveTicket(currentDaemon, owner, isWrite, signal);
       if (reissued.offline) throw priorAuthErr;
       ticket = reissued.ticket;
       continue;
@@ -797,7 +804,7 @@ async function startManagementBridge(stateDir, flight) {
   let reachable = await probeManagementBridge(signal);
   if (!signal.aborted && !reachable) {
     try {
-      const cwd = readPersistedPanelCatalog(stateDir)?.startup?.cwd;
+      const cwd = readPersistedStartupCwd(stateDir);
       signal.throwIfAborted();
       const env = { ...process.env, CODEX_BRIDGE_STATE_DIR: stateDir };
       for (const key of Object.keys(env)) if (key.toUpperCase() === "ANTIGRAVITY_SIDECAR_UI_TOKEN") delete env[key];
@@ -959,8 +966,146 @@ function readLocalPanel(args, owner, sessionManagement) {
   });
 }
 
-async function readPanelScope(owner, explicitTicket, { allowOffline = false, allowLocalRead = false } = {}) {
-  try { return await callLivePanel(owner, "scope", {}, { allowOffline, explicitTicket }); }
+const UNRECOVERABLE_USAGE_REASONS = new Set(["management_state_unavailable", "ambiguous_store"]);
+
+function usageReverifyMessage(reason) {
+  switch (reason) {
+    case "config_changed": return "Codex 配置已变更，离线暂无法核实用量谱系。";
+    case "backfill_incomplete": return "用量谱系尚未完成首次核实，需要启动 Bridge 完成回填。";
+    case "store_reconcile_required": return "检测到 Codex 会话库变动，需要启动 Bridge 重新核对。";
+    case "store_identity_mismatch": return "本地 Codex 会话库与上次记录不一致，离线暂无法核实用量。";
+    case "state_override_mismatch": return "环境变量指向的 Codex 会话库与上次记录不一致，暂无法核实用量。";
+    case "management_state_unavailable": return "本地会话管理数据库暂不可读，请检查状态目录后重试。";
+    case "ambiguous_store": return "检测到多个冲突的本地会话库记录，暂无法自动核实用量。";
+    default: return "离线暂无法核实用量谱系，需要启动 Bridge 完成核实。";
+  }
+}
+
+async function readLivePanelOrUsage(name, args, owner, explicitTicket, managementAccess, live, { allowLocalRead, attempts, signal }) {
+  let scope = { ...live.data, daemonInstanceId: live.data.daemonInstanceId || endpointId(live.daemon) };
+  const globalRead = scope.globalReadSupported === true && Number.isInteger(scope.catalogRevision);
+  if (!globalRead) {
+    const options = { rootIds: scope.threadIds, liveStatusOverride: scope.liveStatus };
+    let state;
+    if (name === "read_usage") {
+      state = await readUsage(await buildPanelState({}, { ...options, usagePaths: true }));
+    } else {
+      const reqTid = args.threadId === undefined ? scope.threadId : args.threadId;
+      state = await buildPanelState(
+        {
+          threadId: reqTid,
+          etag: args.etag,
+          query: args.query,
+          limit: args.limit,
+          offset: args.offset,
+          pageToken: args.pageToken,
+        },
+        { ...options, home: scope, models: readCachedModelCatalog()?.models }
+      );
+    }
+    const recheck = await callLivePanel(owner, "scope", {}, { allowOffline: false, explicitTicket: live.ticket, signal });
+    if (scope.daemonInstanceId !== (recheck.data.daemonInstanceId || endpointId(recheck.daemon))) throw instanceChanged();
+    const latest = new Set(recheck.data.threadIds || []);
+    if (scope.threadIds.some(id => !latest.has(id))) {
+      throw Object.assign(new Error("监管会话归属已变更，请重新连接面板。"), { statusCode: 409 });
+    }
+    return state;
+  }
+
+  if (allowLocalRead && storeReadUnavailable(scope)) {
+    return readLocalPanel(args, owner, panelManagementAccess(explicitTicket, undefined));
+  }
+
+  if (name === "read_usage" && scope.storeInstanceId && scope.backfillComplete !== true) {
+    throw Object.assign(new Error("用量谱系正在回填，请稍候重试。"), { statusCode: 409, code: "PANEL_RETRYABLE" });
+  }
+
+  if (scope.storeInstanceId && !scope.codexMetaVersion) {
+    if (name !== "read_usage") throw Object.assign(new Error("Codex 数据暂不可读，请重试。"), { statusCode: 409, code: "PANEL_RETRYABLE" });
+    const state = await readUsage(await buildPanelState({}, { usagePaths: true, sessionCatalog: scope }));
+    const latest = await callLivePanel(owner, "scope", {}, { allowOffline: false, explicitTicket: live.ticket, signal });
+    if (scope.storeInstanceId !== latest.data.storeInstanceId || scope.localMgmtVersion !== latest.data.localMgmtVersion ||
+        latest.data.backfillComplete !== true ||
+        scope.daemonInstanceId !== (latest.data.daemonInstanceId || endpointId(latest.daemon))) {
+      throw Object.assign(new Error("用量谱系正在更新，请重试。"), { statusCode: 409, code: "PANEL_RETRYABLE" });
+    }
+    return state;
+  }
+  if (scope.managementConfigured && !scope.storeInstanceId) {
+    throw Object.assign(new Error("监管 Store 暂不可验证，请重试。"), { statusCode: 409, code: "PANEL_RETRYABLE" });
+  }
+
+  if (scope.storeInstanceId && scope.codexMetaVersion && Number.isInteger(scope.localMgmtVersion)) {
+    const checkScope = async () => {
+      const checked = await callLivePanel(owner, "scope", {}, { allowOffline: false, explicitTicket: live.ticket, signal });
+      if (allowLocalRead && storeReadUnavailable(checked.data)) {
+        throw Object.assign(new Error("会话目录暂不可核实。"), { code: "PANEL_STORE_UNAVAILABLE" });
+      }
+      return { ...checked.data, daemonInstanceId: checked.data.daemonInstanceId || endpointId(checked.daemon) };
+    };
+    let pass = 0;
+    const result = readConsistentPanel(async () => {
+      const current = pass++ === 0 ? scope : await checkScope();
+      if (name === "read_usage" && current.storeInstanceId && current.backfillComplete !== true) {
+        throw Object.assign(new Error("用量谱系正在回填，请稍候重试。"), { statusCode: 409, code: "PANEL_RETRYABLE" });
+      }
+      return { version: current, current };
+    }, async ({ current }) => {
+      const sessionManagement = panelManagementAccess(explicitTicket, managementAccess, current);
+      const options = { liveStatusOverride: current.liveStatus, home: current, models: readCachedModelCatalog()?.models,
+        sessionCatalog: current, sessionManagement };
+      if (name === "read_usage") return readUsage(await buildPanelState({}, { ...options, usagePaths: true }));
+      return buildPanelState({ ...args, threadId: args.threadId === undefined ? current.threadId : args.threadId, etag: pass === 1 && attempts === 2 ? args.etag : undefined }, options);
+    }, async ({ current }) => {
+      const latest = await checkScope();
+      return scopeSig(current) === scopeSig(latest) && JSON.stringify(current.sessionMeta) === JSON.stringify(latest.sessionMeta) ? latest : {};
+    }, { attempts });
+    return allowLocalRead ? result.catch(error => {
+      if (error.code !== "PANEL_STORE_UNAVAILABLE" && error.code !== "ENOENT") throw error;
+      const bridgeOffline = error.code === "ENOENT";
+      return readLocalPanel(args, owner, panelManagementAccess(explicitTicket, bridgeOffline ? managementAccess : undefined, { bridgeOffline }));
+    }) : result;
+  }
+
+  for (let attempt = 0; attempt < attempts; attempt += 1) {
+    const options = { liveStatusOverride: scope.liveStatus };
+    let state;
+    if (name === "read_usage") {
+      state = await readUsage(await buildPanelState({}, { ...options, usagePaths: true }));
+    } else {
+      const reqTid = args.threadId === undefined ? scope.threadId : args.threadId;
+      state = await buildPanelState(
+        {
+          threadId: reqTid,
+          etag: attempt === 0 ? args.etag : undefined,
+          query: args.query,
+          limit: args.limit,
+          offset: args.offset,
+          pageToken: args.pageToken,
+        },
+        { ...options, home: scope, models: readCachedModelCatalog()?.models }
+      );
+    }
+    const recheck = await callLivePanel(owner, "scope", {}, { allowOffline: true, explicitTicket: live.ticket, signal });
+    if (recheck.offline) {
+      throw Object.assign(new Error("面板状态正在更新，请稍候重试。"), { statusCode: 409, code: "PANEL_RETRYABLE" });
+    }
+    const latest = { ...recheck.data, daemonInstanceId: recheck.data.daemonInstanceId || endpointId(recheck.daemon) };
+    if (scope.daemonInstanceId !== latest.daemonInstanceId || latest.globalReadSupported !== true ||
+        !Number.isInteger(latest.catalogRevision)) throw instanceChanged();
+    const changed = name === "read_usage"
+      ? latest.catalogRevision !== scope.catalogRevision
+      : scopeSig(latest) !== scopeSig(scope);
+    if (!changed) return state;
+    if (attempt === attempts - 1) {
+      throw Object.assign(new Error("面板状态正在更新，请稍候重试。"), { statusCode: 409, code: "PANEL_RETRYABLE" });
+    }
+    scope = latest;
+  }
+}
+
+async function readPanelScope(owner, explicitTicket, { allowOffline = false, allowLocalRead = false, signal } = {}) {
+  try { return await callLivePanel(owner, "scope", {}, { allowOffline, explicitTicket, signal }); }
   catch (error) {
     if (!allowLocalRead || error.code !== "PANEL_STORE_UNAVAILABLE") throw error;
     return { localOnly: true };
@@ -1205,6 +1350,42 @@ export async function handleSidecarTool({ name, args = {}, conversationId = "", 
     }
   }
 
+  if (name === "verify_usage") {
+    const canStart = managementAccess?.authorized === true && Boolean(owner) &&
+      (explicitTicket === undefined || isManagedHandle(explicitTicket));
+    if (!canStart) {
+      throw Object.assign(new Error("缺少启动 Bridge 核实用量的权限。"), { statusCode: 403 });
+    }
+    await waitForManagementBridge(managementAccess.signal);
+    const deadline = Date.now() + 5000;
+    while (true) {
+      if (managementAccess.signal?.aborted) {
+        throw bridgeStartupError(503, "OP_CANCELLED", "核实用量已取消。");
+      }
+      try {
+        const live = await readPanelScope(owner, explicitTicket, { allowOffline: false, allowLocalRead: false, signal: managementAccess.signal });
+        return await readLivePanelOrUsage("read_usage", args, owner, explicitTicket, managementAccess, live, {
+          allowLocalRead: false,
+          attempts: 2,
+          signal: managementAccess.signal,
+        });
+      } catch (err) {
+        if (err?.code !== "PANEL_RETRYABLE") throw err;
+        if (Date.now() >= deadline) {
+          throw Object.assign(new Error("Bridge 已启动，但 Codex 会话库暂未完成核实，请检查 Codex 状态后重试。"), {
+            statusCode: 409,
+            code: "USAGE_REVERIFY_REQUIRED",
+            reason: "bridge_store_unverified",
+            canAutoStartBridge: false,
+          });
+        }
+        await delay(350, undefined, { signal: managementAccess.signal }).catch(() => {
+          throw bridgeStartupError(503, "OP_CANCELLED", "核实用量已取消。");
+        });
+      }
+    }
+  }
+
   if (name === "read_panel" || name === "read_usage") {
     if (args.limit !== undefined && (!Number.isSafeInteger(args.limit) || args.limit < 1 || args.limit > 100)) {
       throw Object.assign(new Error("面板分页参数无效。"), { statusCode: 400 });
@@ -1227,124 +1408,26 @@ export async function handleSidecarTool({ name, args = {}, conversationId = "", 
       if (!owner) throw Object.assign(new Error("监管 Bridge 未启动。"), { statusCode: 503, code: "ENOENT" });
       if (name === "read_usage") {
         const sessionCatalog = readPersistedUsageLineage(getStateDir());
-        if (sessionCatalog?.usageProofUnavailable) throw Object.assign(new Error("用量谱系暂不可核实，请重试。"), { statusCode: 409, code: "PANEL_RETRYABLE" });
+        if (sessionCatalog?.usageProofUnavailable) {
+          if (sessionCatalog.transient) {
+            throw Object.assign(new Error("用量谱系暂不可核实，请重试。"), { statusCode: 409, code: "PANEL_RETRYABLE" });
+          }
+          const reason = sessionCatalog.reason || "config_changed";
+          const canAutoStartBridge = managementAccess?.authorized === true && hostedRead &&
+            !UNRECOVERABLE_USAGE_REASONS.has(reason);
+          throw Object.assign(new Error(usageReverifyMessage(reason)), {
+            statusCode: 409,
+            code: "USAGE_REVERIFY_REQUIRED",
+            reason,
+            canAutoStartBridge,
+          });
+        }
         return readUsage(await buildPanelState({}, { usagePaths: true, sessionCatalog }));
       }
       return readLocalPanel(args, owner, panelManagementAccess(explicitTicket, managementAccess, { bridgeOffline: true }));
     }
 
-    let scope = { ...live.data, daemonInstanceId: live.data.daemonInstanceId || endpointId(live.daemon) };
-    const globalRead = scope.globalReadSupported === true && Number.isInteger(scope.catalogRevision);
-    if (!globalRead) {
-      const options = { rootIds: scope.threadIds, liveStatusOverride: scope.liveStatus };
-      let state;
-      if (name === "read_usage") {
-        state = await readUsage(await buildPanelState({}, { ...options, usagePaths: true }));
-      } else {
-        const reqTid = args.threadId === undefined ? scope.threadId : args.threadId;
-        state = await buildPanelState(
-          {
-            threadId: reqTid,
-            etag: args.etag,
-            query: args.query,
-            limit: args.limit,
-            offset: args.offset,
-            pageToken: args.pageToken,
-          },
-          { ...options, home: scope, models: readCachedModelCatalog()?.models }
-        );
-      }
-      const recheck = await callLivePanel(owner, "scope", {}, { allowOffline: false, explicitTicket: live.ticket });
-      if (scope.daemonInstanceId !== (recheck.data.daemonInstanceId || endpointId(recheck.daemon))) throw instanceChanged();
-      const latest = new Set(recheck.data.threadIds || []);
-      if (scope.threadIds.some(id => !latest.has(id))) {
-        throw Object.assign(new Error("监管会话归属已变更，请重新连接面板。"), { statusCode: 409 });
-      }
-      return state;
-    }
-
-    if (allowLocalRead && storeReadUnavailable(scope)) {
-      return readLocalPanel(args, owner, panelManagementAccess(explicitTicket, undefined));
-    }
-
-    if (scope.storeInstanceId && !scope.codexMetaVersion) {
-      if (name !== "read_usage") throw Object.assign(new Error("Codex 数据暂不可读，请重试。"), { statusCode: 409, code: "PANEL_RETRYABLE" });
-      const state = await readUsage(await buildPanelState({}, { usagePaths: true, sessionCatalog: scope }));
-      const latest = await callLivePanel(owner, "scope", {}, { allowOffline: false, explicitTicket: live.ticket });
-      if (scope.storeInstanceId !== latest.data.storeInstanceId || scope.localMgmtVersion !== latest.data.localMgmtVersion ||
-          scope.daemonInstanceId !== (latest.data.daemonInstanceId || endpointId(latest.daemon))) {
-        throw Object.assign(new Error("用量谱系正在更新，请重试。"), { statusCode: 409, code: "PANEL_RETRYABLE" });
-      }
-      return state;
-    }
-    if (scope.managementConfigured && !scope.storeInstanceId) {
-      throw Object.assign(new Error("监管 Store 暂不可验证，请重试。"), { statusCode: 409, code: "PANEL_RETRYABLE" });
-    }
-
-    if (scope.storeInstanceId && scope.codexMetaVersion && Number.isInteger(scope.localMgmtVersion)) {
-      const checkScope = async () => {
-        const checked = await callLivePanel(owner, "scope", {}, { allowOffline: false, explicitTicket: live.ticket });
-        if (allowLocalRead && storeReadUnavailable(checked.data)) {
-          throw Object.assign(new Error("会话目录暂不可核实。"), { code: "PANEL_STORE_UNAVAILABLE" });
-        }
-        return { ...checked.data, daemonInstanceId: checked.data.daemonInstanceId || endpointId(checked.daemon) };
-      };
-      let pass = 0;
-      const result = readConsistentPanel(async () => {
-        const current = pass++ === 0 ? scope : await checkScope();
-        return { version: current, current };
-      }, async ({ current }) => {
-        const sessionManagement = panelManagementAccess(explicitTicket, managementAccess, current);
-        const options = { liveStatusOverride: current.liveStatus, home: current, models: readCachedModelCatalog()?.models,
-          sessionCatalog: current, sessionManagement };
-        if (name === "read_usage") return readUsage(await buildPanelState({}, { ...options, usagePaths: true }));
-        return buildPanelState({ ...args, threadId: args.threadId === undefined ? current.threadId : args.threadId, etag: pass === 1 && attempts === 2 ? args.etag : undefined }, options);
-      }, async ({ current }) => {
-        const latest = await checkScope();
-        return scopeSig(current) === scopeSig(latest) && JSON.stringify(current.sessionMeta) === JSON.stringify(latest.sessionMeta) ? latest : {};
-      }, { attempts });
-      return allowLocalRead ? result.catch(error => {
-        if (error.code !== "PANEL_STORE_UNAVAILABLE" && error.code !== "ENOENT") throw error;
-        const bridgeOffline = error.code === "ENOENT";
-        return readLocalPanel(args, owner, panelManagementAccess(explicitTicket, bridgeOffline ? managementAccess : undefined, { bridgeOffline }));
-      }) : result;
-    }
-
-    for (let attempt = 0; attempt < attempts; attempt += 1) {
-      const options = { liveStatusOverride: scope.liveStatus };
-      let state;
-      if (name === "read_usage") {
-        state = await readUsage(await buildPanelState({}, { ...options, usagePaths: true }));
-      } else {
-        const reqTid = args.threadId === undefined ? scope.threadId : args.threadId;
-        state = await buildPanelState(
-          {
-            threadId: reqTid,
-            etag: attempt === 0 ? args.etag : undefined,
-            query: args.query,
-            limit: args.limit,
-            offset: args.offset,
-            pageToken: args.pageToken,
-          },
-          { ...options, home: scope, models: readCachedModelCatalog()?.models }
-        );
-      }
-      const recheck = await callLivePanel(owner, "scope", {}, { allowOffline: true, explicitTicket: live.ticket });
-      if (recheck.offline) {
-        throw Object.assign(new Error("面板状态正在更新，请稍候重试。"), { statusCode: 409, code: "PANEL_RETRYABLE" });
-      }
-      const latest = { ...recheck.data, daemonInstanceId: recheck.data.daemonInstanceId || endpointId(recheck.daemon) };
-      if (scope.daemonInstanceId !== latest.daemonInstanceId || latest.globalReadSupported !== true ||
-          !Number.isInteger(latest.catalogRevision)) throw instanceChanged();
-      const changed = name === "read_usage"
-        ? latest.catalogRevision !== scope.catalogRevision
-        : scopeSig(latest) !== scopeSig(scope);
-      if (!changed) return state;
-      if (attempt === attempts - 1) {
-        throw Object.assign(new Error("面板状态正在更新，请稍候重试。"), { statusCode: 409, code: "PANEL_RETRYABLE" });
-      }
-      scope = latest;
-    }
+    return readLivePanelOrUsage(name, args, owner, explicitTicket, managementAccess, live, { allowLocalRead, attempts });
   }
 
   if (name === "model_catalog") {
@@ -1519,7 +1602,7 @@ export function createApiToolHandler({ trustedConversationId = "", verifyConvTok
           isError: true,
           error: err?.message || "面板请求失败。",
           ...(typeof err?.code === "string" && err.code ? { code: err.code } : {}),
-          ...Object.fromEntries(["opId", "outcome", "descendants", "observedState", "stillBlocking"].filter(key => err[key] !== undefined).map(key => [key, err[key]])),
+          ...Object.fromEntries(["opId", "outcome", "descendants", "observedState", "stillBlocking", "reason", "canAutoStartBridge"].filter(key => err?.[key] !== undefined).map(key => [key, err[key]])),
         },
       };
     }
