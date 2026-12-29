@@ -92,14 +92,26 @@ specifies otherwise):
        `--mode plan` to enter Codex Plan collaboration mode with built-in
        `request_user_input` and structured `plan` output; pass `--mode default`
        on the next `send` to return to normal execution)
-   - Prefer passing multi-line or Chinese prompts via `--prompt-file` (safest
-     across both PowerShell 7 and Windows PowerShell 5.1) or `--stdin` (in
-     PowerShell 7 / `pwsh` UTF-8). For a literal `--prompt` value starting with
-     `--`, use `--prompt=...`:
+   - Prefer passing multi-line or Chinese prompts via UTF-8 `--prompt-file`
+     (safest across both Windows PowerShell 5.1 and PowerShell 7+). In Windows
+     PowerShell 5.1, `$OutputEncoding` defaults to `us-ascii`, so piping Chinese
+     text to `--stdin` corrupts characters into `?` unless you first set
+     `$OutputEncoding = [System.Text.UTF8Encoding]::new($false)` (and note that
+     standalone `.ps1` scripts with Chinese literals require UTF-8 with BOM in
+     PS 5.1). In PowerShell 7+ or macOS/Linux `bash`/`zsh`, UTF-8 `--stdin` (or
+     `mktemp` + `--prompt-file`) works directly. For a literal `--prompt` value
+     starting with `--`, use `--prompt=...`:
      ```powershell
-     @'
+     # Windows (PowerShell 5.1 & 7+ — UTF-8 safe; keep closing '@ at column 0)
+     $promptFile = Join-Path $env:TEMP ("codex-prompt-" + [guid]::NewGuid() + ".txt")
+     try {
+       [System.IO.File]::WriteAllText($promptFile, @'
      <clear task brief + acceptance criteria>
-     '@ | node $CTL start --cwd "<repo>" --sandbox danger-full-access --approval never --name "<short title>" --stdin
+     '@, [System.Text.UTF8Encoding]::new($false))
+       node $CTL start --cwd "<repo>" --sandbox danger-full-access --approval never --name "<short title>" --prompt-file "$promptFile"
+     } finally {
+       Remove-Item -LiteralPath $promptFile -Force -ErrorAction SilentlyContinue
+     }
      ```
    - Record `threadId` and `cursor` (format `<instanceId>:<seq>`) from the JSON
      output.
@@ -179,9 +191,16 @@ specifies otherwise):
      mid-turn **steer** (插队消息) right away — no need to wait for the turn to
      end:
      ```powershell
-     @'
+     # Windows (PowerShell 5.1 & 7+ — UTF-8 safe; keep closing '@ at column 0)
+     $promptFile = Join-Path $env:TEMP ("codex-steer-" + [guid]::NewGuid() + ".txt")
+     try {
+       [System.IO.File]::WriteAllText($promptFile, @'
      <concise course correction>
-     '@ | node $CTL steer <threadId> --fallback-send --stdin
+     '@, [System.Text.UTF8Encoding]::new($false))
+       node $CTL steer <threadId> --fallback-send --prompt-file "$promptFile"
+     } finally {
+       Remove-Item -LiteralPath $promptFile -Force -ErrorAction SilentlyContinue
+     }
      ```
      (`--fallback-send` only falls back to a new turn when the thread is cleanly
      idle and no `--turn-id` mismatch occurred. If a background `wait` task is
@@ -190,15 +209,27 @@ specifies otherwise):
      Use `node $CTL interrupt <threadId>` to request immediate halt, then
      confirm `turn_interrupted` via `wait`.
    - **`turn_completed` / `turn_interrupted`**: also check `supervisorMessages`
-     if present (batched non-blocking pings delivered alongside completion). Do
-     NOT blindly trust Codex's `message` — inspect real changes (`git status`,
-     `git diff`) and run relevant verification. If rework is needed, continue
-     the same thread via `send` (context stays in Codex's thread, keeping your
-     prompt short and token-cheap):
+     if present (batched non-blocking pings delivered alongside completion). If
+     `truncated: true` is present on a completed turn's final answer, use
+     `node $CTL result <threadId> [--turn-id <id>]` to read the untruncated
+     final answer offline without parsing `.jsonl` (if truncation came from
+     `turn_interrupted`, a batched `supervisor_message`, or
+     `earlierTerminalEvents`, inspect `logPath` directly). Do NOT blindly trust Codex's
+     `message` — inspect real changes (`git status`, `git diff`) and run
+     relevant verification. If rework is needed, continue the same thread via
+     `send` (context stays in Codex's thread, keeping your prompt short and
+     token-cheap):
      ```powershell
-     @'
+     # Windows (PowerShell 5.1 & 7+ — UTF-8 safe; keep closing '@ at column 0)
+     $promptFile = Join-Path $env:TEMP ("codex-send-" + [guid]::NewGuid() + ".txt")
+     try {
+       [System.IO.File]::WriteAllText($promptFile, @'
      <specific defects to fix>
-     '@ | node $CTL send <threadId> --stdin
+     '@, [System.Text.UTF8Encoding]::new($false))
+       node $CTL send <threadId> --prompt-file "$promptFile"
+     } finally {
+       Remove-Item -LiteralPath $promptFile -Force -ErrorAction SilentlyContinue
+     }
      ```
      Then re-arm `wait --after <nextCursor>`.
    - **`cursor_gap` / `turn_error` / `daemon_error`**: inspect `error` or run
@@ -220,5 +251,18 @@ specifies otherwise):
 - **Stop local bridge daemon**: `node $CTL stop` when all Codex supervision work
   is finished (releases thread writer locks cleanly; daemon also auto-exits
   after 60 minutes idle).
-- **Full raw transcript**: only read `logPath` if an event was
-  truncated and you actually need the full output.
+- **Offline untruncated final answer**: when `wait` or `inbox` reports
+  `truncated: true` on a completed turn, run
+  `node $CTL result <threadId> [--turn-id <id>] [--offset N] [--limit N]`
+  (read-only, offline, never spawns daemon). Returns completed `final_answer`
+  text (or legacy unphased `phase: null` final text on completed turns from
+  older Codex versions) paginated by Unicode code points (`--limit` defaults to
+  `16000`, max `200000`; continue with `--offset <nextOffset>` while
+  `hasMore: true`, and pin `--turn-id <turnId>` from the first page across
+  multi-page reads so a newly completed turn cannot shift the target). Rejects
+  in-progress, failed, interrupted, daemon-errored, or commentary-only turns
+  explicitly with structured error codes and `logPath`.
+- **Full raw transcript**: inspect `logPath` directly only when you need
+  non-`final_answer` truncated payloads (`turn_interrupted`, `turn_error`,
+  `daemon_error`, `supervisor_message`, `supervisor_question`, intermediate
+  `commentary`, or `plan_item`).
