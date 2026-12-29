@@ -2,6 +2,20 @@
 
 All notable changes to **Codex Supervisor** are documented in this file.
 
+## [1.5.5] - 2026-12-29
+
+- **Consistent `truncated: true` Propagation & Double-Truncation Fix (`bridge-daemon.mjs`, [#11](https://github.com/cxgit12138/codex-supervisor/issues/11))**:
+  - Recorded exact boolean `truncated` flags on `turn_completed`, `turn_error`, and `supervisor_question` events and unified truncation checks across `buildCompactNotifData()` (`inbox`), `compactRequest()`, `inbox` 16 KiB oversized-item downgrades, and all `buildWaitPayload()` branches (`turn_completed`, `turn_interrupted`, `turn_error`, `daemon_error`, `supervisor_question`, `cursor_gap` with truncated pending requests, batched `supervisor_message`, batched `agent_message`, and `terminalEvents` / `earlierTerminalEvents`).
+  - Prevented double-truncation in both regular `buildCompactNotifData()` and 16 KiB budget downgrade paths (preserving accurate omitted-character counts) and eliminated false positives on short messages that literally quote `...[truncated `.
+- **Offline `codex-ctl.mjs result` Subcommand (`lib/thread-result.mjs`, `lib/fs-security.mjs`, `codex-ctl.mjs`, [#11](https://github.com/cxgit12138/codex-supervisor/issues/11))**:
+  - Added strictly offline, read-only `codex-ctl.mjs result <threadId> [--turn-id <id>] [--offset N] [--limit N]` to paginate untruncated completed `final_answer` text (plus legacy `phase: null` completed turns) directly from local `.jsonl` thread logs without spawning Bridge (`--limit` default `16000`, max `200000`, `nextOffset` + `--turn-id` pinning across pages).
+  - Enforces strict turn-status & phase validation (tracking early accepted server requests before `turn/started`, rejecting in-progress, failed, interrupted, daemon-errored, or commentary-only turns rather than silently falling back to older turns), O(1)-memory surrogate-safe code-point pagination, detached single-turn error/text retention, 64 MiB hard line-length cap, consistent structured JSON error codes with `logPath`, and cross-platform `{ bigint: true }` `dev/ino` + directory-chain TOCTOU checks (`verifyPathAncestorsClean`).
+- **Windows PowerShell 5.1 Prompt Encoding Docs (`skills/codex-supervisor/SKILL.md`, [#11](https://github.com/cxgit12138/codex-supervisor/issues/11))**:
+  - Updated `start`, `steer`, and `send` Windows PowerShell examples to use full-path UTF-8 `--prompt-file` with `try/finally` cleanup, documented PowerShell 5.1's `$OutputEncoding` `--stdin` caveat and `.ps1` BOM note, and documented the new `result` command alongside `logPath` fallback guidance.
+- **Upgrade Notes**:
+  - If an older Bridge daemon is currently running, finish active tasks and run `codex-ctl.mjs stop` so the upgraded `bridge-daemon.mjs` loads the consistent `truncated: true` and 16 KiB downgrade fixes.
+  - Disable and re-enable `codex-supervisor` in Antigravity's **Plugins Manager** (or restart Antigravity) after upgrading to reload the Sidecar and skill files. On Windows, exit Antigravity (or disable the plugin) before running `agy plugin install` or extracting `codex-supervisor.zip`.
+
 ## [1.5.4] - 2026-12-27
 
 - **Offline Usage Page Resilience & Semantic Store Proof (`lib/toml.mjs`, `lib/codex-store.mjs`, `lib/session-management.mjs`, `sidecars/codex_panel/*`)**:
